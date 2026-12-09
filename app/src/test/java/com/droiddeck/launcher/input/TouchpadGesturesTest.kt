@@ -351,6 +351,51 @@ class TouchpadGesturesTest {
         assertEquals(listOf("left down"), events)
     }
 
+    @Test fun aRestingFingerHoldsTheLeftButtonByDefault() {
+        touch(MotionEvent.ACTION_DOWN, 0, 1 to (400f to 300f))
+        advance(TouchTiming.HOLD_MS + 100)
+        assertEquals(listOf("long press", "left down"), events)
+        touch(MotionEvent.ACTION_UP, 0, 1 to (400f to 300f))
+        assertEquals(listOf("long press", "left down", "left up"), events)
+    }
+
+    @Test fun aRestingFingerRightClicksOnceWhenAskedTo() {
+        touchpad.holdBehavior = TouchGestureConfig.MOUSE_BEHAVIOR_CLICK
+        touch(MotionEvent.ACTION_DOWN, 0, 1 to (400f to 300f))
+        advance(TouchTiming.HOLD_MS + 100)
+        assertEquals(listOf("long press", "right down", "right up"), events)
+        touch(MotionEvent.ACTION_MOVE, 0, 1 to (460f to 300f))
+        touch(MotionEvent.ACTION_UP, 0, 1 to (460f to 300f))
+        advance(100)
+        assertEquals(listOf("long press", "right down", "right up", "move"), events)
+    }
+
+    @Test fun aRestingFingerHoldsTheRightButtonUntilItLifts() {
+        touchpad.holdBehavior = TouchGestureConfig.MOUSE_BEHAVIOR_HOLD
+        touch(MotionEvent.ACTION_DOWN, 0, 1 to (400f to 300f))
+        advance(TouchTiming.HOLD_MS + 100)
+        assertEquals(listOf("long press", "right down"), events)
+        touch(MotionEvent.ACTION_MOVE, 0, 1 to (460f to 300f))
+        touch(MotionEvent.ACTION_UP, 0, 1 to (460f to 300f))
+        advance(100)
+        assertEquals(listOf("long press", "right down", "move", "right up"), events)
+    }
+
+    @Test fun cancelReleasesAHeldRightButton() {
+        touchpad.holdBehavior = TouchGestureConfig.MOUSE_BEHAVIOR_HOLD
+        touch(MotionEvent.ACTION_DOWN, 0, 1 to (400f to 300f))
+        advance(TouchTiming.HOLD_MS + 100)
+        touchpad.cancel()
+        assertEquals(listOf("long press", "right down", "right up"), events)
+    }
+
+    @Test fun aQuickTapStillLeftClicksWhateverTheHoldDoes() {
+        touchpad.holdBehavior = TouchGestureConfig.MOUSE_BEHAVIOR_CLICK
+        tap()
+        advance(100)
+        assertEquals(listOf("left down", "left up"), events)
+    }
+
     @Test fun aPhysicalButtonPressIsNotAlsoATap() {
         touch(MotionEvent.ACTION_DOWN, 0, 1 to (400f to 300f))
         touchpad.buttonPressed()

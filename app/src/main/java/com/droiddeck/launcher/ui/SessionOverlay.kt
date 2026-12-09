@@ -381,6 +381,8 @@ class DrawerActions(
     val touchActive: String = "",
     val directHoldBehavior: String = MOUSE_BEHAVIOR_CLICK,
     val onDirectHoldBehavior: (String) -> Unit = {},
+    val touchpadHoldBehavior: String = MOUSE_BEHAVIOR_NONE,
+    val onTouchpadHoldBehavior: (String) -> Unit = {},
     val onFexPreset: (String) -> Unit,
     val onUpscaler: (Int) -> Unit = {},
     val onPresetUpscaler: (Int) -> Unit = onUpscaler,
@@ -888,6 +890,11 @@ private fun DrawerControllerPage(host: MenuHost, a: DrawerActions, padConnected:
                     MOUSE_BEHAVIOR_CLICK to stringResource(R.string.gesture_right_click),
                     MOUSE_BEHAVIOR_HOLD to stringResource(R.string.gesture_hold_right)),
                 a.directHoldBehavior, chipModifier = track("long-press"), onPick = a.onDirectHoldBehavior)
+            SessionPrefs.TOUCH_PAD -> ChoiceRow(host, "touchpad-long-press", stringResource(R.string.input_touch_hold), stringResource(R.string.input_touch_hold_hint),
+                listOf(MOUSE_BEHAVIOR_NONE to stringResource(R.string.gesture_hold_left),
+                    MOUSE_BEHAVIOR_CLICK to stringResource(R.string.gesture_right_click),
+                    MOUSE_BEHAVIOR_HOLD to stringResource(R.string.gesture_hold_right)),
+                a.touchpadHoldBehavior, chipModifier = track("touchpad-long-press"), onPick = a.onTouchpadHoldBehavior)
         }
     }
     a.pen?.let { PenSettingsGroup(host, it, track = track, onPick = a.onPen) }

@@ -17,6 +17,16 @@ class GesturePrefsTest {
         assertEquals(TouchGestureConfig.RELATIVE_MOUSE_AUTO, TouchGestureConfig.fromJson("{}").relativeMouseMode)
     }
 
+    @Test fun touchpadHoldBehaviorSurvivesSerializationAndDefaultsToHoldingLeft() {
+        for (behavior in listOf(TouchGestureConfig.MOUSE_BEHAVIOR_CLICK, TouchGestureConfig.MOUSE_BEHAVIOR_HOLD)) {
+            val config = TouchGestureConfig(touchpadHoldBehavior = behavior)
+            assertEquals(behavior, TouchGestureConfig.fromJson(config.toJson()).touchpadHoldBehavior)
+        }
+        assertEquals(TouchGestureConfig.MOUSE_BEHAVIOR_NONE, TouchGestureConfig.fromJson("{}").touchpadHoldBehavior)
+        assertEquals(TouchGestureConfig.MOUSE_BEHAVIOR_NONE, TouchGestureConfig.fromJson("""{"touchpadHoldBehavior":"x"}""").touchpadHoldBehavior)
+        assertEquals(TouchGestureConfig.MOUSE_BEHAVIOR_NONE, TouchGestureConfig().touchpadHoldBehavior)
+    }
+
     @Test fun autoNeverGoesRelativeForDirectTouchWithoutAMouse() {
         val auto = TouchGestureConfig.RELATIVE_MOUSE_AUTO
         assertEquals(TouchGestureConfig.RELATIVE_MOUSE_OFF, TouchGestureConfig.gamescopeRelativeMouse(auto, mouseAttached = false, touchpad = false))

@@ -16,6 +16,7 @@ data class TouchGestureConfig(
     val longPressMouseBehavior: String = MOUSE_BEHAVIOR_HOLD,
     val longPressDelay: Int = DEFAULT_DELAY_MS,
     val directHoldBehavior: String = MOUSE_BEHAVIOR_CLICK,
+    val touchpadHoldBehavior: String = MOUSE_BEHAVIOR_NONE,
     val doubleTapEnabled: Boolean = true,
     val doubleTapDelay: Int = DEFAULT_DELAY_MS,
     val twoFingerDragEnabled: Boolean = true,
@@ -53,6 +54,7 @@ data class TouchGestureConfig(
             put(KEY_LONG_PRESS_MOUSE_BEHAVIOR, longPressMouseBehavior)
             put(KEY_LONG_PRESS_DELAY, longPressDelay)
             put(KEY_DIRECT_HOLD_BEHAVIOR, directHoldBehavior)
+            put(KEY_TOUCHPAD_HOLD_BEHAVIOR, touchpadHoldBehavior)
             put(KEY_DOUBLE_TAP_ENABLED, doubleTapEnabled)
             put(KEY_DOUBLE_TAP_DELAY, doubleTapDelay)
             put(KEY_TWO_FINGER_DRAG_ENABLED, twoFingerDragEnabled)
@@ -120,6 +122,7 @@ data class TouchGestureConfig(
         private const val KEY_LONG_PRESS_MOUSE_BEHAVIOR = "longPressMouseBehavior"
         private const val KEY_LONG_PRESS_DELAY = "longPressDelay"
         private const val KEY_DIRECT_HOLD_BEHAVIOR = "directHoldBehavior"
+        private const val KEY_TOUCHPAD_HOLD_BEHAVIOR = "touchpadHoldBehavior"
         private const val KEY_RELATIVE_MOUSE_MODE = "relativeMouseMode"
         private const val KEY_DOUBLE_TAP_ENABLED = "doubleTapEnabled"
         private const val KEY_DOUBLE_TAP_DELAY = "doubleTapDelay"
@@ -169,6 +172,9 @@ data class TouchGestureConfig(
                     directHoldBehavior = normalizeDirectHoldBehavior(
                         obj.optString(KEY_DIRECT_HOLD_BEHAVIOR, MOUSE_BEHAVIOR_CLICK)
                     ),
+                    touchpadHoldBehavior = normalizeTouchpadHoldBehavior(
+                        obj.optString(KEY_TOUCHPAD_HOLD_BEHAVIOR, MOUSE_BEHAVIOR_NONE)
+                    ),
                     doubleTapEnabled = obj.optBoolean(KEY_DOUBLE_TAP_ENABLED, true),
                     doubleTapDelay = obj.optInt(KEY_DOUBLE_TAP_DELAY, DEFAULT_DELAY_MS),
                     twoFingerDragEnabled = obj.optBoolean(KEY_TWO_FINGER_DRAG_ENABLED, true),
@@ -207,6 +213,10 @@ data class TouchGestureConfig(
 
         private fun normalizeDirectHoldBehavior(value: String): String {
             return if (value == MOUSE_BEHAVIOR_CLICK || value == MOUSE_BEHAVIOR_NONE) value else MOUSE_BEHAVIOR_HOLD
+        }
+
+        private fun normalizeTouchpadHoldBehavior(value: String): String {
+            return if (value == MOUSE_BEHAVIOR_CLICK || value == MOUSE_BEHAVIOR_HOLD) value else MOUSE_BEHAVIOR_NONE
         }
 
         private fun normalizeMouseBehavior(value: String): String {

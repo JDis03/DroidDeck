@@ -382,6 +382,7 @@ class SessionActivity : ComponentActivity(), SurfaceHolder.Callback, com.droidde
     private var steamImportAsk by mutableStateOf<com.droiddeck.launcher.session.SteamImportPrompt.Ask?>(null)
     private var steamImportAnswered: String? = null
     private var directHoldBehavior by mutableStateOf(com.droiddeck.launcher.input.TouchGestureConfig.MOUSE_BEHAVIOR_CLICK)
+    private var touchpadHoldBehavior by mutableStateOf(com.droiddeck.launcher.input.TouchGestureConfig.MOUSE_BEHAVIOR_NONE)
     private var relativeMouseMode by mutableIntStateOf(0)
     @Volatile private var appliedRelativeMouseMode: Int? = null
     private val agentReadyListener: () -> Unit = {
@@ -1040,6 +1041,7 @@ class SessionActivity : ComponentActivity(), SurfaceHolder.Callback, com.droidde
         desktopKeyboardButton = com.droiddeck.launcher.input.DesktopKeyboardButton(this) { showPrimaryKeyboard() }
             .also { root.addView(it) }
         touchpad = TouchpadGestures(PointerGestures.slop(this), pointerListener)
+            .apply { holdBehavior = touchpadHoldBehavior }
         directTouchHold = DirectTouchHold(PointerGestures.slop(this), pointerListener, directTouchSink)
         touchSlop = PointerGestures.slop(this)
         threeFingerTap = com.droiddeck.launcher.input.ThreeFingerTap(PointerGestures.slop(this) * 2)
@@ -2110,11 +2112,9 @@ class SessionActivity : ComponentActivity(), SurfaceHolder.Callback, com.droidde
             onGestureSettings = { leaveImmersiveForDialog(); drawerOpen = false; gestureSettingsOpen = true },
             touchActive = drawerTouchMode(),
             directHoldBehavior = directHoldBehavior,
-            onDirectHoldBehavior = { value ->
-                val base = com.droiddeck.launcher.input.GesturePrefs.read(this@SessionActivity, gestureGame)
-                com.droiddeck.launcher.input.GesturePrefs.save(this@SessionActivity, gestureGame, base.copy(directHoldBehavior = value))
-                refreshGestureConfig()
-            },
+            onDirectHoldBehavior = ::saveDirectHoldBehavior,
+            touchpadHoldBehavior = touchpadHoldBehavior,
+            onTouchpadHoldBehavior = ::saveTouchpadHoldBehavior,
             relativeMouseMode = relativeMouseMode,
             onRelativeMouseMode = { mode ->
                 val base = com.droiddeck.launcher.input.GesturePrefs.read(this@SessionActivity, gestureGame)
@@ -4469,9 +4469,24 @@ class SessionActivity : ComponentActivity(), SurfaceHolder.Callback, com.droidde
         if (desiredOverlayPlanes != wanted) requestOverlayPlanes()
     }
 
+    private fun saveDirectHoldBehavior(value: String) = saveGestureConfig { it.copy(directHoldBehavior = value) }
+
+    private fun saveTouchpadHoldBehavior(value: String) = saveGestureConfig { it.copy(touchpadHoldBehavior = value) }
+
+    private fun saveGestureConfig(change: (com.droiddeck.launcher.input.TouchGestureConfig) -> com.droiddeck.launcher.input.TouchGestureConfig) {
+        val base = com.droiddeck.launcher.input.GesturePrefs.read(this, gestureGame)
+        com.droiddeck.launcher.input.GesturePrefs.save(this, gestureGame, change(base))
+        refreshGestureConfig()
+    }
+
     private fun refreshGestureConfig() {
         gestureConfig = com.droiddeck.launcher.input.GesturePrefs.read(this, gestureGame)
         directHoldBehavior = gestureConfig.directHoldBehavior
+        touchpadHoldBehavior = gestureConfig.touchpadHoldBehavior
+        if (::touchpad.isInitialized && touchpad.holdBehavior != touchpadHoldBehavior) {
+            touchpad.cancel()
+            touchpad.holdBehavior = touchpadHoldBehavior
+        }
         relativeMouseMode = gestureConfig.relativeMouseMode
         setRelativeMouse(relativeMouseMode)
         gestureTouchStreamGate.reset()

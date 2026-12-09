@@ -23,6 +23,7 @@ class TouchpadGestures(
             if (field != value) lastTapAt = 0L
             field = value
         }
+    var holdBehavior = TouchGestureConfig.MOUSE_BEHAVIOR_NONE
 
     private val handler = Handler(Looper.getMainLooper())
     private var lastX = 0f
@@ -53,11 +54,21 @@ class TouchpadGestures(
     private var holdDrag = false
     private var scrollLocked = false
     private var clicked = 0
+    private var heldRight = false
     private val longPress = Runnable {
         held = true
-        dragging = true
         listener.onLongPress()
-        press(PointerGestures.BTN_LEFT)
+        when (holdBehavior) {
+            TouchGestureConfig.MOUSE_BEHAVIOR_CLICK -> click(PointerGestures.BTN_RIGHT)
+            TouchGestureConfig.MOUSE_BEHAVIOR_HOLD -> {
+                heldRight = clicks
+                press(PointerGestures.BTN_RIGHT)
+            }
+            else -> {
+                dragging = true
+                press(PointerGestures.BTN_LEFT)
+            }
+        }
     }
     private val clickUp = Runnable { releaseClick() }
 
@@ -73,6 +84,11 @@ class TouchpadGestures(
         handler.postDelayed(clickUp, TouchTiming.CLICK_MS)
     }
 
+    private fun releaseRight() {
+        if (heldRight) listener.onButton(PointerGestures.BTN_RIGHT, false, x, y)
+        heldRight = false
+    }
+
     private fun releaseClick() {
         handler.removeCallbacks(clickUp)
         if (clicked != 0) listener.onButton(clicked, false, x, y)
@@ -82,6 +98,7 @@ class TouchpadGestures(
     fun cancel() {
         handler.removeCallbacks(longPress)
         releaseClick()
+        releaseRight()
         if (dragging) listener.onButton(PointerGestures.BTN_LEFT, false, x, y)
         dragging = false
         held = false
@@ -273,6 +290,7 @@ class TouchpadGestures(
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                 handler.removeCallbacks(longPress)
+                releaseRight()
                 val cancelled = event.actionMasked == MotionEvent.ACTION_CANCEL
                 when {
                     dragging -> listener.onButton(PointerGestures.BTN_LEFT, false, x, y)
