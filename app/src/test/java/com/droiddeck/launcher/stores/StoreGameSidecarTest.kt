@@ -157,9 +157,10 @@ class StoreGameSidecarTest {
                 "set /p DD_A=<\"%~dp0.droiddeck-epic-args\"",
                 "del \"%~dp0.droiddeck-epic-args\"",
                 "if exist \"%~dp0.droiddeck-epic-code\" del \"%~dp0.droiddeck-epic-code\"",
+                "if exist \"%~dp0.droiddeck-epic-ovt\" del \"%~dp0.droiddeck-epic-ovt\"",
                 "set \"DD_A=\" & %DD_P% \"%~dp0Binaries\\Win64\\Celeste.exe\" %DD_A% %*",
             ),
-            lines.subList(client + 1, client + 6),
+            lines.subList(client + 1, client + 7),
         )
         assertTrue(text.endsWith("%DD_A% %*\r\n"))
     }
@@ -179,7 +180,8 @@ class StoreGameSidecarTest {
             assertTrue(id, on > lines.indexOf("cd /d \"%~dp0\""))
             assertEquals(parentLines, lines.subList(on + 1, on + 6))
             assertEquals("if exist \"%~dp0.droiddeck-epic-args\" goto client", lines[on + 6])
-            assertEquals(3, lines.count { it.contains("%DD_P% \"%~dp0PlayGTAV.exe\"") })
+            // Unsigned, signed, signed with Epic's ownership token (MaliBridge -epicovt), and the client start.
+            assertEquals(4, lines.count { it.contains("%DD_P% \"%~dp0PlayGTAV.exe\"") })
         }
     }
 

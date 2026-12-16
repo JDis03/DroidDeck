@@ -159,6 +159,23 @@ class VkLinearDmabufTest(unittest.TestCase):
         for name in ("vkp_blit_image", "pass_finish"):
             self.assertIn("blit_to_layer(", function(source, name))
 
+    def test_driver_without_dmabuf_extension_does_not_import_dmabufs(self):
+        # MaliBridge issue #95: Maleoon 910 has no VK_EXT_external_memory_dma_buf; the import was made with that handle
+        # type anyway. Both extensions decide, the bridge's buffers are looked at first, and the refusal comes before any import.
+        vk = (SRC / "vk_present.c").read_text()
+        init = vk[vk.index("static const char *const import_exts[4]"):]
+        init = init[:init.index("g_drm_modifiers =")]
+        self.assertIn("g_dmabuf_ext", init)
+        self.assertIn('"VK_EXT_external_memory_dma_buf"', init)
+        body = function(vk, "vkp_image_import_dmabuf")
+        bridge = body.index("bridge_pages_lookup(fd, &bp)")
+        gate = body.index("vkp_dmabuf_import_possible(g_dmabuf_ext)")
+        first_import = body.index("import_linear_dmabuf(img, fd")
+        self.assertLess(bridge, gate)
+        self.assertLess(gate, first_import)
+        self.assertLess(gate, body.index("VkExternalMemoryImageCreateInfo extImg"))
+        self.assertIn("return NULL", body[gate:gate + 400])
+
 
 if __name__ == "__main__":
     unittest.main()

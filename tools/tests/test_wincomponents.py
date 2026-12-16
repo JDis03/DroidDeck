@@ -270,6 +270,18 @@ class WinComponentsTest(unittest.TestCase):
         _, notes = self.apply()
         self.assertEqual(notes, [])
 
+    def test_a_component_that_lands_later_is_the_only_one_named(self):
+        # Titanfall 2 (2026-10-30): d3dx9 was not ready at the first launches; the launch after it
+        # landed said "components vcredist2010_dll,vcredist2012_dll,d3dx9: 40 file(s) placed", read as all three again.
+        self.component("vcredist2010_dll", ["msvcr100"], {"system32/msvcr100.dll": b"vc"})
+        self.pick("vcredist2010_dll", "d3dx9")
+        self.apply()
+        self.component("d3dx9", ["d3dx9_43"], {"system32/d3dx9_43.dll": b"64", "syswow64/d3dx9_43.dll": b"32"})
+        _, notes = self.apply()
+        self.assertEqual(["components d3dx9: 2 file(s) placed, 0 removed (already in place: vcredist2010_dll)"], notes)
+        _, notes = self.apply()
+        self.assertEqual([], notes)
+
     def test_replaces_a_proton_builtin_symlink_and_keeps_the_prefix_spelling(self):
         self.component("xaudio", ["xaudio2_7"], {"syswow64/xaudio2_7.dll": b"native"})
         builtin = Path(self.tmp.name) / "proton/lib/wine/i386-windows/xaudio2_7.dll"
@@ -436,6 +448,108 @@ class WinComponentsTest(unittest.TestCase):
         self.assertIn("tweak is not in the store; kept the files it placed until it is installed again", notes)
         self.assertIn(ident, json.loads((self.compat / ".droiddeck-wincomponents.json").read_text())["registry"])
 
+    RUNTIMES = "Software\\Microsoft\\VisualStudio\\14.0\\VC\\Runtimes\\"
+    WOW_RUNTIMES = "Software\\Wow6432Node\\Microsoft\\VisualStudio\\14.0\\VC\\Runtimes\\"
+
+    def versioned_image(self, machine, major, minor, build, rbld=0):
+        # VS_FIXEDFILEINFO: signature, struct version, file version MS, file version LS
+        info = (0xFEEF04BD).to_bytes(4, "little") + (0x10000).to_bytes(4, "little") \
+            + ((major << 16) | minor).to_bytes(4, "little") + ((build << 16) | rbld).to_bytes(4, "little")
+        return self.pe_image(machine) + b"\0" * 64 + info + b"\0" * 36
+
+    def visual_cpp_14(self, cid, version=(14, 42, 34433)):
+        names = ["concrt140", "msvcp140", "vcruntime140", "vcruntime140_1"]
+        files = {}
+        for name in names:
+            files["system32/%s.dll" % name] = self.versioned_image(0x8664, *version)
+            files["syswow64/%s.dll" % name] = self.versioned_image(0x14C, *version)
+        del files["syswow64/vcruntime140_1.dll"]
+        self.component(cid, names, files)
+
+    def prefix_registry(self, extra=""):
+        self.compat.joinpath("pfx").mkdir(parents=True, exist_ok=True)
+        system = self.compat / "pfx/system.reg"
+        system.write_text("WINE REGISTRY Version 2\n;; All keys relative to \\\\Machine\n\n#arch=win64\n" + extra)
+        return system
+
+    def registry(self):
+        return MODULE["RegistryFile"](self.compat / "pfx/system.reg")
+
+    def test_visual_cpp_14_on_arm64ec_proton_marks_the_arm64_x64_and_x86_runtimes_installed(self):
+        # Final Fantasy Resonance, Mali-G1-Ultra, 11-24: with the 2015-2022 DLL components on, its own check still asked
+        # for "Microsoft Visual C++ 2015-2022 Redistributable (arm64)": the components placed DLLs but no Runtimes keys.
+        proton = self.proton()
+        self.prefix_registry()
+        self.visual_cpp_14("vcredist2022_dll")
+        self.visual_cpp_14("vcredist2015_dll")
+        self.pick("vcredist2022_dll", "vcredist2015_dll")
+        _, notes = self.apply(proton)
+        reg = self.registry()
+        for view in (self.RUNTIMES, self.WOW_RUNTIMES):
+            for arch in ("arm64", "x64", "x86"):
+                self.assertEqual(reg.get(view + arch, "Installed"), '"Installed"=dword:00000001', view + arch)
+                self.assertEqual(reg.get(view + arch, "Version"), '"Version"="v14.42.34433.00"', view + arch)
+                self.assertEqual(reg.get(view + arch, "Major"), '"Major"=dword:0000000e')
+                self.assertEqual(reg.get(view + arch, "Minor"), '"Minor"=dword:0000002a')
+                self.assertEqual(reg.get(view + arch, "Bld"), '"Bld"=dword:00008681')
+                self.assertEqual(reg.get(view + arch, "Rbld"), '"Rbld"=dword:00000000')
+        self.assertTrue(any("registry value(s) written" in note for note in notes), notes)
+        before = (self.compat / "pfx/system.reg").read_text()
+        _, notes = self.apply(proton)
+        self.assertEqual(notes, [])
+        self.assertEqual((self.compat / "pfx/system.reg").read_text(), before)
+
+    def test_visual_cpp_14_on_x64_proton_marks_x64_and_x86_but_not_arm64(self):
+        proton = self.proton(arm=False)
+        self.prefix_registry()
+        self.visual_cpp_14("vcredist2022_dll")
+        self.pick("vcredist2022_dll")
+        self.apply(proton)
+        reg = self.registry()
+        self.assertEqual(reg.get(self.RUNTIMES + "x64", "Installed"), '"Installed"=dword:00000001')
+        self.assertEqual(reg.get(self.WOW_RUNTIMES + "x86", "Installed"), '"Installed"=dword:00000001')
+        self.assertIsNone(reg.get(self.RUNTIMES + "arm64", "Installed"))
+        self.assertIsNone(reg.get(self.WOW_RUNTIMES + "arm64", "Installed"))
+
+    def test_a_newer_runtime_already_marked_in_the_prefix_is_kept(self):
+        proton = self.proton()
+        newer = "[Software\\\\Microsoft\\\\VisualStudio\\\\14.0\\\\VC\\\\Runtimes\\\\x64] 1700000000\n" \
+                '"Installed"=dword:00000001\n"Version"="v14.51.36247.00"\n"Bld"=dword:00008da7\n'
+        self.prefix_registry(newer)
+        self.visual_cpp_14("vcredist2022_dll")
+        self.pick("vcredist2022_dll")
+        self.apply(proton)
+        reg = self.registry()
+        self.assertEqual(reg.get(self.RUNTIMES + "x64", "Version"), '"Version"="v14.51.36247.00"')
+        self.assertEqual(reg.get(self.RUNTIMES + "x64", "Bld"), '"Bld"=dword:00008da7')
+        self.assertEqual(reg.get(self.RUNTIMES + "arm64", "Version"), '"Version"="v14.42.34433.00"')
+        self.pick()
+        self.apply(proton)
+        reg = self.registry()
+        self.assertEqual(reg.get(self.RUNTIMES + "x64", "Version"), '"Version"="v14.51.36247.00"')
+        self.assertIsNone(reg.get(self.RUNTIMES + "arm64", "Installed"))
+
+    def test_turning_visual_cpp_14_off_takes_its_runtime_marks_back_out(self):
+        proton = self.proton()
+        self.prefix_registry()
+        self.visual_cpp_14("vcredist2022_dll")
+        self.pick("vcredist2022_dll")
+        self.apply(proton)
+        self.pick()
+        self.apply(proton)
+        reg = self.registry()
+        for arch in ("arm64", "x64", "x86"):
+            self.assertIsNone(reg.get(self.RUNTIMES + arch, "Installed"))
+            self.assertIsNone(reg.get(self.WOW_RUNTIMES + arch, "Version"))
+
+    def test_a_component_without_vcruntime140_writes_no_runtime_marks(self):
+        proton = self.proton()
+        self.prefix_registry()
+        self.component("vc2013", ["msvcr120"], {"system32/msvcr120.dll": self.versioned_image(0x8664, 12, 0, 40664)})
+        self.pick("vc2013")
+        self.apply(proton)
+        self.assertNotIn("Runtimes", (self.compat / "pfx/system.reg").read_text())
+
     def test_no_selection_touches_nothing(self):
         self.assertEqual(self.apply(), ([], []))
         self.assertFalse(self.compat.exists())
@@ -478,6 +592,14 @@ class WinComponentsTest(unittest.TestCase):
     def test_overrides_value_last_word_wins_and_refuses_junk(self):
         self.assertEqual(MODULE["overrides_value"](["a", "b=n", "a=b", "bad;name", "c=x"]), "b=n;a=b")
 
+    def test_overrides_value_mscoree_native_keeps_the_builtin_behind_it(self):
+        # dotnet40's override_dll mscoree native: Wine's builtin loader stays behind the native one.
+        self.assertEqual(MODULE["overrides_value"](["mscoree=n"]), "mscoree=n,b")
+        self.assertEqual(MODULE["overrides_value"](["mscoree=b"]), "mscoree=b")
+        self.assertEqual(MODULE["overrides_value"](["mscoree"]), "mscoree=n,b")
+        # Other DLLs keep native-only when a component asks for it.
+        self.assertEqual(MODULE["overrides_value"](["d3dcompiler_47=n", "mscoree=n"]), "d3dcompiler_47=n;mscoree=n,b")
+
 
     def prefix_dll(self, arch, name, data=None, link=None):
         path = self.pfx / arch / name
@@ -508,12 +630,15 @@ class WinComponentsTest(unittest.TestCase):
         self.assertEqual(MODULE["overrides_value"](names), "mscoree=n,b")
 
     def test_a_native_only_override_stays_native_when_the_native_dll_is_there(self):
-        self.component("dotnet48", ["mscoree=n"], {})
+        # MaliBridge build: mscoree always keeps Wine's builtin behind the native one (f19fb40c1, dotnet40), so upstream's
+        # case is checked on another native-only DLL; mscoree itself stays n,b with its native copy there.
+        self.component("dotnet48", ["mscoree=n", "fusion=n"], {})
         for arch in ("system32", "syswow64"):
             self.prefix_dll(arch, "mscoree.dll", b"MZ" + b"\0" * 62 + b"Microsoft .NET runtime")
+            self.prefix_dll(arch, "fusion.dll", b"MZ" + b"\0" * 62 + b"Microsoft .NET fusion")
         self.pick("dotnet48")
         names, notes = self.apply()
-        self.assertEqual(MODULE["overrides_value"](names), "mscoree=n")
+        self.assertEqual(MODULE["overrides_value"](names), "mscoree=n,b;fusion=n")
         self.assertFalse([n for n in notes if "has no native DLL" in n])
 
     def test_a_native_only_override_with_one_architecture_missing_keeps_the_other_native(self):

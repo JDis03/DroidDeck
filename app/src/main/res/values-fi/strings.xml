@@ -210,6 +210,7 @@
     <string name="session_end_steam_download">Steam-asiakasohjelmaa ei voitu ladata. Verkkosi tai VPN saattaa estää Steamin palvelimet; tarkista yhteys ja yritä uudelleen.</string>
     <string name="session_end_steam_setup">Steam-asiakasohjelmaa ei voitu ottaa käyttöön. Tarkista yhteys ja vapaa tallennustila ja yritä uudelleen.</string>
     <string name="session_end_fex_missing">%1$s on tehty x86-tietokoneille ja käynnistyy FEXin kautta, jota ei ole vielä asennettu. Käynnistä Steam kerran kirjautuneena ja anna sen ladata FEX ja Steam Linux Runtime, sitten käynnistä tämä uudelleen.</string>
+    <string name="session_end_re5_tool">Resident Evil 5 tarvitsee DroidDeck-Proton 11-11.10:n käynnistyäkseen. Valitse se pelille Steamissa (Ominaisuudet &gt; Yhteensopivuus) tai asenna se Proton-luettelosta.</string>
     <string name="add_app_flatpak_hint">Flathub-sovellustunnus tai sen Flathub-sivu. Flatpak otetaan käyttöön ensin, jos sitä ei ole vielä otettu.</string>
     <string name="add_app_file">Tiedosto</string>
     <string name="add_app_no_file">Ei valittua tiedostoa</string>
@@ -1431,6 +1432,15 @@
     <string name="load_desktop_detail">Valmistellaan työpöytää</string>
     <string name="load_opening">Avataan</string>
     <string name="load_opening_detail">Odotetaan ensimmäistä kuvaa</string>
+    <string name="ff_stalled">Ei kuvaa %1$d sekunnin jälkeen. %2$s Jos tilanne ei muutu, peruuta ja napauta Send logs to MaliBridge.</string>
+    <string name="ff_gpu_call">%1$s on jumissa laitteen GPU-ajurissa (%2$s, %3$d s).</string>
+    <string name="ff_gpu_wait">%1$s odottaa laitteen GPU:ta (%2$s, %3$d s).</string>
+    <string name="ff_gamescope">gamescope, joka tuo Steamin näytölle, ei ole käynnissä.</string>
+    <string name="ff_xwayland">Xwayland, näyttö johon Steam piirtää, ei ole käynnistynyt.</string>
+    <string name="ff_screen_refused">Steamin kuvat saapuvat, mutta laitteen GPU-ajuri kieltäytyy näyttämästä niitä.</string>
+    <string name="ff_steam_process">Steam ei ole käynnistynyt.</string>
+    <string name="ff_steam_ui">Steam on käynnissä, mutta sen käyttöliittymä (steamwebhelper) ei ole käynnistynyt.</string>
+    <string name="ff_steam_window">Steam on käynnissä, mutta ei ole vielä piirtänyt ikkunaansa.</string>
     <string name="load_starting_steam">Käynnistetään Steamia</string>
     <string name="load_ended">Istunto päättyi</string>
     <string name="load_step">Vaihe %1$d/%2$d</string>
@@ -1477,7 +1487,8 @@
     <string name="proton_queued">Odottaa aiempaa pyyntöä</string>
     <string name="proton_not_installed">Ei asennettu</string>
     <string name="proton_update_available">Päivitys saatavilla → %1$s</string>
-    <string name="proton_remove_older">Poista vanhat %1$s-versiot</string>
+    <string name="proton_needed_for">Tarvitaan: %1$s → %2$s</string>
+    <string name="proton_remove_older">Poista vanhat %1$s</string>
     <string name="proton_remove_older_body">Poistaa %1$s. Näihin versioihin asetetut pelit on vaihdettava toiseen Protoniin.</string>
     <string name="proton_remove_body">Tähän versioon asetetut pelit on vaihdettava toiseen Protoniin.</string>
     <string name="proton_install_now">Asenna nyt</string>
@@ -2397,11 +2408,9 @@
     <string name="drivers_mali_bridge_auto">Mikään avoin ajuri ei vielä tue tätä Mali-mallia: Mali-silta on käytössä.</string>
     <string name="upd_block_non_adreno_test">Tämä on ei-Snapdragon-testiversio: viralliset versiot toimivat täällä vain Adreno-laitteilla, joten niitä ei asenneta sen päälle. Uudet testiversiot löytyvät osoitteesta github.com/The412Banner/droiddeck-nonadreno-drivers.</string>
     <string name="session_killed_for_memory">Edellinen istunto päättyi, koska Android sulki DroidDeck-sovelluksen vapauttaakseen muistia; kyse ei ollut kaatumisesta. Sulje muut sovellukset tai alenna pelin tekstuuriasetuksia ja yritä uudelleen.</string>
-    <string name="drivers_route_venus">Mali (Venus)</string>
     <string name="drivers_route_bridge">Mali-silta</string>
     <string name="drivers_mali_no_pair_auto">Mikään avoin ajuri ei vielä tue tätä Mali-mallia: %1$s on käytössä puhelimen oman ajurin päällä.</string>
     <string name="drivers_mali_unpublished_auto">%1$s ei ole vielä julkaistu: %2$s on käytössä julkaisuun asti.</string>
-    <string name="drivers_mali_old_vulkan_bridge">%1$s ei ole saatavilla, ja tämän puhelimen ajuri ilmoittaa Vulkan-versioksi %2$s (Venus vaatii Vulkan 1.2:n): Mali-silta on käytössä.</string>
     <string name="drivers_mali_bridge_fallback">%1$s ei ole vielä julkaistu: Mali-silta on käytössä julkaisuun asti.</string>
     <string name="cmgr_powervr_dxvk_queued">Jonossa: %1$s (odottaa eri ajuria ajonajalle)</string>
     <string name="cmgr_powervr_dxvk_managed">DXVK tulee järjestelmän PowerVR-ajonajalta. Muut DXVK-paketit voidaan tallentaa, mutta niitä ei oteta käyttöön tämän ajurin kanssa.</string>
@@ -2647,6 +2656,9 @@
     <string name="epic_client_checking">Tarkistetaan uusinta versiota…</string>
     <string name="epic_client_unpacking">Puretaan…</string>
     <string name="epic_client_unreachable">Latauspalvelin ei vastannut</string>
+    <string name="epic_client_not_offered">Epic ei tarjoa Linux-käynnistintään ladattavaksi tällä hetkellä</string>
+    <string name="epic_launch_signed_out">%1$s tarvitsee Epic-kirjautumisesi. Kirjaudu Epic Gamesiin Kaupat-sivulla ja käynnistä peli uudelleen.</string>
+    <string name="epic_launch_no_code">Epic-kirjautumista ei saatu pelille %1$s. Tarkista internetyhteys ja käynnistä peli uudelleen.</string>
     <string name="epic_client_needs_fex">Epic Games Launcher tarvitsee FEXin, jonka Steam lataa. Avaa launcher uudelleen, kun Steam on käynnistynyt.</string>
     <string name="epic_client_download_failed">Lataus epäonnistui: %1$s</string>
     <string name="epic_client_unpack_failed">Launcherin purkaminen epäonnistui: %1$s</string>
@@ -2950,9 +2962,6 @@
     <string name="gog_achievements_enable_store">Ota GOG-saavutukset käyttöön kauppa-asetuksissa</string>
     <string name="gog_achievements_unavailable">Saavutukset ei käytettävissä; tarkista istunnon lokit</string>
     <string name="achievement_unlocked">Saavutus avattu</string>
-    <string name="setup_gpu_venus_off">Mali (Venus): pois päältä</string>
-    <string name="setup_gpu_venus_on">Mali (Venus): päällä</string>
-    <string name="setup_gpu_venus_host_too_old">Laitteella %1$s käytössä oleva ajuri ilmoittaa Vulkan-versioksi %2$s. Mali (Venus) vaatii Vulkan 1.2:n tai uudemman (gamescope ei käynnisty vanhemmilla versioilla), joten istunnot ohittavat Venus-vaihtoehdon ja käyttävät sen sijaan PanVK-ajuriparia.</string>
     <string name="touch_paste">Liitä</string>
     <string name="touch_left_stick">Vasen tatti</string>
     <string name="touch_right_stick">Oikea tatti</string>
@@ -3886,10 +3895,12 @@
     <string name="integration_wifi_denied">Sijainti estetty · salli se Sovelluksen tiedoissa</string>
     <string name="integration_brightness_hint">Steamin liukusäädin säätää näytön kirkkautta</string>
     <string name="integration_home_hint">Koti avaa Steam-valikon istunnossa</string>
+    <string name="integration_brightness_needed">Ota Kirkkaus käyttöön kohdassa Käyttöönotto → Steam-integraatio</string>
     <string name="integration_shortcuts_hint">Alt+Tab, Win-näppäin ja Koti-painike pysyvät istunnossa</string>
     <string name="integration_shortcuts_maybe_restricted">Harmaana Androidissa? Sovelluksen tiedot → ⋮ → Salli rajoitetut asetukset</string>
     <string name="integration_shortcuts_restricted">Androidin estämä · Sovelluksen tiedot → ⋮ → Salli rajoitetut asetukset</string>
-    <string name="integration_brightness_needed">Ota Kirkkaus käyttöön kohdassa Käyttöönotto → Steam-integraatio</string>
+    <string name="integration_shortcuts_service">DroidDeckin järjestelmänäppäimet</string>
+    <string name="integration_shortcuts_service_description">Pitää Alt+Tabin, Win-näppäimen ja Koti-painikkeen aktiivisessa DroidDeck-istunnossa Androidin sijaan.</string>
     <string name="setup_gpu_bridge_off">Mali-silta: pois</string>
     <string name="setup_gpu_bridge_unusable">%1$s ei voi käyttää Mali-siltaa (se vaatii Mali-GPU:n, jolla ei ole järjestelmäajurireittiä), joten tällä kytkimellä ei ole vaikutusta tässä.</string>
     <string name="setup_gpu_bridge_on">Mali-silta: päällä</string>
@@ -4002,6 +4013,7 @@
     <string name="gog_repair_action">Korjaa tiedostot</string>
     <string name="gog_refresh_action">Päivitä asennus</string>
     <string name="gog_select_patch">Valitse</string>
+    <string name="rail_library">MaliBridge</string>
     <string name="stores_gamejolt_not_owned">Ei Game Jolt-kirjastossasi</string>
     <string name="stores_gamejolt_no_build">Ei Windows-latausta tälle pelille</string>
     <string name="stores_gamejolt_no_exe">Latauksesta ei löytynyt Windows-peliä</string>
@@ -4052,6 +4064,8 @@
     <string name="input_layout_import_failed">Tätä asettelua ei voitu tuoda</string>
     <string name="epic_third_party_managed">Asennetaan sovelluksen %1$s kautta</string>
     <string name="theme_white_red">Helakanpunainen lumi</string>
+    <string name="game_start_cue">Peli käynnistyy vielä. Joillakin peleillä kestää minuutti ennen ensimmäistä kuvaa.</string>
+    
     <string name="theme_white_red_detail">Valkoiset pinnat punaisin korostuksin.</string>
     <string name="rail_soundtracks">Soundtrackit</string>
     <string name="rail_music">Musiikki</string>
@@ -4151,6 +4165,18 @@
     <string name="theme_custom_warning">Varoitus</string>
     <string name="hud_only_during_game">Näytä HUD vain pelin aikana</string>
     <string name="hud_only_during_game_hint">Piilota HUD, kun pelin ruutuja ei havaita.</string>
+    <!-- restored from MaliBridge side (upstream #2853 removed the manual memory controls; PerformanceDialog still uses them) -->
+    <string name="perf_memory">Muisti</string>
+    <string name="perf_cap_auto">Ajurin oletus</string>
+    <string name="perf_zram_client">Pakkaa Steam pelin ollessa käynnissä</string>
+    <string name="perf_zram_client_hint">20 s pelin käynnistymisen jälkeen Steam-asiakasohjelma pakataan zRAMiin, jotta pelille jää enemmän muistia, ja luetaan takaisin, kun peli sulkeutuu. Poista tämä käytöstä, jos istunto sulkeutuu pian pelien käynnistymisen jälkeen. Yllä oleva RAM-raja pakkaa silti Steamin, kun istunto ylittää sen.</string>
+    <string name="perf_ram_cap">RAM-raja</string>
+    <string name="perf_ram_cap_hint">Koskee aikaa, jolloin Steam-asiakasohjelma on käynnissä, Steam-tilassa tai työpöydältä. Kun istunto käyttää tätä enemmän, Steam ja sen jälkeen istunnon muut tuetut prosessit pakataan zRAMiin. Pehmeä raja: mitään ei suljeta, mutta pelit voivat nykiä, kun sivuja luetaan takaisin.</string>
+    <string name="perf_ram_cap_unavailable">Vaatii zRAM-swapin, jota tässä laitteessa ei ole.</string>
+    <string name="perf_vram_cap">VRAM-raja</string>
+    <string name="perf_vram_cap_hint">Ilmoittaa tämän videomuistibudjetin Direct3D 9–12 -peleille muistin käytön vähentämiseksi. Pelit voivat ylittää sen; tämä ei lisää GPU-sivutusta eikä takaa suojaa muistin loppumisesta johtuvilta kaatumisilta. Tulee voimaan seuraavassa istunnossa.</string>
+    <string name="perf_gpuclock_hint">Vain Adreno. Vähemmän nykäyksiä, enemmän akun kulutusta ja lämpöä.</string>
+    <string name="drawer_second_screen_mode">Tila</string>
     <string name="steam_store_close_steam">Sulje Steam ensin</string>
     <string name="steam_store_session_wait">Keskeytä Steam-lataus ensin</string>
     <string name="steam_store_linux_build">Tämä peli asentaa Linux-versionsa. Asenna se Steamista.</string>

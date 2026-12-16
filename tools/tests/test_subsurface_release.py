@@ -11,7 +11,7 @@ SOURCE = REPO / 'app/src/main/cpp/waylandcomp/src/compositor.c'
 FUNCTIONS = (
     'pending_release_free', 'pending_releases_forget_surface', 'pending_releases_cancel',
     'pending_releases_apply', 'sync_holder', 'pending_releases_rehold', 'on_pending_release_buffer_destroyed',
-    'arm_release_timer', 'release_due_buffers', 'release_buffer', 'buffer_shown_elsewhere',
+    'arm_release_timer', 'release_due_buffers', 'release_buffer', 'buffer_shown_on', 'pending_release_of', 'buffer_release_now',
     'drop_dmabuf',
 )
 
@@ -41,8 +41,9 @@ class SubsurfaceReleaseTest(unittest.TestCase):
         start = cls.source.index('struct pending_release {')
         end = cls.source.index('\n};\n', start) + 4
         parts = [extract_function(cls.source, name) for name in FUNCTIONS]
-        depth = re.search(r'^#define RELEASE_PACE_DEPTH \d+$', cls.source, re.MULTILINE).group(0)
-        code = depth + '\n' + cls.source[start:end] + '\n'.join(p[0] for p in parts) + '\n' + '\n'.join(p[1] for p in parts) + '\n'
+        depth = re.search(r'^#define RELEASE_PACE_DEPTH \d+$', cls.source, re.MULTILINE)
+        code = (depth.group(0) + '\n' if depth else '') + \
+            cls.source[start:end] + '\n'.join(p[0] for p in parts) + '\n' + '\n'.join(p[1] for p in parts) + '\n'
         cls.temp = tempfile.TemporaryDirectory(prefix='droiddeck-subsurface-release-')
         cls.addClassCleanup(cls.temp.cleanup)
         folder = Path(cls.temp.name)

@@ -43,7 +43,7 @@ fun ResolutionRow(
     ) + if (customFollow) " (${size.first}×${size.second})" else "") + (custom to if (selected in choices || linked) stringResource(R.string.mode_res_custom)
         else stringResource(R.string.mode_res_custom_value, size.first, size.second))
     ChoiceRow(host, id, title,
-        stringResource(R.string.common_applies_next_session),
+        stringResource(R.string.display_resolution_hint),
         options, if (linked || selected in choices) selected else if (customFollow) SessionDisplay.FOLLOW_CUSTOM else custom, chipModifier = chipModifier,
         onPick = { value ->
             if (value == custom) editCustom = true

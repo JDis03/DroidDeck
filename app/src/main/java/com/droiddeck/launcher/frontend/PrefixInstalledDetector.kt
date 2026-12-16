@@ -1,5 +1,6 @@
 package com.droiddeck.launcher.frontend
 
+import com.droiddeck.launcher.files.guestFiles
 import org.json.JSONObject
 import java.io.File
 
@@ -31,14 +32,14 @@ object PrefixInstalledDetector {
 
     private fun fileIgnoringCase(pfx: File, rel: String): Boolean {
         val target = File(pfx, rel)
-        return target.parentFile?.listFiles()?.any { it.isFile && it.name.equals(target.name, ignoreCase = true) } == true
+        return target.parentFile?.guestFiles()?.any { it.isFile && it.name.equals(target.name, ignoreCase = true) } == true
     }
 
     private fun hasPhysX(pfx: File): Boolean {
         for (pf in arrayOf("drive_c/Program Files", "drive_c/Program Files (x86)")) {
             val base = File(pfx, pf)
             if (File(base, "NVIDIA Corporation/PhysX").isDirectory) return true
-            if (base.listFiles()?.any { it.isDirectory && it.name.contains("PhysX", ignoreCase = true) } == true) return true
+            if (base.guestFiles()?.any { it.isDirectory && it.name.contains("PhysX", ignoreCase = true) } == true) return true
         }
         return false
     }

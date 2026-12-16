@@ -1,0 +1,60 @@
+{
+ "schema": 1,
+ "version": 1,
+ "about": "Settings MaliBridge applies to a Steam game by itself (KnownGames.kt). Keyed by Steam app id; each entry may carry a 'when' (gpu: deviceName substrings, any of them; driverMin/driverMax: Mali driver release like r32p1, inclusive; vulkanBelow/vulkanAtLeast: the Vulkan games see; bridge: only in Mali bridge sessions). Fields: tool (proton-experimental-arm64, proton-11-arm64, droiddeck-proton-11-11.10), dxvk (a version on the Nightlies, e.g. 1.10.3), fexPreset (a FEX preset id), env (KEY: VALUE for the game), bridge (VKBRIDGE_ KEY: VALUE, written to <bridge cache dir>/presets/<appid>.env). Only entries with evidence; 'source' says what it is based on. Titles with no entry follow the default tool. touchUnderLock (apart from games, keyed by Steam app id, name + source): games whose fingers stay touches while the game holds the pointer lock (Direct touch: press, drag, lift; a still finger is a left press), instead of the camera swipe; the game's Relative mouse setting in the session menu wins (Off = touch, On = camera swipe, Auto = this list). Only touch-driven games (cards, puzzles, point-and-click, strategy, management) seen taking the lock in player logs, never mouse-look games.",
+ "defaultTool": "proton-experimental-arm64",
+ "games": {
+  "322330": [
+   {
+    "name": "Don't Starve Together",
+    "when": {"bridge": true},
+    "env": {"PROTON_USE_WINED3D": "1"},
+    "source": "Tested on a Galaxy Tab S11 Ultra (Mali-G925): the default path closes a few seconds after start; WineD3D plays at 60 fps."
+   }
+  ],
+  "220": [
+   {
+    "name": "Half-Life 2",
+    "when": {"bridge": true, "vulkanBelow": "1.3"},
+    "dxvk": "1.10.3",
+    "source": "Player report, OnePlus phone (Mali-G710, Vulkan 1.1): starts with DXVK 1.10.3; Proton's own DXVK needs Vulkan 1.3."
+   }
+  ],
+  "294100": [
+   {
+    "name": "RimWorld",
+    "when": {"bridge": true, "vulkanBelow": "1.3"},
+    "dxvk": "1.10.3",
+    "source": "Player report, OnePlus Ace 2V (Mali-G710, Vulkan 1.1): plays with DXVK 1.10.3; Proton's own DXVK needs Vulkan 1.3."
+   }
+  ],
+  "560430": [
+   {
+    "name": "Indiana Jones and the Emperor's Tomb",
+    "when": {"bridge": true},
+    "fexPreset": "STABILITY",
+    "source": "Player report, POCO X8 Pro (Mali-G720 MC8): the faster CPU presets stop it at start; Stability runs about 30 fps."
+   }
+  ],
+  "335300": [
+   {
+    "name": "DARK SOULS II: Scholar of the First Sin",
+    "when": {"bridge": true},
+    "tool": "proton-experimental-arm64",
+    "source": "Tested on a Galaxy Tab S11 Ultra (Mali-G925): on DroidDeck-Proton 11-11.10 the screen stays black at 60 fps (also with Proton Experimental's DXVK); Proton Experimental draws the title screen at 60 fps."
+   }
+  ],
+  "21690": [
+   {
+    "name": "Resident Evil 5",
+    "when": {"bridge": true},
+    "tool": "droiddeck-proton-11-11.10",
+    "source": "Tested on a Galaxy Tab S10+ (Mali-G720) and S11 Ultra (Mali-G925): starts and plays only on DroidDeck-Proton 11-11.10, where MaliBridge's FEX and movie fixes act; other Protons close it at start."
+   }
+  ]
+ },
+ "touchUnderLock": {
+  "1629520": {"name": "A Little To The Left", "source": "Player logs: the game takes the pointer lock while played with Direct touch, so a drag only turned the camera; drag-and-drop puzzle; the player could tap but not drag or long-press items."},
+  "4459590": {"name": "Slotbound", "source": "Player logs: the game takes the pointer lock while played with Direct touch, so a drag only turned the camera; card and slot game; the player said its controls did not work with touch."}
+ }
+}

@@ -44,6 +44,26 @@ object DeviceReport {
         }
     }
 
+    /**
+     * The section added to device.txt when the session ends (LOG-DESIGN G12, LOG-REVIEW 7): free storage at the end (a full
+     * phone makes every later write fail without a word) and every source this session could not read, with why.
+     */
+    fun appendEnd(context: Context, target: File) {
+        try {
+            val b = StringBuilder("\nAt the session's end (${SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())})\n")
+            b.append("-".repeat(b.length - 2)).append('\n')
+            runCatching {
+                val fs = StatFs(context.filesDir.path)
+                b.append("App storage free".padEnd(23)).append(' ').append(FileUtils.sizeToString(fs.availableBlocksLong * fs.blockSizeLong)).append('\n')
+            }
+            b.append(Readability.section())
+            target.appendText(b.toString())
+        } catch (e: Exception) {
+            Log.w(TAG, "could not add the end section to $target", e)
+        }
+    }
+
+    /** Name of an ApplicationExitInfo reason code, so a report says "LOW_MEMORY" instead of "3". */
     internal fun exitReasonName(reason: Int): String = when (reason) {
         0 -> "UNKNOWN"
         1 -> "EXIT_SELF"
@@ -66,6 +86,11 @@ object DeviceReport {
         else -> "REASON_$reason"
     }
 
+    /** The "Linux driver" line when the player picked none. A bridge session never uses the runtime's Turnip. */
+    internal fun defaultLinuxDriverLabel(bridge: Boolean): String =
+        if (bridge) com.droiddeck.launcher.gpu.GpuInfo.BRIDGE_SESSION_LINE
+        else "runtime default (the Turnip built into the runtime)"
+
     internal fun thermalStatusName(status: Int): String = when (status) {
         0 -> "NONE"
         1 -> "LIGHT"
@@ -75,6 +100,73 @@ object DeviceReport {
         5 -> "EMERGENCY"
         6 -> "SHUTDOWN"
         else -> "STATUS_$status"
+    }
+
+    /** Settings names worth reading for a performance report (DIAG-EVERYTHING R5): power/game/refresh modes of any vendor. */
+    private val PERF_SETTING = Regex("(power|perf|game|thermal|boost|fps|refresh|saver|battery|turbo|cpu|gpu|frame)", RegexOption.IGNORE_CASE)
+    private val PERF_SETTING_NOT = Regex("(name|owner|ssid|account|token|id$|_id_|password|email|phone)", RegexOption.IGNORE_CASE)
+
+    internal fun perfSettingWanted(key: String): Boolean = PERF_SETTING.containsMatchIn(key) && !PERF_SETTING_NOT.containsMatchIn(key)
+
+    /** One device.txt line: the label in a 24-column field, always at least one space before the value (T29 S10+: labels longer
+     *  than the column ran into their values, 'Ignoring battery optimisationfalse'). */
+    internal fun row(key: String, value: Any?): String = key.padEnd(23) + " " + (value ?: "unknown")
+
+    /** droiddeck-env's content and where it came from, whether diagnostics are on or off (a DD_DIAG_ALL=0 file hid its origin). */
+    internal fun switchFileRows(f: File, ownerUid: Int?): List<Pair<String, String>> = listOf(
+        "droiddeck-env" to (FileUtils.readString(f)?.trim()?.replace('\n', ' ')?.ifEmpty { "(present, empty)" } ?: "(present)"),
+        "droiddeck-env origin" to envFileOrigin(f.lastModified(), f.length(), ownerUid),
+    )
+
+    /** Where droiddeck-env came from (GH55: VKBRIDGE_* in it and nobody knew why): the app never writes it. */
+    internal fun envFileOrigin(modifiedMs: Long, bytes: Long, ownerUid: Int?): String =
+        "changed ${SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(Date(modifiedMs))}, $bytes bytes, " +
+            (if (ownerUid == null) "owner unknown" else "owner uid $ownerUid") +
+            "; the app never writes this file (made by hand, adb or a file manager)"
+
+    internal fun standbyBucketName(bucket: Int): String = when (bucket) {
+        5 -> "EXEMPTED"
+        10 -> "ACTIVE"
+        20 -> "WORKING_SET"
+        30 -> "FREQUENT"
+        40 -> "RARE"
+        45 -> "RESTRICTED"
+        50 -> "NEVER"
+        else -> "BUCKET_$bucket"
+    }
+
+    /* Test builds (DIAG-EVERYTHING R5/R9): what the phone's own power, game and refresh settings say, and how Android treats the app in
+     * the background. Each Settings table is read once; a ROM that refuses says so in "What this phone did not let us read". */
+    private fun diagSections(context: Context, k: (String, Any?) -> Unit, h: (String) -> Unit) {
+        h("Android background state")
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            k("App standby bucket", runCatching {
+                standbyBucketName((context.getSystemService(Context.USAGE_STATS_SERVICE) as android.app.usage.UsageStatsManager).appStandbyBucket)
+            }.getOrNull())
+            k("Background restricted", runCatching {
+                (context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager).isBackgroundRestricted
+            }.getOrNull())
+        }
+        h("Power, game and refresh settings")
+        for ((table, uri) in listOf("system" to Settings.System.CONTENT_URI, "global" to Settings.Global.CONTENT_URI, "secure" to Settings.Secure.CONTENT_URI)) {
+            val rows = runCatching {
+                context.contentResolver.query(uri, arrayOf("name", "value"), null, null, null)?.use { c ->
+                    val found = ArrayList<Pair<String, String>>()
+                    while (c.moveToNext() && found.size < 80) {
+                        val name = c.getString(0) ?: continue
+                        if (perfSettingWanted(name)) found += name to (c.getString(1)?.take(120) ?: "null")
+                    }
+                    found
+                }
+            }
+            rows.onSuccess { list ->
+                if (list == null) Readability.refused("settings $table", "query returned nothing")
+                else {
+                    Readability.ok("settings $table", "${list.size} matching")
+                    list.sortedBy { it.first }.forEach { (n, v) -> k("$table $n", v) }
+                }
+            }.onFailure { Readability.refused("settings $table", "query: ${Readability.why(it)}") }
+        }
     }
 
     internal fun gameModeName(mode: Int): String = when (mode) {
@@ -101,7 +193,7 @@ object DeviceReport {
             b.append('\n').append(title).append('\n').append("-".repeat(title.length)).append('\n')
         }
         fun k(key: String, value: Any?) {
-            b.append(key.padEnd(24)).append(value ?: "unknown").append('\n')
+            b.append(row(key, value)).append('\n')
         }
 
         b.append("DroidDeck session report\n")
@@ -155,6 +247,10 @@ object DeviceReport {
             "cpu$c " + (CpuCores.maxGhz(c)?.let { String.format(Locale.US, "%.2f GHz", it) } ?: "?")
         })
         b.append('\n')
+        // What droiddeck-cpu-placement tells small cores by (capacity per MHz).
+        b.append("Core capacity          ")
+        b.append(CpuCores.all.joinToString(", ") { c -> "cpu$c " + (CpuCores.capacity(c)?.toString() ?: "?") })
+        b.append('\n')
         runCatching {
             val mi = ActivityManager.MemoryInfo()
             (context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager).getMemoryInfo(mi)
@@ -172,7 +268,16 @@ object DeviceReport {
                 }.getOrNull())
             }
             k("Power saver", runCatching { pm.isPowerSaveMode }.getOrNull())
+            if (DiagDefaults.on) {
+                k("Sustained performance mode", runCatching { pm.isSustainedPerformanceModeSupported }.getOrNull()?.let { if (it) "supported" else "not supported" })
+                k("Ignoring battery optimisation", runCatching { pm.isIgnoringBatteryOptimizations(context.packageName) }.getOrNull())
+            }
         }
+        if (DiagDefaults.on) diagSections(context, ::k, ::h)
+        k("Diagnostics", DiagDefaults.line())
+        // Many ROMs report no thermal status or headroom; the battery's own temperature is the one reading they all give.
+        k("Battery temperature", com.droiddeck.launcher.gpu.BatteryTemperature.readTenths(context)
+            ?.let { com.droiddeck.launcher.gpu.BatteryTemperature.text(it) } ?: "not reported")
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             val rate = runCatching { context.getSystemService(PerformanceHintManager::class.java)?.preferredUpdateRateNanos }.getOrNull()
             k("ADPF hint sessions", if (rate == null || rate <= 0) "not supported" else "supported (preferred update ${rate / 1000} us)")
@@ -218,7 +323,8 @@ object DeviceReport {
 
         h("Drivers")
         val gpu = com.droiddeck.launcher.gpu.GpuInfo.detect()
-        k("GPU", "${gpu.name} · ${gpu.family.label(gpu.name)} · ${gpu.supportText(SessionPrefs.vkBridge(context))}" + if (gpu.oneUi8Gen2) " · One UI 8 Gen 2" else "")
+        k("GPU", "${gpu.displayName(context)} · ${gpu.family.label(gpu.name)} · ${gpu.supportText(DeviceSupport.vkBridge(context), DeviceSupport.mali(), DeviceSupport.powervr())}" + if (gpu.oneUi8Gen2) " · One UI 8 Gen 2" else "")
+        if (DeviceSupport.bridgeTurnedOn(context)) k("Mali bridge", DeviceSupport.BRIDGE_TURNED_ON_LINE)
         if (gpu.model == 740) {
             val hint = com.droiddeck.launcher.gpu.TpUbwcHint
             k("TP UBWC hint", hint.forThisDevice(context) ?: "driver default")
@@ -244,7 +350,9 @@ object DeviceReport {
         val lm = LinuxVulkanDriverManager(context)
         run {
             val id = SessionPrefs.linuxDriver(context)
-            val label = if (id.isEmpty()) DeviceInfo.builtinDriverLabel(SystemVulkanDriver.isPowerVr(), runtime = true)
+            val bridge = DeviceSupport.vkBridge(context)
+            // Bridge sessions say so (ours); a PowerVR phone without the bridge names its system driver (upstream).
+            val label = if (id.isEmpty()) (if (!bridge && SystemVulkanDriver.isPowerVr()) DeviceInfo.builtinDriverLabel(powerVr = true, runtime = true) else defaultLinuxDriverLabel(bridge))
             else "${lm.getDriverName(id)} ${lm.getDriverVersion(id)}".trim() +
                 lm.getMinGlibc(id).let { if (it.isEmpty()) "" else " (glibc $it+)" } +
                 if (lm.isInstalled(id)) "" else if (SystemVulkanDriver.isPowerVr()) "  [MISSING - select an installed driver or Auto]"
@@ -254,8 +362,6 @@ object DeviceReport {
             if (route != null) k("  chosen, not used", label)
         }
         k("Runtime's own ICD", LinuxRuntime.vulkanIcd(context)?.path)
-        k("Mali (Venus)", if (com.droiddeck.launcher.session.VenusComponent.wanted(context)) "in use"
-            else if (com.droiddeck.launcher.session.VenusComponent.available(context)) "available, off" else "not in this build")
 
         h("Runtime")
         k("Installed version", LinuxRuntimeInstaller.installedVersion(context))
@@ -309,10 +415,11 @@ object DeviceReport {
 
         h("Android process limits")
         k("Phantom proc monitor", PhantomProcessLimit.reportValue(PhantomProcessLimit.read(context)))
+        for ((key, value) in com.droiddeck.launcher.session.SteamUiMemory.deviceLines(context)) k(key, value)
 
         h("Device switch files")
         SessionService.envSwitchFile(context)?.takeIf { it.isFile }?.let { f ->
-            k("droiddeck-env", FileUtils.readString(f)?.trim()?.replace('\n', ' ')?.ifEmpty { "(present, empty)" } ?: "(present)")
+            switchFileRows(f, runCatching { android.system.Os.stat(f.path).st_uid }.getOrNull()).forEach { (key, value) -> k(key, value) }
         }
         if (File(Environment.getExternalStorageDirectory(), "Download/droiddeck-env").isFile) {
             k("Download/droiddeck-env", "(ignored - it moved to Android/data/${context.packageName}/files)")

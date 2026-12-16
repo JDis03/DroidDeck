@@ -761,8 +761,25 @@ def resolve(program, env):
     return shutil.which(program, path=env.get("PATH")) or program
 
 
+def windows_program(path):
+    try:
+        with open(path, "rb") as f:
+            return f.read(2) == b"MZ"
+    except OSError:
+        return False
+
+
 def launch(command, env, mode, decide=None):
     program = resolve(command[0], env)
+    # Steam lists 'Linux x86 (FEX)' for every non-Steam shortcut: a Windows program given here (a player: Prince of Persia, a
+    # GOG shortcut; exec'ing the .exe gave PermissionError and nothing on screen) goes to Proton, the one Steam uses for the
+    # title or its default (droiddeck-proton-run never picks this Linux-only tool), in the shortcut's own prefix.
+    if windows_program(program):
+        run = os.path.join(BIN_DIR, "droiddeck-proton-run")
+        game = env.get("SteamGameId") or env.get("SteamAppId")
+        say("%s is a Windows program; Linux x86 (FEX) runs Linux programs only, so it starts with Proton instead "
+            "(pick a Proton for it in the game's Properties > Compatibility to skip this step)" % program)
+        return os.execve(run, [run] + (["--game-id", game] if game else []) + [program] + command[1:], env)
     use = mode == "on" or (mode == "auto" and needs_fex(decide or program))
     if not use:
         return os.execvpe(command[0], command, env)

@@ -70,26 +70,26 @@ object GameEnvironmentStore {
         publish(context, normalized)
     }
 
+    /**
+     * Reads, changes and saves under one lock, so two changes made at once (the player's in the drawer,
+     * MaliBridge's known games) both land. Saved only when [change] changed something.
+     */
     @Synchronized
-    fun setGameFexPreset(context: Context, scope: String, preset: String?): GameEnvironment.Config {
-        val config = GameEnvironment.withGameFexPreset(read(context), scope, preset)
-        save(context, config)
-        return config
+    fun update(context: Context, change: (GameEnvironment.Config) -> GameEnvironment.Config): GameEnvironment.Config {
+        val before = read(context)
+        val after = change(before)
+        if (after != before) save(context, after)
+        return after
     }
 
-    @Synchronized
-    fun setGameSync(context: Context, scope: String, backend: String?): GameEnvironment.Config {
-        val config = GameEnvironment.withGameSync(read(context), scope, backend)
-        save(context, config)
-        return config
-    }
+    fun setGameFexPreset(context: Context, scope: String, preset: String?): GameEnvironment.Config =
+        update(context) { GameEnvironment.withGameFexPreset(it, scope, preset) }
 
-    @Synchronized
-    fun setGameNoSteam(context: Context, scope: String, on: Boolean): GameEnvironment.Config {
-        val config = GameEnvironment.withGameNoSteam(read(context), scope, on)
-        save(context, config)
-        return config
-    }
+    fun setGameSync(context: Context, scope: String, backend: String?): GameEnvironment.Config =
+        update(context) { GameEnvironment.withGameSync(it, scope, backend) }
+
+    fun setGameNoSteam(context: Context, scope: String, on: Boolean): GameEnvironment.Config =
+        update(context) { GameEnvironment.withGameNoSteam(it, scope, on) }
 
     @Synchronized
     fun setGameResolution(context: Context, scope: String, choice: com.droiddeck.launcher.core.GameResolution.Choice?): GameEnvironment.Config {

@@ -258,6 +258,66 @@ SWITCH_JS = r"""
   return "installed";
 })()
 """.replace("__BINDING__", SWITCH_BINDING)
+PICK_BINDING = "droiddeckCompatPicked"
+# The Steam UI sends the player's tool choices (CompatManager.SpecifyCompatTool: the general default, or one
+# game) over its transport socket. Seeing them is the only way to tell "the player picked the tool the game
+# already had" from "the game follows the default"; this helper's own socket is left out. The payload is
+# "<app id>\t<tool name>" (an empty name = the pick was cleared); the client's mapping confirms it later.
+PICK_JS = r"""
+(() => {
+  if (window.__droiddeckPicks) return "present";
+  const dec = new TextDecoder();
+  const needle = new TextEncoder().encode("CompatManager.SpecifyCompatTool#");
+  const send = WebSocket.prototype.send;
+  const varint = (b, at) => { let r = 0n, s = 0n, x; do { x = b[at.i++]; r |= BigInt(x & 0x7f) << s; s += 7n; } while ((x & 0x80) && at.i <= b.length); return r; };
+  const fields = (b) => {
+    const f = {}, at = { i: 0 };
+    while (at.i < b.length) {
+      const k = Number(varint(b, at)), n = k >> 3, w = k & 7;
+      let v;
+      if (w === 0) v = varint(b, at);
+      else if (w === 1) { at.i += 8; continue; }
+      else if (w === 5) { at.i += 4; continue; }
+      else if (w === 2) { const len = Number(varint(b, at)); v = b.subarray(at.i, at.i + len); at.i += len; }
+      else return f;
+      (f[n] = f[n] || []).push(v);
+    }
+    return f;
+  };
+  const pick = (data) => {
+    const bytes = data instanceof ArrayBuffer ? new Uint8Array(data)
+      : ArrayBuffer.isView(data) ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength) : null;
+    if (!bytes || bytes.length < 12) return null;
+    const end = Math.min(bytes.length, 256) - needle.length;
+    let found = false;
+    for (let i = 8; i <= end && !found; i++) {
+      let j = 0;
+      while (j < needle.length && bytes[i + j] === needle[j]) j++;
+      found = j === needle.length;
+    }
+    if (!found) return null;
+    const length = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(4, true);
+    if (8 + length > bytes.length) return null;
+    const header = fields(bytes.subarray(8, 8 + length));
+    if (!header[12] || !dec.decode(header[12][0]).startsWith("CompatManager.SpecifyCompatTool#")) return null;
+    const body = fields(bytes.subarray(8 + length));
+    return String(body[1] ? body[1][0] : 0n) + "\t" + (body[2] ? dec.decode(body[2][0]) : "");
+  };
+  WebSocket.prototype.send = function (data) {
+    try {
+      const own = window.__droiddeckCompat && this === window.__droiddeckCompat.ws;
+      if (!own && typeof window.__BINDING__ === "function") {
+        const payload = pick(data);
+        if (payload !== null) window.__BINDING__(payload);
+      }
+    } catch (e) {
+    }
+    return send.call(this, data);
+  };
+  window.__droiddeckPicks = true;
+  return "installed";
+})()
+""".replace("__BINDING__", PICK_BINDING)
 SESSION_SELECT = "/usr/bin/steamos-session-select"
 TOUR_JS = r"""
 (() => {
@@ -336,7 +396,19 @@ FRAME_LIMIT_JS = r"""
     service = null;
   }
   if (!service || !settings?.clientSettings || typeof SteamClient.Settings?.SetSetting !== "function") return "unavailable";
-  const self = { timer: null };
+  // The player's own limit is remembered (a value this sync did not write) and put back as soon as the display offers it
+  // again: a display that offered only 30 for a while (the app's picture-in-picture paces the screen at 30) once moved a
+  // player's 60 to 30 for good - Steam keeps the setting, so every later game ran at 30. Kept in localStorage, so a
+  // session that ends in between still gets the player's value back at the next start. Each write is logged (self.log,
+  // read by the helper).
+  const KEY = "droiddeckFrameLimitWanted";
+  const store = typeof localStorage === "object" && localStorage ? localStorage : null;
+  const self = { timer: null, ours: null, wanted: null, log: [] };
+  try {
+    const kept = Number(store?.getItem(KEY)), ours = Number(store?.getItem(KEY + "Ours"));
+    if (kept > 0) self.wanted = kept;
+    if (ours > 0) self.ours = ours;
+  } catch (e) {}
   const write = value => (__SET_SETTING__)(21002, value);
   self.check = async () => {
     let rates;
@@ -349,9 +421,25 @@ FRAME_LIMIT_JS = r"""
     }
     if (!Array.isArray(rates) || rates.length === 0) return;
     const current = settings.clientSettings;
-    if (!current.gamescope_enable_app_target_framerate || rates.includes(current.gamescope_app_target_framerate)) return;
+    if (!current.gamescope_enable_app_target_framerate) return;
+    const now = current.gamescope_app_target_framerate;
+    if (now !== self.ours && now > 0 && now !== self.wanted) {
+      self.wanted = now;
+      try { store?.setItem(KEY, String(now)); } catch (e) {}
+    }
+    let value = null, why = "";
+    if (self.wanted && rates.includes(self.wanted) && now !== self.wanted) {
+      value = self.wanted; why = "the player's limit is offered again";
+    } else if (!rates.includes(now)) {
+      value = Math.max(...rates); why = "the display does not offer it";
+    }
+    if (value === null) return;
     try {
-      await write(Math.max(...rates));
+      await write(value);
+      self.ours = value;
+      try { store?.setItem(KEY + "Ours", String(value)); } catch (e) {}
+      self.log.push(`${now} -> ${value} (${why}; offered ${rates.join(",")}; the player's ${self.wanted})`);
+      if (self.log.length > 20) self.log.splice(0, self.log.length - 20);
     } catch (e) {
     }
   };
@@ -366,6 +454,7 @@ FRAME_LIMIT_JS = r"""
   return "installed";
 })()
 """.replace("__SET_SETTING__", SET_SETTING_JS)
+FRAME_LIMIT_LOG_JS = "(window.__droiddeckFrameLimit && window.__droiddeckFrameLimit.log) ? window.__droiddeckFrameLimit.log.splice(0) : []"
 WINDOW_BINDING = "droiddeckWindowAction"
 WINDOW_TARGET = "createflags=18"
 WINDOW_MOVES = {"nw": 0, "n": 1, "ne": 2, "e": 3, "se": 4, "s": 5, "sw": 6, "w": 7, "move": 8}
@@ -954,6 +1043,9 @@ def window_action(action):
         x11.XCloseDisplay(display)
 
 
+STOP_NOTE_SECONDS = 5  # a player's Stop this long after a start with no frame leaves an at-exit note (shorter: nothing)
+
+
 class Helper:
     def __init__(self, steam_root, port, steamos=False, files_only=False):
         self.steam_root = steam_root
@@ -973,6 +1065,27 @@ class Helper:
         self.controls_installed = False
         self.frame_limit_state = None
         self.frame_limit_retry = 0
+        self.claims = []
+        self.fresh_claims = False
+        self.retry_at = None
+        self.unlisted_said = None
+        self.warned = {}
+        self.tracker = COMPAT["GameRunTracker"]()
+        self.log_size = None  # the session log's size at the last look at Steam's game log (where a launch seen next begins)
+        self.tail = COMPAT["GameLogTail"](os.path.join(steam_root, "logs", "gameprocess_log.txt"))
+        try:
+            # The helper starts before the client: earlier sessions' runs are skipped here, so a game the app starts the moment
+            # the client is up is not skipped with them.
+            self.tail.read()
+        except Exception:
+            pass
+        self.games_at = 0.0
+        self.started = time.time()  # Proton crash reports newer than this are this session's (collect_crash_reports)
+        self.spam = COMPAT["LogSpamWatch"]()
+        self.missing_said = set()
+        self.pick_said = set()
+        self.install_asked = set()
+        self.blind_said = False
         self.hdr_state = None
         self.hdr_installed = False
         self.hdr_retry = 0
@@ -1060,7 +1173,17 @@ class Helper:
             pass
 
     def sync_frame_limit(self):
-        if self.frame_limit_state in ("installed", "present") or time.monotonic() < self.frame_limit_retry:
+        if time.monotonic() < self.frame_limit_retry:
+            return
+        if self.frame_limit_state in ("installed", "present"):
+            # every write the page made since the last look (Steam's frame limit changed by us), one line each
+            self.frame_limit_retry = time.monotonic() + 10
+            try:
+                lines = self.page.evaluate(FRAME_LIMIT_LOG_JS)
+            except RuntimeError:
+                return
+            for line in lines if isinstance(lines, list) else []:
+                say("frame limit sync: Steam's frame limit %s" % line)
             return
         try:
             state = self.page.evaluate(FRAME_LIMIT_JS)
@@ -1162,6 +1285,13 @@ class Helper:
             if not self.steamos:
                 page.call("Runtime.addBinding", {"name": SWITCH_BINDING})
                 page.evaluate(SWITCH_JS)
+            if COMPAT["respect_enabled"]():
+                try:
+                    page.call("Runtime.addBinding", {"name": PICK_BINDING})
+                    page.evaluate(PICK_JS)
+                except Exception:
+                    # Seeing the player's picks is an extra; the client's mapping is read either way.
+                    pass
             page.compat("get(0)")
         except Exception:
             page.ws.close()
@@ -1179,6 +1309,7 @@ class Helper:
 
     def reconcile(self):
         page = self.page
+        respect = COMPAT["respect_enabled"]()
         with COMPAT["locked"]():
             state_file = COMPAT["state_path"]("state.json")
             state = COMPAT["read_json"](state_file)
@@ -1187,12 +1318,27 @@ class Helper:
             top = page.compat("get(0)")
             self.known = set(top["tools"])
             live = [t for t in catalog if t["name"] in self.known]
+            disk = {t["name"] for t in catalog}
+            unlisted = disk - self.known
+            if respect and state.get("default") in unlisted:
+                # The tool the player's default names is installed but the client has not listed it (yet): a
+                # list read in that moment must not turn the default, and every title on it, back into ours.
+                if self.unlisted_said != state["default"]:
+                    self.unlisted_said = state["default"]
+                    say("the client does not list %s yet; the mapping is left alone" % state["default"])
+                self.retry_at = time.monotonic() + 3
+                return
+            self.unlisted_said = None
             wanted = COMPAT["requested_tool"](request, catalog)
             newer = isinstance(request.get("seq"), int) and request["seq"] > int(state.get("applied", 0) or 0)
             waiting = newer and wanted is not None and wanted not in self.known
+            why = {}
+            # MaliBridge plans against what the client lists (live); a default it does not list is handled above with
+            # DD_COMPAT_RESPECT on (upstream #2266's catalog/listed split would keep it with respect off too, which
+            # test_steam_compat_respect's "old planning" case rules out).
+            default, state = COMPAT["choose_default"](top["selected"], state, request, live, apply_request=not waiting,
+                                                      disk=disk if respect else None, why=why)
             listed = [t["name"] for t in live]
-            default, state = COMPAT["choose_default"](COMPAT["built_from"](top["selected"], catalog, listed) or top["selected"],
-                                                     state, request, catalog, apply_request=not waiting, listed=listed)
             installed = COMPAT["installed_apps"](self.steam_root)
             self.installed = installed
             picks = COMPAT["valve_picks"](self.steam_root)
@@ -1207,6 +1353,13 @@ class Helper:
             apps = sorted(set(installed) | set(picks) | set(prior_auto) | native_choices | set(tools), key=COMPAT["app_order"])
             asked = [app for app, request in COMPAT["game_requests"]().items() if COMPAT["valid_game_request"](app, request)]
             apps = sorted(set(apps) | set(asked), key=COMPAT["app_order"])
+            if COMPAT["fallback_enabled"]() and isinstance(state.get("fallbacks"), dict):
+                apps = sorted(set(apps) | {app for app in state["fallbacks"] if isinstance(app, str) and app.isdecimal()},
+                              key=COMPAT["app_order"])
+            if respect:
+                kept_picks = set(state["chosen"]) if isinstance(state.get("chosen"), dict) else set()
+                apps = sorted(set(apps) | {app for app in kept_picks | {c[0] for c in self.claims} if app != "0"},
+                              key=COMPAT["app_order"])
             current = dict(page.compat("many(%s)" % json.dumps(apps)) or {})
             refused = set(apps) - set(current)
             refused_native = native_choices & refused
@@ -1239,32 +1392,91 @@ class Helper:
                         current[app] = ""
                     elif not current.get(app):
                         current.pop(app, None)
-            moved = COMPAT["rebuilt_picks"](current, catalog, set(prior_auto) | picked, listed)
-            if moved:
-                following = COMPAT["followers"](state, current)
-                state["auto"] = {app: name for app, name in following.items() if app not in moved} if isinstance(following, dict) else {}
-                prior_auto = {app: name for app, name in prior_auto.items() if app not in moved}
-                current.update(moved)
+            follow = COMPAT["followers"](state, current)
+            managed = set(prior_auto)
+            if respect:
+                chosen, self.claims, _, lines = COMPAT["settle_picks"](state, current, self.claims, live=True)
+                state["chosen"] = chosen
+                for line in lines:
+                    say(line)
+                pinned = COMPAT["pinned_apps"](chosen, current)
+                follow = {app: tool for app, tool in follow.items() if app not in pinned}
+                managed -= pinned
+                if self.claims:
+                    self.retry_at = time.monotonic() + 1
+            if COMPAT["fallback_enabled"]():
+                # KNOWN-GAME-PICK: the player tapped [Use <tool>] in the app's notification (known-pick-use.json)
+                use_lines = []
+                COMPAT["take_known_pick_use"](state, self.steam_root, catalog, current,
+                                              state["chosen"] if isinstance(state.get("chosen"), dict) else {}, use_lines)
+                for line in use_lines:
+                    say(line)
             requests = COMPAT["settled_game_requests"](state, current, catalog)
             overrides = COMPAT["requested_games"](requests or {}, catalog, listed)
             overrides = {app: tool for app, tool in overrides.items() if app not in refused}
+            chosen_left = state["chosen"] if respect and isinstance(state.get("chosen"), dict) else {}
+            left_lines = []
+            follow = dict(follow)
+            COMPAT["readopt_left_auto"](state, current, follow, managed, chosen_left, overrides, left_lines)
+            for line in left_lines:
+                say(line)
+            new_tools, moved_why = {}, {}
+            if COMPAT["fallback_enabled"]():
+                moved_lines = []
+                chosen_now = state["chosen"] if respect and isinstance(state.get("chosen"), dict) else {}
+                COMPAT["settle_pending_fallbacks"](state, self.steam_root, catalog, [t["name"] for t in live], overrides,
+                                                   chosen_now, moved_lines)
+                overrides.update(COMPAT["settle_fallbacks"](state, current, overrides, chosen_now, disk,
+                                                            {t["name"] for t in live}, moved_why, moved_lines))
+                direct = {app for app, tool in overrides.items() if tool is not None}
+                new_tools = COMPAT["new_title_tools"](
+                    self.steam_root, state, sorted(set(apps) | set(picks), key=COMPAT["app_order"]), catalog,
+                    [t["name"] for t in live], default, chosen_now, native, direct)
+                self.ask_install(state, catalog, COMPAT["new_title_apps"](
+                    self.steam_root, state, sorted(set(apps) | set(picks), key=COMPAT["app_order"]), default, chosen_now, native, direct),
+                    installed=installed)
+                for line in moved_lines:
+                    say(line)
             changes, auto = COMPAT["plan_mapping"](
-                current, installed, listed, default,
-                COMPAT["followers"](state, current), native, picks, overrides,
-                prior_auto.keys(), native_choices, tools)
-            changes = dict(moved, **changes)
+                current, installed, [t["name"] for t in live], default,
+                follow, native, picks, overrides,
+                managed, native_choices,
+                COMPAT["suggested_games"](catalog, [t["name"] for t in live]),
+                present=sorted(unlisted) if respect else (), why=why,
+                new_tools=new_tools, override_why=moved_why, tools=tools)
+            asked = COMPAT["player_default_followers"](changes, why, state, default,
+                                                        state.get("chosen") if respect else {})
+            allowed, held = COMPAT["guard_prefixes"](
+                self.steam_root, changes, why, current, catalog, [t["name"] for t in live], overrides,
+                present=sorted(unlisted) if respect else (), hold=respect, cache={}, asked=asked)
+            for app, name in held.items():
+                auto[app] = name
+            COMPAT["remember_new_title_tools"](state, new_tools, allowed, auto)
             for app, tool in sorted(changes.items(), key=lambda item: COMPAT["app_order"](item[0])):
+                if app in held:
+                    say("app %s: kept %s (it would move to %s: %s)" % (app, held[app], tool, why.get(app, "")))
+                    continue
                 page.compat("set(%d, %s)" % (int(app), json.dumps(tool if tool is not None else "")))
-                say("%s -> %s" % ("default" if app == "0" else "app %s" % app,
-                                   tool if tool is not None else "Steam native default"))
-            names = set(dict(current, **changes).values()) | {default}
+                say("%s -> %s (%s)" % ("default" if app == "0" else "app %s" % app,
+                                       tool if tool is not None else "Steam native default", why.get(app, "")))
+            effective = {app: allowed[app] if app in allowed else name for app, name in current.items()}
+            effective.update({app: tool for app, tool in allowed.items() if tool})
+            effective = {app: (name or effective.get("0") or default) for app, name in effective.items()}
+            warnings = COMPAT["prefix_warnings"](self.steam_root, effective, catalog, {})
+            for app, text in warnings.items():
+                if self.warned.get(app) != text:
+                    say("WARNING " + text)
+            self.warned = warnings
+            state["prefix_warnings"] = warnings
+            COMPAT["note_left_auto"](state, prior_auto, auto, current, allowed, chosen_left, overrides)
+            names = set(effective.values()) | {default}
             if COMPAT["uses_valve_proton"](names) and not COMPAT["uses_valve_proton"](self.valve_names or ()):
                 self.tools_checked = None
             self.valve_names = names
             state.update(
                 auto={app: tool for app, tool in auto.items() if tool is not COMPAT["NATIVE_CHOICE"]},
                 native_choices=sorted(refused_native | {app for app, tool in auto.items() if tool is COMPAT["NATIVE_CHOICE"]}),
-                picked=COMPAT["picked_after"](current, changes), tools=catalog, live=True, written=default,
+                picked=COMPAT["picked_after"](current, allowed), tools=catalog, live=True, written=default,
                 games_applied=COMPAT["applied_game_requests"](requests, overrides, state))
             state.pop("native", None)
             if waiting:
@@ -1274,7 +1486,315 @@ class Helper:
                 state.pop("pending", None)
             COMPAT["write_json"](state_file, state)
 
+    def watch_games(self):
+        """Steam's gameprocess_log, once a second: a Proton title whose process tree ended within a minute without any of
+        its processes showing a frame is a start failure (see steam-compatibility, start_run_outcome)."""
+        if self.files_only or not COMPAT["fallback_enabled"]():
+            return
+        now = time.monotonic()
+        # the game exe's own life (exe_watch): looked at every pass (a quarter of a second), the game log only once a second
+        for r in list(self.tracker.open.values()):
+            # DD_EXE_LIFE_JUDGE=0 (droiddeck-env) = the game exe's own life is not judged (Steam's tree life only, as 0.5.7)
+            if r.get("tool") and r.get("waits") and not r.get("helper") and os.environ.get("DD_EXE_LIFE_JUDGE") != "0":
+                try:
+                    COMPAT["exe_watch"](r, now)
+                except Exception as e:
+                    say("could not look at app %s's exe (%s)" % (r.get("app"), e))
+                    r["exe_handoff"] = True
+        if now < self.games_at:
+            return
+        self.games_at = now + 1.0
+        try:
+            log_from, self.log_size = self.log_size, COMPAT["session_log_size"]()
+            runs = self.tracker.feed(self.tail.read(), log_from=log_from)
+        except Exception as e:
+            say("could not read Steam's game log (%s)" % e)
+            return
+        try:
+            # the exit diagnostics' Proton log has no limit of its own (T29 S10+: 235 MB in 6 min): cut at 32 MB
+            for line in COMPAT["cap_exit_diag_logs"]():
+                say(line)
+            if runs:
+                line = COMPAT["collect_crash_reports"](since=self.started)
+                if line:
+                    say(line)
+        except Exception as e:
+            say("could not check the exit diagnostics' size or Proton's crash reports (%s)" % e)
+        running = [r for r in self.tracker.open.values() if r.get("tool") and r.get("waits") and not r.get("helper")]
+        if not running:
+            self.spam.reset()
+        elif self.spam.feed(now):
+            for r in running:
+                if COMPAT["log_defaults_off"](r["app"]):
+                    say("app %s: %s" % (r["app"], COMPAT["LOG_SPAM_SAID"]))
+        for run in runs:
+            if COMPAT["counts_as_run"](run):
+                try:
+                    self.judge_run(run)
+                except Exception as e:
+                    say("could not judge how app %s ended (%s)" % (run.get("app"), e))
+
+    def client_lost(self, wait=5.0):
+        """The client went away (the session menu's Stop ends Steam before its game's tree: S10+ test71-PRE 11-17, the run got no
+        line): the game log's last lines still say how the running title ended. Read them for up to `wait` s, until no run is open,
+        so that run is judged (and, while the session stops, labelled the player's Stop) instead of dropped."""
+        if self.files_only:
+            return
+        deadline = time.monotonic() + wait
+        while True:
+            self.games_at = 0.0
+            self.watch_games()
+            if not self.tracker.open or time.monotonic() >= deadline:
+                return
+            time.sleep(0.5)
+
+    def judge_run(self, run):
+        environ = os.environ
+        seconds = COMPAT["env_int"]("DD_START_FAIL_SECONDS", COMPAT["START_FAIL_SECONDS"], 5, 600)
+        limit = COMPAT["env_int"]("DD_START_FAIL_LIMIT", COMPAT["START_FAIL_LIMIT"], 1, 10)
+        frames = COMPAT["read_frames"](COMPAT["frames_directory"]())
+        evidence = COMPAT["run_evidence"](run, frames)
+        launch_dir = environ.get("DD_LAUNCH_DIR")
+        # The session is stopping: the app's request (steam-stop) or, once droiddeck-session has taken it (it removes steam-stop at
+        # once and leaves ~/.dd-stop-requested until the client is gone), its flag. Player logs (two uploads of one player): the game's tree
+        # ended seconds after the request was taken and was counted as a start without a frame ('ended by signal 2'), its streak
+        # grew and its diagnostics were armed. A run that ends while the session stops is the player's Stop: not counted.
+        home = environ.get("HOME") or os.path.expanduser("~")
+        if (launch_dir and os.path.exists(os.path.join(launch_dir, "steam-stop"))) or (
+                home and os.path.exists(os.path.join(home, ".dd-stop-requested"))):
+            say("app %s: closed %d s after its start while the session was stopping: the player stopped the session; "
+                "not counted as a start without a frame" % (run.get("app"), run["end"] - run["start"]))
+            life = run["end"] - run["start"]
+            if evidence == "nothing" and life >= STOP_NOTE_SECONDS:
+                # EXITSTART 2a: the Stop left one line and nothing to read (59 of 110 player sessions in the exits-at-start family):
+                # a note of how the run ended and the game log's lines, without a count, a streak or an armed diagnostic
+                title = COMPAT["app_title"](self.steam_root, run["app"])
+                lines = COMPAT["launch_log_lines"](run.get("log_from"), app=run["app"], since=COMPAT["log_epoch"](run["start"]))
+                snapshot = COMPAT["write_at_exit"](
+                    run["app"], title, run["tool"], 0, life, code=run.get("code"), pids=run.get("pids", ()),
+                    start_wall=COMPAT["log_epoch"](run["start"]), env={}, lines=lines,
+                    headline="%s (%s): the player stopped the session %d s after the start; no frame had been drawn (not counted against %s)" % (
+                        run["app"], title, life, run["tool"]),
+                    why="the player stopped the session (its end is not a failure of the game)")
+                if snapshot:
+                    say("app %s (%s): what it left at its exit is in %s" % (run["app"], title, snapshot))
+            return
+        if evidence == "unknown":
+            if not self.blind_said and run["end"] - run["start"] <= seconds:
+                self.blind_said = True
+                say("no frame counts in this session: a title that closes at the start cannot be told from one that was closed")
+            return
+        title = COMPAT["app_title"](self.steam_root, run["app"])
+        decision, record = None, None
+        lines, window = None, None
+        exe_life = run.get("exe_life")
+        if evidence == "nothing" and not isinstance(exe_life, (int, float)) and run["end"] - run["start"] > seconds and os.environ.get("DD_EXE_LIFE_JUDGE") != "0":
+            # LOGJUDGE: exe_watch knew nothing (an exe under about a second): the launch's own Proton log, when game logs are on
+            logged = COMPAT["log_exe_life"](COMPAT["game_log_lines"](run["app"], since=COMPAT["log_epoch"](run["start"])), run.get("exe"))
+            if logged is not None:
+                run["exe_life"], run["exe_life_logged"] = logged, True
+                exe_life = logged
+        short = run["end"] - run["start"] <= seconds or (isinstance(exe_life, (int, float)) and exe_life < seconds)
+        if evidence == "nothing" and short and run.get("code") == 0:
+            # a start that closed soon with status 0: its own lines may show it was only a 2D window (window_start)
+            lines = COMPAT["launch_log_lines"](run.get("log_from"), app=run["app"], since=COMPAT["log_epoch"](run["start"]))
+            window = COMPAT["window_start"](0, lines, run.get("pids", ()), run.get("exe"))
+        exe_failed = False
+        if evidence == "nothing" and run["end"] - run["start"] > seconds and COMPAT["store_launch"](run):
+            # a store game's launch (.droiddeck-launch.bat) runs the store's login and cloud saves around the game: past [seconds]
+            # it is judged by whether its own lines say the game's exe never started (a player log, an Epic game, 81 s)
+            lines = COMPAT["launch_log_lines"](run.get("log_from"), app=run["app"], since=COMPAT["log_epoch"](run["start"]))
+            exe_failed = COMPAT["store_exe_failed"](lines)
+        with COMPAT["locked"]():
+            state_file = COMPAT["state_path"]("state.json")
+            state = COMPAT["read_json"](state_file)
+            before = COMPAT["start_fail_count"](state, run["app"], run["tool"])
+            kind = COMPAT["start_run_outcome"](state, run, evidence, seconds, window=window, exe_failed=exe_failed)
+            started = time.strftime("%H:%M:%S", time.gmtime(run["start"]))  # log_time reads the log's local time as UTC
+            if kind == "ok":
+                # a run that closed soon after its first frames gets the diagnostic launch too (LOG-AUDIT); a longer one clears it
+                life = run["end"] - run["start"]
+                read = []  # the launch's lines, read at most once (only when the window is open)
+
+                def launch_lines():
+                    if not read:
+                        read.append(COMPAT["launch_log_lines"](
+                            run.get("log_from"), app=run["app"], since=COMPAT["log_epoch"](run["start"])))
+                    return read[0]
+                armed, reasons = COMPAT["exit_diag_after_frames"](run["app"], life, launch_lines, code=run.get("code"))
+                if armed or reasons:
+                    say("app %s (%s): closed %d s after its start, after showing frames, on %s; %s%s" % (
+                        run["app"], title, life, run["tool"], COMPAT["exit_summary"](
+                            run.get("code"), reasons, lines=launch_lines(), pids=run.get("pids", ()), exe=run.get("exe")),
+                        COMPAT["reasons_text"](reasons)))
+                if armed:
+                    snapshot = COMPAT["write_at_exit"](
+                        run["app"], title, run["tool"], 0, life, code=run.get("code"), pids=run.get("pids", ()),
+                        start_wall=COMPAT["log_epoch"](run["start"]), env={},
+                        headline="app %s (%s): closed %d s after its start, after showing frames" % (run["app"], title, life),
+                        why=COMPAT["tso_why"](reasons))
+                    if snapshot:
+                        say("app %s (%s): what it left at its exit is in %s" % (run["app"], title, snapshot))
+                    say("app %s (%s): %s" % (run["app"], title, COMPAT["EXIT_DIAG_SAID"]))
+            if kind == "ok":
+                # ledger 403: a known game the prefix guard kept off its table's tool runs on there (DS2: black); offered as a tap
+                requests = {app: r for app, r in COMPAT["game_requests"]().items()
+                            if r is not None and COMPAT["valid_game_request"](app, r)}
+                offer, written = COMPAT["offer_known_pick"](state, self.steam_root, run["app"], run["tool"], requests)
+                if offer is not None:
+                    say(COMPAT["known_pick_said"](run["app"], offer, written))
+            if kind == "ok" and before:
+                # said, so that the next failure's "(1 in a row)" is not read as this run's verdict (a player log)
+                say("app %s (%s): the start at %s showed frames on %s, so its count of starts without a frame (%d) is reset" % (
+                    run["app"], title, started, run["tool"], before))
+            if kind == "setup":
+                # a player log: Steam's "Setup" launch entry (tra.exe -setup) ran the game's settings dialog and it ended itself after OK
+                entry, life = COMPAT["setup_entry_said"](run), run["end"] - run["start"]
+                say("app %s (%s): the start at %s was %s and closed after %d s on %s without showing a frame; %s" % (
+                    run["app"], title, started, entry, life, run["tool"], COMPAT["SETUP_SAID"]))
+                snapshot = COMPAT["write_at_exit"](
+                    run["app"], title, run["tool"], 0, life, code=run.get("code"), pids=run.get("pids", ()),
+                    start_wall=COMPAT["log_epoch"](run["start"]), env={},
+                    headline="%s (%s): a start that closed without showing a frame; %s, not counted against %s" % (
+                        run["app"], title, entry, run["tool"]),
+                    why="this start was %s: %s" % (entry, COMPAT["SETUP_SAID"]))
+                if snapshot:
+                    say("app %s (%s): what it left at its exit is in %s" % (run["app"], title, snapshot))
+            if kind == "window":
+                life = run["end"] - run["start"]
+                said = COMPAT["WINDOW_SAID"] % window
+                say("app %s (%s): the start at %s closed after %d s on %s without a frame; %s" % (
+                    run["app"], title, started, life, run["tool"], said))
+                snapshot = COMPAT["write_at_exit"](
+                    run["app"], title, run["tool"], 0, life, code=run.get("code"), pids=run.get("pids", ()),
+                    start_wall=COMPAT["log_epoch"](run["start"]), env={}, lines=lines,
+                    headline="%s (%s): a start that closed without showing a frame; a 2D window only (%s), not counted against %s" % (
+                        run["app"], title, window, run["tool"]),
+                    why="this start %s" % said)
+                if snapshot:
+                    say("app %s (%s): what it left at its exit is in %s" % (run["app"], title, snapshot))
+            if kind == "fail":
+                fails = state["start_runs"][run["app"]][run["tool"]]["fails"]
+                # the exit diagnostics' launch: its Proton log in exit-diag/ holds Wine's lines (FEX-SIGILL-LOG)
+                if lines is None:
+                    lines = COMPAT["launch_log_lines"](run.get("log_from"), app=run["app"], since=COMPAT["log_epoch"](run["start"]))
+                reasons = COMPAT["exit_reasons"](lines)
+                tree = run["end"] - run["start"]
+                gone = (" (its exe was gone after %d s%s; Steam kept the run %d s)" % (
+                    run["exe_life"], ", %.1f s by its own log" % run["exe_life"] if run.get("exe_life_logged") else "", tree)
+                        if isinstance(run.get("exe_life"), (int, float)) and tree > seconds else "")
+                say("app %s (%s): the start at %s closed after %d s on %s without showing a frame (%d in a row)%s; %s%s" % (
+                    run["app"], title, started, run["exe_life"] if gone else tree, run["tool"], fails, gone,
+                    COMPAT["exit_summary"](run.get("code"), reasons, lines=lines, pids=run.get("pids", ()), exe=run.get("exe")),
+                    COMPAT["reasons_text"](reasons)))
+                # run["start"] is Steam's local clock read as UTC (log_time): the snapshot takes the real time
+                snapshot = COMPAT["write_at_exit"](run["app"], title, run["tool"], fails, run["end"] - run["start"],
+                                                   code=run.get("code"), pids=run.get("pids", ()),
+                                                   start_wall=COMPAT["log_epoch"](run["start"]), env={}, lines=lines)
+                if snapshot:
+                    say("app %s (%s): what it left at its exit is in %s" % (run["app"], title, snapshot))
+                missing = COMPAT["note_missing_dlls"](run["app"], lines)  # for the app's components step
+                if missing:
+                    say("app %s (%s): %s" % (run["app"], title, missing))
+                if COMPAT["arm_exit_diag"](run["app"]):
+                    say("app %s (%s): %s" % (run["app"], title, COMPAT["EXIT_DIAG_SAID"]))
+                requests = {app: r for app, r in COMPAT["game_requests"]().items()
+                            if r is not None and COMPAT["valid_game_request"](app, r)}
+                # KNOWN-GAME-PICK: a known game on the player's own tool, on any tool, after one start without a frame
+                offer, written = COMPAT["offer_known_pick"](state, self.steam_root, run["app"], run["tool"], requests)
+                if offer is not None:
+                    say(COMPAT["known_pick_said"](run["app"], offer, written))
+                else:
+                    decision, record = COMPAT["decide_fallback"](state, self.steam_root, run["app"], run["tool"], requests,
+                                                                 limit=limit)
+                if decision == "picked":
+                    # a tool the player picked is not changed; the player is told once per title and tool
+                    if COMPAT["write_notice"]("picked", run["app"], title, "", replace=False):
+                        COMPAT["remember_pick_notice"](state, run["app"], record["tool"])
+                    else:
+                        decision = "picked-unsent"
+            COMPAT["write_json"](state_file, state)
+        if decision == "switch":
+            say("app %s (%s): closed before showing anything on Proton Experimental %d times in a row, so MaliBridge moves it to %s "
+                "(its own decision, not yours; a tool you pick for it wins)" % (run["app"], title, record["fails"], record["to"]))
+            COMPAT["write_notice"]("switched", run["app"], title, record["to"])
+            self.retry_at = time.monotonic()
+        elif decision in ("picked", "picked-unsent"):
+            key = (run["app"], record["tool"])
+            if decision == "picked" or key not in self.pick_said:
+                self.pick_said.add(key)
+                say("app %s (%s): closed before showing anything on Proton Experimental %d times in a row; you picked this tool for it, "
+                    "so MaliBridge leaves it as it is%s" % (run["app"], title, record["fails"],
+                                                            "" if decision == "picked" else " (the notice could not be shown now)"))
+        elif decision == "missing" and run["app"] not in self.missing_said:
+            self.missing_said.add(run["app"])
+            say("app %s (%s): closed before showing anything on Proton Experimental %d times in a row, but no DroidDeck-Proton "
+                "is installed to move it to; the move waits for one, and the app is asked to get it" % (run["app"], title, limit))
+            if COMPAT["write_notice"]("install", run["app"], title, "", reason="failed", replace=False):
+                self.install_asked.add("failed:" + run["app"])
+        elif kind == "fail" and decision != "switch" and "failed:" + run["app"] not in self.install_asked and self.known_missing(run["app"]):
+            # KNOWN-TOOL-INSTALL: the table's DroidDeck build is missing and none is installed: one start is enough to ask
+            if COMPAT["write_notice"]("install", run["app"], title, "", reason="failed", replace=False):
+                self.install_asked.add("failed:" + run["app"])
+                say("app %s (%s): closed at start and the DroidDeck-Proton it starts on is not installed; the app is asked to get it" % (
+                    run["app"], title))
+
+    def known_missing(self, app):
+        try:
+            catalog = COMPAT["tool_catalog"](self.steam_root)
+            if COMPAT["newest_own_proton"](catalog) is not None:
+                return False
+            return any(a == app for a, _ in COMPAT["missing_known_tools"](catalog, [app]))
+        except Exception as error:  # never in the way of the guard
+            say("known-games tool not checked for app %s (%s)" % (app, error))
+            return False
+
+    def ask_install(self, state, catalog, new_apps, installed=()):
+        """No DroidDeck-Proton is installed and a move (or the start of a new title) needs one: the app is asked once per
+        session for each reason (compat-notice kind "install"). The app queues the download through the existing
+        ProtonExtras request unless the player declined it (then it asks the player, for a title that closed) or the
+        network is offline or metered (then this asks again in the next session)."""
+        if COMPAT["newest_own_proton"](catalog) is not None:
+            return
+        waiting = state.get("pending_fallbacks") if isinstance(state.get("pending_fallbacks"), dict) else {}
+        for app, record in sorted(waiting.items(), key=lambda item: COMPAT["app_order"](item[0])):
+            key = "failed:" + app
+            if key in self.install_asked or not isinstance(record, dict):
+                continue
+            if COMPAT["write_notice"]("install", app, record.get("title") or app, "", reason="failed", replace=False):
+                self.install_asked.add(key)
+                say("app %s: still waiting for a DroidDeck-Proton to move it to; the app is asked to get one" % app)
+            return
+        # KNOWN-TOOL-INSTALL: a title the known-games table starts on a DroidDeck build closes at start without it; asked once per
+        # session, before the new-title ask (the app asks the player on mobile data, queues silently on a good network)
+        try:
+            known = COMPAT["missing_known_tools"](catalog, installed)
+        except Exception as error:  # never in the way of the helper
+            say("known-games tools not checked (%s)" % error)
+            known = []
+        for app, folder in known:
+            key = "known:" + app
+            if key in self.install_asked:
+                continue
+            title = COMPAT["app_title"](self.steam_root, app)
+            if COMPAT["write_notice"]("install", app, title, "", reason="known", replace=False):
+                self.install_asked.add(key)
+                say("%s (%s) starts on %s, which is not installed; the app is asked to get it" % (title, app, folder))
+            return
+        if new_apps and "new" not in self.install_asked:
+            title = COMPAT["app_title"](self.steam_root, new_apps[0])
+            if COMPAT["write_notice"]("install", new_apps[0], title, "", reason="new", replace=False):
+                self.install_asked.add("new")
+                say("%d title(s) would start on DroidDeck-Proton but none is installed; the app is asked to get one" % len(new_apps))
+
     def ensure_tools(self):
+        """Proton, FEX and the runtimes FEX needs are fetched as soon as the client is up, never left pending.
+
+        Not in Steam's offline mode (DD_STEAM_OFFLINE=1): the client cannot download there and answers every
+        ask with a "Failure: Steam is unable to install content when in Offline Mode" dialog, which came up
+        over the next game every 5 minutes (Galaxy Tab S10+, Dark Souls III's title screen took the presses)."""
+        if os.environ.get("DD_STEAM_OFFLINE") == "1":
+            return
         now = time.monotonic()
         if self.tools_checked is not None and now - self.tools_checked < TOOL_CHECK_SECONDS:
             return
@@ -1300,10 +1820,20 @@ class Helper:
         state = COMPAT["read_json"](COMPAT["state_path"]("state.json"))
         return isinstance(request.get("seq"), int) and request["seq"] > int(state.get("applied", 0) or 0)
 
+    def note_pick(self, payload):
+        app, _, name = payload.partition("\t") if isinstance(payload, str) else ("", "", "")
+        if not (app == "0" or app.isdecimal() and not app.startswith("0") and len(app) <= 10) or len(name) > 200 or "\n" in name:
+            return
+        self.claims.append((app, name, COMPAT["now_ms"]()))
+        self.fresh_claims = True
+
     def drain(self):
         events = self.page.drain()
         if any(called(e, SWITCH_BINDING) for e in events):
             switch_to_desktop()
+        for e in events:
+            if called(e, PICK_BINDING):
+                self.note_pick(e.get("params", {}).get("payload"))
         vr_games = {e.get("params", {}).get("payload") for e in events if called(e, VR_BINDING) and
                     isinstance(e.get("params", {}).get("payload"), str)}
         vr_games = {game for game in vr_games if isinstance(game, str) and game.isascii() and
@@ -1346,6 +1876,7 @@ class Helper:
         while True:
             self.sync_controls()
             self.sync_frame_limit()
+            self.watch_games()
             self.sync_hdr()
             self.sync_windows()
             sources = [self.page.ws] + ([watcher] if watcher.fileno() >= 0 else [])
@@ -1357,8 +1888,12 @@ class Helper:
             if self.chooser is not None and self.chooser[1].stdout in ready:
                 self.chooser_done()
             due = False
+            if self.retry_at is not None and time.monotonic() >= self.retry_at:
+                self.retry_at = None
+                due = True
             if self.page.ws in ready:
-                due = any(called(e, BINDING) for e in self.drain())
+                due = any(called(e, BINDING) for e in self.drain()) or self.fresh_claims or due
+                self.fresh_claims = False
             if (watcher in ready or watcher.fileno() < 0) and watcher.changed():
                 due = True
             if due:
@@ -1366,6 +1901,7 @@ class Helper:
                 if watcher.fileno() >= 0 and select.select([watcher], [], [], 0)[0]:
                     watcher.changed()
                 self.drain()
+                self.fresh_claims = False
                 self.reconcile()
             self.ensure_tools()
 
@@ -1402,7 +1938,7 @@ def main():
     files_only = sys.argv[1:2] == ["--files-only"]
     steam_root = sys.argv[2 if files_only else 1]
     try:
-        port = int(os.environ.get("DD_CDP_PORT", ""))
+        port = int(os.environ.get("DD_CDP_PORT") or os.environ.get("BL_CDP_PORT", ""))
     except ValueError:
         say("no devtools port for this session; the client's mapping is kept through config.vdf")
         return 0
@@ -1424,9 +1960,11 @@ def main():
             time.sleep(min(2 * max(failures, 1), 10))
     os.makedirs(COMPAT["COMPAT_DIR"], exist_ok=True)
     watcher = Watcher([COMPAT["state_path"]("request.json"), COMPAT["state_path"]("games.json"),
+                       COMPAT["state_path"]("known-games.json"), COMPAT["state_path"](COMPAT["KNOWN_PICK_USE"]),
                        os.path.join(steam_root, "appcache", "appinfo.vdf")] +
                       [os.path.join(lib, "steamapps", "libraryfolders.vdf") for lib in (steam_root, COMPAT["LIBRARY"] + "-sd")])
-    steamos = os.environ.get("DD_STEAMDECK") == "1" and os.environ.get("DD_STEAM_UI") != "desktop"
+    steamos = (os.environ.get("DD_STEAMDECK") or os.environ.get("BL_STEAMDECK")) == "1" and \
+        (os.environ.get("DD_STEAM_UI") or os.environ.get("BL_STEAM_UI")) != "desktop"
     helper = Helper(steam_root, port, steamos)
     failures = 0
     last = None
@@ -1442,6 +1980,10 @@ def main():
                 say("lost the client (%s); reattaching" % e)
                 helper.page.ws.close()
                 helper.page = None
+                try:
+                    helper.client_lost()
+                except Exception as error:
+                    say("could not read the game log after losing the client (%s)" % error)
                 detach()
             elif str(e) != last:
                 say("waiting for the client (%s)" % e)

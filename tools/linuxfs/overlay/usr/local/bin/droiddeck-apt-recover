@@ -1,0 +1,16 @@
+#!/bin/bash
+# Run as root (droiddeck-root). dpkg keeps a journal in /var/lib/dpkg/updates/ while it works; an install killed
+# mid-way (app killed, OneKeyClean, session stop) leaves it behind and apt-get then refuses everything with
+# "dpkg was interrupted" until `dpkg --configure -a` runs. Exit: 0 clean, 10 recovered, 1 recovery failed.
+admin=${DPKG_ADMINDIR:-/var/lib/dpkg}
+dpkg=${DROIDDECK_DPKG:-/usr/bin/dpkg}
+limit=${DROIDDECK_DPKG_RECOVER_TIMEOUT:-900}
+found=$(ls -A "$admin/updates" 2>/dev/null | grep -E '^[0-9]+$' | tr '\n' ' ')
+[ -n "$found" ] || exit 0
+echo "WARN droiddeck-apt-recover: dpkg was interrupted earlier (journal $admin/updates: $found); running dpkg --configure -a" >&2
+if DEBIAN_FRONTEND=noninteractive timeout "$limit" "$dpkg" --configure -a --force-confold >&2; then
+  echo "WARN droiddeck-apt-recover: dpkg --configure -a finished" >&2
+  exit 10
+fi
+echo "ERROR droiddeck-apt-recover: dpkg --configure -a failed (status $?); packages stay half-installed" >&2
+exit 1

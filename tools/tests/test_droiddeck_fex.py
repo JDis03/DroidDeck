@@ -1242,6 +1242,30 @@ class LaunchTest(FexTestCase):
         native.assert_called_once_with(str(program), [str(program), "--flag"], {"PATH": "/usr/bin"})
         emulated.assert_not_called()
 
+    # A player log (11-15 s42-s45, Prince of Persia The Two Thrones, a GOG non-Steam shortcut on the SD card): Steam lists
+    # 'Linux x86 (FEX)' for every shortcut, he picked it for a Windows game, and droiddeck-fex exec'd the .exe itself:
+    # 'PermissionError: [Errno 13] Permission denied: .../PrinceOfPersia.exe' five times, nothing on screen, nothing said.
+    # A Windows program is handed to droiddeck-proton-run (the Proton Steam uses for the title, else its default) with the
+    # launch's game id, and the log says so.
+    def test_a_windows_program_goes_to_proton(self):
+        program = self.write(self.tmp / "PrinceOfPersia.exe", b"MZ\x90\x00" + b"\0" * 60 + b"PE\0\0", 0o644)
+        env = {"PATH": "/usr/bin", "SteamGameId": "11260552961857683456"}
+        err = io.StringIO()
+        with mock.patch("os.execvpe") as native, mock.patch("os.execve") as emulated, contextlib.redirect_stderr(err):
+            FEX["launch"]([str(program), "-skip"], dict(env), "auto")
+        native.assert_not_called()
+        binary, argv, passed = emulated.call_args[0]
+        run = os.path.join(os.path.dirname(FEX["__file__"]), "droiddeck-proton-run")
+        self.assertEqual(binary, run)
+        self.assertEqual(argv, [run, "--game-id", "11260552961857683456", str(program), "-skip"])
+        self.assertEqual(passed["SteamGameId"], "11260552961857683456")
+        self.assertIn("is a Windows program", err.getvalue())
+        self.assertIn("Proton", err.getvalue())
+        # without a game id (droiddeck-fex run from a shell) no --game-id; mode 'on' cannot run a Windows program under FEX either
+        with mock.patch("os.execvpe"), mock.patch("os.execve") as emulated, contextlib.redirect_stderr(io.StringIO()):
+            FEX["launch"]([str(program)], {"PATH": "/usr/bin"}, "on")
+        self.assertEqual(emulated.call_args[0][1], [run, str(program)])
+
     def test_x86_programs_run_under_fex(self):
         tool = self.fex_tool()
         self.runtime()
@@ -1464,7 +1488,11 @@ class AppInfoTest(unittest.TestCase):
                 self.manifest(steam, app)
             downloads, needed, tool = self.COMPAT["tool_downloads"], self.COMPAT["valve_proton_needed"], self.COMPAT["TOOL"]
             own = steam / "compatibilitytools.d/DroidDeck-Proton 11-14.1"
-            with mock.patch.dict(os.environ, {"DD_VALVE_PROTON": "0"}):
+            # MaliBridge: the helper's state in the temp dir (an own default), not the host's ~/.local/share/droiddeck-compat
+            compat = steam / "droiddeck-compat"
+            compat.mkdir()
+            (compat / "state.json").write_text(json.dumps({"default": "DroidDeck-Proton-11-14.1"}))
+            with mock.patch.dict(os.environ, {"DD_VALVE_PROTON": "0"}), mock.patch.dict(needed.__globals__, {"COMPAT_DIR": str(compat)}):
                 self.assertEqual(downloads(str(steam)), [("4427310", "install")])
                 ge = steam / "compatibilitytools.d/GE-Proton10-25"
                 ge.mkdir(parents=True)
@@ -1493,6 +1521,67 @@ class AppInfoTest(unittest.TestCase):
             with mock.patch.dict(os.environ, {"DD_VALVE_PROTON": "1"}):
                 (steam / "steamapps/appmanifest_4427310.acf").unlink()
                 self.assertEqual(downloads(str(steam)), [("4427310", "install")])
+
+    def test_valve_proton_on_demand_still_fetched_for_a_title_the_app_starts_on_it(self):
+        # MaliBridge guard (PORT057): a Valve-tool ask from the app (known-games row for an installed title, the player's pick
+        # for a title or the default, a known-pick use) resolves to nothing while Valve's depot is missing (requested_games:
+        # DEFERRED), so it never reaches the mapping the helper reads; it must still make Valve's ARM64 Proton needed.
+        valve = {"valve": True, "dir": "Proton Experimental (ARM64)"}
+        own = {"valve": False, "dir": "DroidDeck-Proton 11-11.10"}
+        cases = (
+            ("known-games.json", {"version": 1, "games": {"335300": valve}}, True, True),
+            ("known-games.json", {"version": 1, "games": {"335300": valve}}, False, False),
+            ("known-games.json", {"version": 1, "games": {"335300": own}}, True, False),
+            ("games.json", {"version": 1, "games": {"335300": valve}}, False, True),
+            ("games.json", {"version": 1, "games": {"335300": own, "10": None}}, True, False),
+            ("request.json", dict(valve, seq=5), False, True),
+            ("request.json", dict(own, seq=5), False, False),
+            ("known-pick-use.json", dict(valve, version=1, app="335300"), True, True),
+        )
+        needed, downloads = self.COMPAT["valve_proton_needed"], self.COMPAT["tool_downloads"]
+        for name, body, installed, want in cases:
+            with self.subTest(name=name, body=body, installed=installed), tempfile.TemporaryDirectory() as tmp:
+                steam, state = Path(tmp) / "Steam", Path(tmp) / "compat"
+                state.mkdir()
+                (steam / "steamapps").mkdir(parents=True)
+                for app in ("3127680", "1628350", "4183110") + (("335300",) if installed else ()):
+                    self.manifest(steam, app)
+                built = steam / "compatibilitytools.d/DroidDeck-Proton 11-11.10"
+                built.mkdir(parents=True)
+                (built / "droiddeck-proton-wrap").write_text("")
+                (built / "compatibilitytool.vdf").write_text(
+                    '"compatibilitytools" { "compat_tools" { "DroidDeck-Proton-11-11.10" { "install_path" "." } } }')
+                (state / name).write_text(json.dumps(body))
+                if name != "state.json":
+                    (state / "state.json").write_text(json.dumps({"default": "DroidDeck-Proton-11-11.10"}))
+                with mock.patch.dict(os.environ, {"DD_VALVE_PROTON": "0"}):
+                    self.assertEqual(needed(str(steam), None, str(state)), want)
+                    self.assertEqual(needed(str(steam), {"DroidDeck-Proton-11-11.10"}, str(state)), want)
+                    with mock.patch.dict(needed.__globals__, {"COMPAT_DIR": str(state)}):
+                        self.assertEqual(downloads(str(steam)), [("4427310", "install")] if want else [])
+
+    def test_valve_proton_on_demand_counts_a_missing_default_as_the_valve_tool(self):
+        # MaliBridge guard (PORT057): with no default in state.json yet (a fresh install) choose_default falls back to TOOL,
+        # built from Valve's depot, unless the app asked for another default; the session must not skip the seed for it.
+        needed = self.COMPAT["valve_proton_needed"]
+        cases = (({}, None, True), ({"default": "DroidDeck-Proton-11-11.10"}, None, False),
+                 ({"default": self.COMPAT["TOOL"]}, None, True),
+                 ({}, {"seq": 3, "valve": False, "dir": "DroidDeck-Proton 11-11.10"}, False),
+                 ({}, {"seq": 3, "valve": True, "dir": "Proton Experimental (ARM64)"}, True))
+        for state_body, request, want in cases:
+            with self.subTest(state=state_body, request=request), tempfile.TemporaryDirectory() as tmp:
+                steam, state = Path(tmp) / "Steam", Path(tmp) / "compat"
+                state.mkdir()
+                built = steam / "compatibilitytools.d/DroidDeck-Proton 11-11.10"
+                built.mkdir(parents=True)
+                (built / "droiddeck-proton-wrap").write_text("")
+                (built / "compatibilitytool.vdf").write_text(
+                    '"compatibilitytools" { "compat_tools" { "DroidDeck-Proton-11-11.10" { "install_path" "." } } }')
+                (state / "state.json").write_text(json.dumps(state_body))
+                if request is not None:
+                    (state / "request.json").write_text(json.dumps(request))
+                with mock.patch.dict(os.environ, {"DD_VALVE_PROTON": "0"}):
+                    self.assertEqual(needed(str(steam), None, str(state)), want)
 
     def test_titles_with_a_valve_pick_are_found_installed_or_not(self):
         def deck(oslist, runtime, kind="game"):

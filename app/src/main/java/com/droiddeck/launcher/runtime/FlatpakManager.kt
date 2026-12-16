@@ -1,5 +1,6 @@
 package com.droiddeck.launcher.runtime
 
+import com.droiddeck.launcher.files.guestFiles
 import android.content.Context
 import android.util.Log
 import com.droiddeck.launcher.R
@@ -37,7 +38,7 @@ object FlatpakManager {
 
     internal fun installedBranch(appDir: File, native: String = arch()): Pair<String, File>? =
         arches(native).firstNotNullOfOrNull { arch ->
-            File(appDir, arch).listFiles()?.firstOrNull { File(it, "active").exists() }?.let { arch to it }
+            File(appDir, arch).guestFiles()?.firstOrNull { File(it, "active").exists() }?.let { arch to it }
         }
 
     fun foreign(app: App, native: String = arch()): Boolean = app.arch != native
@@ -46,7 +47,7 @@ object FlatpakManager {
 
     fun installedApps(context: Context): List<App> {
         val apps = File(LinuxRuntime.rootDir(context), "$USER_DIR/app")
-        return apps.listFiles()?.mapNotNull { dir ->
+        return apps.guestFiles()?.mapNotNull { dir ->
             val id = dir.name
             val (arch, branch) = installedBranch(dir) ?: return@mapNotNull null
             val active = File(branch, "active")
@@ -73,7 +74,7 @@ object FlatpakManager {
 
     private fun icon(export: File, id: String): File? {
         val hicolor = File(export, "icons/hicolor")
-        return hicolor.listFiles()
+        return hicolor.guestFiles()
             ?.mapNotNull { size -> size.name.substringBefore('x').toIntOrNull()?.let { it to File(size, "apps/$id.png") } }
             ?.filter { it.second.isFile }
             ?.maxByOrNull { it.first }?.second

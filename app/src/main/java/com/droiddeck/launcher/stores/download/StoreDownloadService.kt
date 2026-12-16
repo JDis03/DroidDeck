@@ -18,10 +18,8 @@ import android.util.Log
 import com.droiddeck.launcher.FrontEndActivity
 import com.droiddeck.launcher.R
 import com.droiddeck.launcher.core.DeviceSupport
-import com.droiddeck.launcher.stores.StoresState
 import com.droiddeck.launcher.stores.formatBytes
 import com.droiddeck.launcher.stores.formatSpeed
-import java.util.concurrent.ConcurrentHashMap
 
 class StoreDownloadService : Service() {
     private var wifi: WifiManager.WifiLock? = null
@@ -30,6 +28,9 @@ class StoreDownloadService : Service() {
     private var confirmKey: String? = null
     private var confirmUntil = 0L
     private val main = Handler(Looper.getMainLooper())
+    /** Set by stopNow: from then on nothing posts this service's notification again (a late refresh used to re-post it
+     *  as a plain ongoing notification that nothing removed). */
+    @Volatile private var stopped = false
 
     override fun onCreate() {
         super.onCreate()
@@ -39,6 +40,7 @@ class StoreDownloadService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         instance = this
+        stopped = false
         startForegroundCompat(build())
         val key = intent?.getStringExtra(EXTRA_KEY)
         when (intent?.action) {
@@ -51,6 +53,11 @@ class StoreDownloadService : Service() {
                 DownloadQueue.resume(this, it)
             }
             ACTION_CANCEL -> key?.let {
+                // A Cancel from a notification left on screen after the download ended: nothing to cancel.
+                if (!DownloadPolicy.cancellable(it, DownloadQueue.snapshot)) {
+                    Log.w(TAG, "cancel for $it ignored: it is not downloading (${DownloadQueue.entry(it)?.state ?: "no row"})")
+                    return@let
+                }
                 confirmKey = it; confirmUntil = System.currentTimeMillis() + CONFIRM_MS
                 main.postDelayed({ if (System.currentTimeMillis() >= confirmUntil) { confirmKey = null; refresh() } }, CONFIRM_MS + 100)
             }
@@ -58,7 +65,7 @@ class StoreDownloadService : Service() {
             ACTION_KEEP -> confirmKey = null
         }
         refresh()
-        if (active.isEmpty() && StoresState.latestDownloads.none { it.state == DownloadState.RUNNING }) stopNow()
+        stopIfIdle()
         return START_NOT_STICKY
     }
 
@@ -77,7 +84,7 @@ class StoreDownloadService : Service() {
     }
 
     private fun build(): Notification {
-        val rows = StoresState.latestDownloads.filter { it.isActive }
+        val rows = DownloadQueue.snapshot.filter { it.isActive }
         val first = rows.firstOrNull { it.state == DownloadState.RUNNING } ?: rows.firstOrNull()
         val title = if (rows.size > 1) getString(R.string.stores_notification_many, rows.size) else first?.name ?: getString(R.string.stores_notification_one)
         val b = Notification.Builder(this, CHANNEL)
@@ -110,13 +117,14 @@ class StoreDownloadService : Service() {
     })
 
     private fun refresh() {
+        if (stopped) return
         locks()
         runCatching { (getSystemService(NOTIFICATION_SERVICE) as NotificationManager).notify(ID, build()) }
     }
 
     @SuppressLint("WakelockTimeout")
     private fun locks() {
-        val running = StoresState.latestDownloads.any { it.state == DownloadState.RUNNING }
+        val running = !DownloadPolicy.idle(DownloadQueue.snapshot)
         if (!running) { releaseLocks(); return }
         if (wifi == null && DeviceSupport.lowLatencyWifiSafe()) {
             runCatching {
@@ -151,7 +159,17 @@ class StoreDownloadService : Service() {
         else startForeground(ID, n)
     }
 
+    /** Stops when the queue itself (not the main thread's copy of it) has nothing running. */
+    private fun stopIfIdle() {
+        val rows = DownloadQueue.snapshot
+        if (DownloadPolicy.idle(rows)) stopNow()
+        else Log.i(TAG, "still running: ${rows.filter { it.state == DownloadState.RUNNING }.joinToString { it.key }}")
+    }
+
     private fun stopNow() {
+        if (!stopped) Log.i(TAG, "nothing running: notification removed, service stopped")
+        stopped = true
+        if (instance === this) instance = null
         releaseLocks()
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
@@ -172,7 +190,6 @@ class StoreDownloadService : Service() {
         private const val ACTION_DELETE = "droiddeck.stores.DELETE"
         private const val ACTION_KEEP = "droiddeck.stores.KEEP"
         const val EXTRA_NAV = "droiddeck.nav"
-        private val active = ConcurrentHashMap.newKeySet<String>()
         @Volatile private var instance: StoreDownloadService? = null
 
         private fun channels(context: Context) {
@@ -195,7 +212,6 @@ class StoreDownloadService : Service() {
         private fun openDownloads(context: Context, code: Int) = openPage(context, "stores:downloads", code)
 
         fun start(context: Context) {
-            StoresState.latestDownloads.filter { it.state == DownloadState.RUNNING }.forEach { active.add(it.key) }
             try {
                 val app = context.applicationContext
                 val intent = Intent(app, StoreDownloadService::class.java)
@@ -205,24 +221,29 @@ class StoreDownloadService : Service() {
             }
         }
 
+        /** Main thread (StoresState.publishDownloads): a new list; stops the service once nothing runs. */
         fun tick() {
-            instance?.refresh()
-        }
-
-        fun sync(context: Context) {
-            instance?.refresh()
-        }
-
-        fun finish(context: Context, key: String) {
-            active.remove(key)
             val inst = instance ?: return
-            if (active.isEmpty() && StoresState.latestDownloads.none { it.state == DownloadState.RUNNING }) inst.stopNow() else inst.refresh()
+            if (DownloadPolicy.idle(DownloadQueue.snapshot)) inst.stopIfIdle() else inst.refresh()
+        }
+
+        /** Any thread: refresh and stop decisions run on the main thread, one after another, never side by side. */
+        fun sync(@Suppress("UNUSED_PARAMETER") context: Context) {
+            val inst = instance ?: return
+            inst.main.post { inst.refresh() }
+        }
+
+        /** A download ended (any thread). */
+        fun finish(@Suppress("UNUSED_PARAMETER") context: Context, key: String) {
+            val inst = instance ?: return
+            Log.i(TAG, "$key ended (${DownloadQueue.entry(key)?.state ?: "row gone"})")
+            inst.main.post { if (instance === inst) { inst.refresh(); inst.stopIfIdle() } }
         }
 
         private fun pausedId(key: String) = ID + 0x20000 + (key.hashCode() and 0xFFFF)
 
         private fun pausedNote(context: Context, key: String) {
-            val entry = StoresState.latestDownloads.firstOrNull { it.key == key } ?: return
+            val entry = DownloadQueue.entry(key) ?: return
             val i = Intent(context, StoreDownloadService::class.java).setAction(ACTION_RESUME).putExtra(EXTRA_KEY, key)
             val resume = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) PendingIntent.getForegroundService(context, key.hashCode() + 5, i, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
                 else PendingIntent.getService(context, key.hashCode() + 5, i, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
@@ -252,6 +273,15 @@ class StoreDownloadService : Service() {
             runCatching { app.getSystemService(NotificationManager::class.java)?.notify(ID + 1 + (code and 0xFFFF), n) }
         }
     }
+}
+
+/** The service's decisions, from the queue's own rows (DownloadQueue.snapshot). */
+internal object DownloadPolicy {
+    /** Nothing downloading: the service and its notification go. */
+    fun idle(rows: List<DownloadEntry>): Boolean = rows.none { it.state == DownloadState.RUNNING }
+
+    /** Cancel arms Delete/Keep only for a row that is still in the queue's hands. */
+    fun cancellable(key: String, rows: List<DownloadEntry>): Boolean = rows.any { it.key == key && it.isActive }
 }
 
 object DownloadNotificationText {

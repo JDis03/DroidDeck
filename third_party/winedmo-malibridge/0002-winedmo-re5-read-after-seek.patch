@@ -1,0 +1,24 @@
+--- a/dlls/winedmo/wm_reader.c
++++ b/dlls/winedmo/wm_reader.c
+@@ -1098,6 +1098,21 @@
+         needed_size = buffer_size;
+ 
+         EnterCriticalSection(&reader->demuxer_cs);
++        /* reinit_stream may have started after the read_flushing check above: it then seeks under
++         * demuxer_cs while this thread waits here, and leaves the cs before it clears read_flushing.
++         * A read now would get the read callback's flushing EOF AFTER the seek: FFmpeg drains every
++         * bitstream filter and leaves the ASF parser mid-packet, nothing repairs that, and the next
++         * packet fails ("A non-NULL packet sent after an EOF", error -22) = a false end of file on a
++         * movie that just opened (Resident Evil 5 goes black after Start during its title movie).
++         * Check again under the cs; a read already running when reinit starts is repaired by the seek
++         * that follows it. */
++        if (reader->read_flushing || read_generation != reader->read_flush_generation)
++        {
++            LeaveCriticalSection(&reader->demuxer_cs);
++            IMediaBuffer_Release(&sbuf->IMediaBuffer_iface);
++            Sleep(1);
++            continue;
++        }
+         status = winedmo_demuxer_read(reader->demuxer, &stream_idx, &output, &needed_size);
+         LeaveCriticalSection(&reader->demuxer_cs);
+ 

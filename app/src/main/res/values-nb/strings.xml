@@ -210,6 +210,7 @@
     <string name="session_end_steam_download">Kunne ikke laste ned Steam-klienten. Nettverket eller VPN-en din blokkerer kanskje Steams servere; sjekk tilkoblingen og prøv igjen.</string>
     <string name="session_end_steam_setup">Kunne ikke sette opp Steam-klienten. Sjekk tilkoblingen og ledig lagringsplass, og prøv igjen.</string>
     <string name="session_end_fex_missing">%1$s er bygget for x86-PC-er og kjører via FEX, som ikke er installert ennå. Start Steam én gang mens du er innlogget, og la den laste ned FEX og Steam Linux Runtime, og start dette på nytt.</string>
+    <string name="session_end_re5_tool">Resident Evil 5 trenger DroidDeck-Proton 11-11.10 for å starte. Velg det for spillet i Steam (Egenskaper &gt; Kompatibilitet), eller installer det i Proton-listen.</string>
     <string name="add_app_flatpak_hint">En Flathub-app-ID eller dens Flathub-side. Flatpak settes opp først hvis det ikke allerede er gjort.</string>
     <string name="add_app_file">Fil</string>
     <string name="add_app_no_file">Ingen fil valgt</string>
@@ -1431,6 +1432,15 @@
     <string name="load_desktop_detail">Gjør skrivebordet klart</string>
     <string name="load_opening">Åpner</string>
     <string name="load_opening_detail">Venter på det første bildet</string>
+    <string name="ff_stalled">Ingen bilde etter %1$d s. %2$s Hvis det fortsetter slik, avbryt og trykk på Send logs to MaliBridge.</string>
+    <string name="ff_gpu_call">%1$s står fast i enhetens GPU-driver (%2$s, %3$d s).</string>
+    <string name="ff_gpu_wait">%1$s venter på enhetens GPU (%2$s, %3$d s).</string>
+    <string name="ff_gamescope">gamescope, som viser Steam på skjermen, kjører ikke.</string>
+    <string name="ff_xwayland">Xwayland, skjermen Steam tegner i, har ikke startet.</string>
+    <string name="ff_screen_refused">Bildene fra Steam kommer fram, men enhetens GPU-driver nekter å vise dem.</string>
+    <string name="ff_steam_process">Steam selv har ikke startet.</string>
+    <string name="ff_steam_ui">Steam kjører, men grensesnittet (steamwebhelper) har ikke startet.</string>
+    <string name="ff_steam_window">Steam kjører, men har ikke tegnet vinduet sitt ennå.</string>
     <string name="load_starting_steam">Starter Steam</string>
     <string name="load_ended">Sesjonen ble avsluttet</string>
     <string name="load_step">Steg %1$d av %2$d</string>
@@ -1477,7 +1487,8 @@
     <string name="proton_queued">Venter fra en tidligere forespørsel</string>
     <string name="proton_not_installed">Ikke installert</string>
     <string name="proton_update_available">Oppdatering tilgjengelig → %1$s</string>
-    <string name="proton_remove_older">Fjern gamle %1$s-versjoner</string>
+    <string name="proton_needed_for">Trengs for %1$s → %2$s</string>
+    <string name="proton_remove_older">Fjern gamle %1$s</string>
     <string name="proton_remove_older_body">Fjerner %1$s. Spill satt til disse versjonene må byttes til en annen Proton.</string>
     <string name="proton_remove_body">Spill satt til denne versjonen må byttes til en annen Proton.</string>
     <string name="proton_install_now">Installer nå</string>
@@ -2397,11 +2408,9 @@
     <string name="drivers_mali_bridge_auto">Ingen åpen driver støtter denne Mali-GPU-en ennå: Mali-broen er slått på.</string>
     <string name="upd_block_non_adreno_test">Dette er testbygget for ikke-Snapdragon: de offisielle byggene her kjører bare på Adreno, så de blir ikke installert oppå det. Nye testbygg finnes på github.com/The412Banner/droiddeck-nonadreno-drivers.</string>
     <string name="session_killed_for_memory">Forrige økt ble avsluttet fordi Android lukket DroidDeck for å frigjøre minne, ikke på grunn av et krasj. Lukk andre apper eller senk spillets teksturinnstillinger, og prøv igjen.</string>
-    <string name="drivers_route_venus">Mali (Venus)</string>
     <string name="drivers_route_bridge">Mali-broen</string>
     <string name="drivers_mali_no_pair_auto">Ingen åpen driver støtter denne Mali-GPU-en ennå: %1$s brukes, på telefonens egen driver.</string>
     <string name="drivers_mali_unpublished_auto">%1$s er ikke publisert ennå: %2$s brukes til den er det.</string>
-    <string name="drivers_mali_old_vulkan_bridge">%1$s er ikke tilgjengelig, og driveren på denne telefonen rapporterer Vulkan %2$s (Venus krever 1.2): Mali-broen brukes.</string>
     <string name="drivers_mali_bridge_fallback">%1$s er ikke publisert ennå: Mali-broen er slått på til den er det.</string>
     <string name="cmgr_powervr_dxvk_queued">I kø: %1$s (venter på en annen driver for kjøretidsmiljøet)</string>
     <string name="cmgr_powervr_dxvk_managed">DXVK leveres av systemets PowerVR-kjøretidsmiljø. Andre DXVK-pakker kan lagres, men blir ikke tatt i bruk med denne driveren.</string>
@@ -2647,6 +2656,9 @@
     <string name="epic_client_checking">Ser etter nyeste versjon…</string>
     <string name="epic_client_unpacking">Pakker ut…</string>
     <string name="epic_client_unreachable">Nedlastingsserveren svarte ikke</string>
+    <string name="epic_client_not_offered">Epic tilbyr ikke Linux-starteren sin for nedlasting akkurat nå</string>
+    <string name="epic_launch_signed_out">%1$s trenger Epic-påloggingen din. Logg på Epic Games på Butikker-siden, og start spillet på nytt.</string>
+    <string name="epic_launch_no_code">Kunne ikke hente Epic-påloggingen for %1$s. Sjekk internettforbindelsen, og start spillet på nytt.</string>
     <string name="epic_client_needs_fex">Epic Games Launcher trenger FEX, som Steam laster ned. Åpne launcheren igjen når Steam har startet.</string>
     <string name="epic_client_download_failed">Nedlasting mislyktes: %1$s</string>
     <string name="epic_client_unpack_failed">Kunne ikke pakke ut launcheren: %1$s</string>
@@ -2950,9 +2962,6 @@
     <string name="gog_achievements_enable_store">Slå på GOG-prestasjoner i Store-innstillinger</string>
     <string name="gog_achievements_unavailable">Prestasjoner ikke tilgjengelig; sjekk sesjonsloggene</string>
     <string name="achievement_unlocked">Prestasjon låst opp</string>
-    <string name="setup_gpu_venus_off">Mali (Venus): av</string>
-    <string name="setup_gpu_venus_on">Mali (Venus): på</string>
-    <string name="setup_gpu_venus_host_too_old">Driveren på %1$s rapporterer Vulkan %2$s. Mali (Venus) krever Vulkan 1.2 eller nyere (gamescope starter ikke på eldre versjoner), så øktene hopper over Venus og bruker PanVK-driverparet i stedet.</string>
     <string name="touch_paste">Lim inn</string>
     <string name="touch_left_stick">Venstre stikke</string>
     <string name="touch_right_stick">Høyre stikke</string>
@@ -3886,10 +3895,12 @@
     <string name="integration_wifi_denied">Posisjon avslått · tillat den i Appinfo</string>
     <string name="integration_brightness_hint">Steams glidebryter styrer skjermens lysstyrke</string>
     <string name="integration_home_hint">Hjem åpner Steam-menyen i en sesjon</string>
+    <string name="integration_brightness_needed">Slå på Lysstyrke i Oppsett → Steam-integrering</string>
     <string name="integration_shortcuts_hint">Alt+Tab, Win-tasten og Hjem-knappen blir i økten</string>
     <string name="integration_shortcuts_maybe_restricted">Nedtonet i Android? Appinfo → ⋮ → Tillat begrensede innstillinger</string>
     <string name="integration_shortcuts_restricted">Blokkert av Android · Appinfo → ⋮ → Tillat begrensede innstillinger</string>
-    <string name="integration_brightness_needed">Slå på Lysstyrke i Oppsett → Steam-integrering</string>
+    <string name="integration_shortcuts_service">DroidDeck-systemtaster</string>
+    <string name="integration_shortcuts_service_description">Holder Alt+Tab, Win-tasten og Hjem-knappen i en aktiv DroidDeck-økt i stedet for Android.</string>
     <string name="setup_gpu_bridge_off">Mali-bro: av</string>
     <string name="setup_gpu_bridge_unusable">%1$s kan ikke bruke Mali-broen (den krever en Mali-GPU uten en rute via systemdriveren), så denne bryteren har ingen effekt her.</string>
     <string name="setup_gpu_bridge_on">Mali-bro: på</string>
@@ -4002,6 +4013,7 @@
     <string name="gog_repair_action">Reparer filer</string>
     <string name="gog_refresh_action">Oppdater installasjonen</string>
     <string name="gog_select_patch">Velg</string>
+    <string name="rail_library">MaliBridge</string>
     <string name="stores_gamejolt_not_owned">Ikke i Game Jolt-biblioteket ditt</string>
     <string name="stores_gamejolt_no_build">Ingen Windows-nedlasting for dette spillet</string>
     <string name="stores_gamejolt_no_exe">Fant ikke noe Windows-spill i nedlastingen</string>
@@ -4052,6 +4064,8 @@
     <string name="input_layout_import_failed">Kunne ikke importere dette oppsettet</string>
     <string name="epic_third_party_managed">Installeres via %1$s</string>
     <string name="theme_white_red">Skarlagenssnø</string>
+    <string name="game_start_cue">Spillet starter fortsatt. Noen spill bruker et minutt på å vise det første bildet.</string>
+    
     <string name="theme_white_red_detail">Hvite flater med røde aksenter.</string>
     <string name="rail_soundtracks">Lydspor</string>
     <string name="rail_music">Musikk</string>
@@ -4151,6 +4165,18 @@
     <string name="theme_custom_warning">Advarsel</string>
     <string name="hud_only_during_game">Vis HUD bare mens du spiller</string>
     <string name="hud_only_during_game_hint">Skjul HUD når ingen spillbilder registreres.</string>
+    <!-- restored from MaliBridge side (upstream #2853 removed the manual memory controls; PerformanceDialog still uses them) -->
+    <string name="perf_memory">Minne</string>
+    <string name="perf_cap_auto">Driverstandard</string>
+    <string name="perf_zram_client">Komprimer Steam mens et spill kjører</string>
+    <string name="perf_zram_client_hint">20 s etter at et spill starter, komprimeres Steam-klienten til zRAM for å gi spillet mer minne, og leses inn igjen når spillet lukkes. Slå av hvis sesjonen lukkes kort tid etter at spill starter. En RAM-grense ovenfor komprimerer fortsatt Steam når sesjonen går over den.</string>
+    <string name="perf_ram_cap">RAM-grense</string>
+    <string name="perf_ram_cap_hint">Gjelder mens Steam-klienten kjører, i Steam-modus eller fra skrivebordet. Når sesjonen bruker mer enn dette, komprimeres Steam og deretter sesjonens andre støttede prosesser til zRAM. En myk grense: ingenting lukkes, men spill kan hakke mens sider hentes tilbake.</string>
+    <string name="perf_ram_cap_unavailable">Krever zRAM-swap, som denne enheten ikke har.</string>
+    <string name="perf_vram_cap">VRAM-grense</string>
+    <string name="perf_vram_cap_hint">Rapporterer dette videominnebudsjettet til Direct3D 9 til 12-spill for å redusere minnebruken. Spill kan overskride det; dette legger ikke til GPU-sideveksling og garanterer ikke beskyttelse mot krasj ved minnemangel. Gjelder fra neste økt.</string>
+    <string name="perf_gpuclock_hint">Bare Adreno. Færre hikk, mer batteribruk og varme.</string>
+    <string name="drawer_second_screen_mode">Modus</string>
     <string name="steam_store_close_steam">Lukk Steam først</string>
     <string name="steam_store_session_wait">Sett Steam-nedlastingen på pause først</string>
     <string name="steam_store_linux_build">Dette spillet installerer Linux-versjonen sin. Installer det fra Steam.</string>

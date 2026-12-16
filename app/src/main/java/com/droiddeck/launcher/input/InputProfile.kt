@@ -21,7 +21,7 @@ enum class InputControl(val id: String, val label: String, val dimensions: Int =
     }
 }
 
-enum class InputCommand { MENU, KEYBOARD, STEAM, QUICK_ACCESS, GAME_ZOOM_IN, GAME_ZOOM_OUT }
+enum class InputCommand { MENU, KEYBOARD, STEAM, QUICK_ACCESS, TOUCH_TOGGLE, GAME_ZOOM_IN, GAME_ZOOM_OUT }
 
 sealed interface InputAction {
     data class Native(val target: InputControl? = null) : InputAction
@@ -109,7 +109,7 @@ internal fun InputAction.validFor(control: InputControl): Boolean = when (this) 
     is InputAction.Native -> target == null || (control.isPad == target.isPad && control.dimensions == target.dimensions &&
         (!control.isTrackpad && !target.isTrackpad || control.isTrackpad && target.isTrackpad))
     is InputAction.Keys -> codes.isNotEmpty() && codes.size <= 8 && codes.distinct().size == codes.size && codes.all { it in 1..255 }
-    is InputAction.MouseButton -> code in 272..276
+    is InputAction.MouseButton -> code in 272..276 || MouseKeys.isWheel(code)
     is InputAction.Directions -> control.dimensions == 2 && listOf(up, right, down, left).all { it in 0..255 } && (diagonals == null || diagonals.size == 4 && diagonals.all { it in 0..255 })
     is InputAction.Pointer -> control.dimensions == 2 && speed.isFinite() && speed in 100f..3000f
     is InputAction.Scroll -> control.dimensions == 2 && speed.isFinite() && speed in 1f..60f

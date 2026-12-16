@@ -675,22 +675,24 @@ const char *udev_device_get_devtype(void *device) {
   return real_get(device);
 }
 
-const char *udev_device_get_action(void *device) {
-  static const char *(*real_get)(void *);
-  struct pad *pad = device_pad(device);
-
-  if (pad != NULL) return NULL;
-  if (real_get == NULL) real_get = next_symbol("udev_device_get_action");
-  if (real_get == NULL) return NULL;
-  return real_get(device);
-}
-
+/* SDL3 asks for every device's driver (DroidDeck #2915); the real libudev would read our pad handle as its own struct.
+ * A virtual input node has no driver bound, as an evdev node on a phone reads. */
 const char *udev_device_get_driver(void *device) {
   static const char *(*real_get)(void *);
   struct pad *pad = device_pad(device);
 
   if (pad != NULL) return NULL;
   if (real_get == NULL) real_get = next_symbol("udev_device_get_driver");
+  if (real_get == NULL) return NULL;
+  return real_get(device);
+}
+
+const char *udev_device_get_action(void *device) {
+  static const char *(*real_get)(void *);
+  struct pad *pad = device_pad(device);
+
+  if (pad != NULL) return NULL;
+  if (real_get == NULL) real_get = next_symbol("udev_device_get_action");
   if (real_get == NULL) return NULL;
   return real_get(device);
 }
@@ -1171,8 +1173,8 @@ static const struct udev_symbol udev_symbols[] = {
     {"udev_device_get_sysnum", (void *)udev_device_get_sysnum},
     {"udev_device_get_subsystem", (void *)udev_device_get_subsystem},
     {"udev_device_get_devtype", (void *)udev_device_get_devtype},
-    {"udev_device_get_action", (void *)udev_device_get_action},
     {"udev_device_get_driver", (void *)udev_device_get_driver},
+    {"udev_device_get_action", (void *)udev_device_get_action},
     {"udev_device_get_devnum", (void *)udev_device_get_devnum},
     {"udev_device_get_sysattr_value", (void *)udev_device_get_sysattr_value},
     {"udev_device_get_property_value", (void *)udev_device_get_property_value},

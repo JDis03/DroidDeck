@@ -7,6 +7,7 @@ if [ "$(id -u)" != 0 ]; then
       -o|-t|-c|-a|--option|--target-release|--default-release|--config-file|--host-architecture) skip=1; continue ;;
       -*) continue ;;
       install|reinstall|remove|purge|upgrade|full-upgrade|dist-upgrade|update|autoremove|autopurge|autoclean|clean|build-dep|satisfy|edit-sources|markauto|unmarkauto|safe-upgrade|forget-new|hold|unhold|keep|keep-all)
+        [ -x /usr/local/bin/droiddeck-apt-recover ] && { /usr/local/bin/sudo /usr/local/bin/droiddeck-apt-recover; rc=$?; [ "$rc" = 0 ] || [ "$rc" = 10 ] || exit 1; }
         exec /usr/local/bin/sudo /usr/bin/apt "$@" ;;
     esac
     break

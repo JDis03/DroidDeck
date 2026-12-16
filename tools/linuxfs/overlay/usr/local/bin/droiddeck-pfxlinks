@@ -1,0 +1,696 @@
+#!/usr/bin/env python3
+"""Prefix file links: Proton prefixes hold the same Wine/redist/DXVK/steamclient files again and again (~370 MB each,
+byte-identical across prefixes of one Proton). Android refuses hard links to apps, so while a game is NOT running those
+copies become symlinks into one read-only content store, and before any Proton verb they are real files again: during
+play a prefix is the same files, types and bytes as without this (v2).
+
+- relink(compat): after the game's processes are gone (Proton's own pfx.lock held, no wineserver for the prefix). Only
+  files Proton lists in its tracked_files (it put them there: never saves, user files or game files), regular, >= 16 KB.
+  Each is hashed; the store keeps one 0444 copy per content (<store>/<sha256>); the file is replaced by an absolute symlink
+  (symlink to <file>.pfxl-new, then rename over: a kill leaves either the file or the link).
+- materialize(compat): before Proton runs. Links of kind B (redist copies) and C (other default prefix copies) become real
+  files again (copy from the store to <file>.pfxl-new, old mode + mtime, rename over). Kind A (DXVK/vkd3d/steamclient/
+  vrclient/openvr) stays a link: Proton removes it and copies its own file at every launch (proton setup_prefix try_copy).
+  With too little free space the links stay and a line says so (reads work like Proton's own builtin symlinks; a write
+  gets 'access denied' from the read-only store file, never another game's file).
+- gc(store): store files no prefix's manifest names any more are removed. Every relink also leaves a reference file in
+  <store>/.refs naming its prefix and the contents it links to, so gc after a game in one Steam library keeps what prefixes
+  of the other libraries (an added library, a card that is not mounted now) link to; a deleted prefix's references go.
+- A link is named in the manifest's journal (<manifest>.journal) BEFORE it replaces the file, so a relink stopped part way
+  (the app closed right after the game, a full disk) never leaves a link the manifest does not know.
+- revert_all(store): the app's switch OFF (DD_PFX_LINKS=0). At session start every prefix the store's .refs name (every
+  library) and every prefix with a manifest in the given compatdata is made real files again, each only under its PrefixLock
+  with no wineserver for it and with room for its files + 1 GiB (else left, with the reason, for the next session); a library
+  that is not there now (a card taken out) is left alone. Then gc, and the store goes when nothing is left in it. A launch meanwhile
+  (revert_before_launch) waits for the prefix's lock and makes that prefix real itself, so Proton never sees it half done.
+- Volumes: the store lives inside the app (removed with it). A prefix on another volume (a Steam library on a card, an added
+  library outside the app) is never linked: after an uninstall + reinstall its links would have no targets. One an older build
+  linked there is made real at its next launch (all kinds, manifest gone) and stays real.
+- A link whose store file is gone (the app reinstalled, a lost file) is never left as a hole: materialize puts the file back from
+  the Proton's own copy (config_info line 8 = its default_pfx dir; same sha256 as the manifest row), else removes the link and
+  Proton's config_info, so Proton's setup_prefix re-runs update_builtin_libs at this launch and copies every missing Wine DLL
+  (a dangling link it would skip as 'replaced'; the 'version' file is left alone: an older stamp there can make Proton remove
+  the prefix's files). Both are counted (restored / missing) for the launch's log line.
+Links only while DD_PFX_LINKS=1; =0 reverts; unset changes nothing.
+"""
+import errno
+import fcntl
+import hashlib
+import os
+import re
+import shutil
+import stat
+import sys
+import time
+
+SWITCH = "DD_PFX_LINKS"
+MANIFEST = "droiddeck-pfxlinks.tsv"
+JOURNAL = MANIFEST + ".journal"
+REFS = ".refs"
+CONFIG_INFO = "config_info"  # Proton's prefix_info: a mismatch makes setup_prefix re-run update_builtin_libs
+TMP = ".pfxl-new"
+MIN_SIZE = 16 * 1024
+REVERT_MARGIN = 1 << 30  # revert_all leaves this much free beyond the prefix's own files
+LAUNCH_WAIT = 30.0  # seconds a launch waits for revert_all to finish the prefix it is working on
+STORE = os.path.join(os.environ.get("HOME") or "/root", ".local/share/droiddeck-pfxstore")
+PER_LAUNCH = re.compile(r"(^|/)(steamclient(64)?\.dll|gameoverlayrenderer(64)?\.dll|steam\.dll|steam\.exe|vrclient(_x64)?\.dll|"
+                        r"openvr_api_dxvk\.dll|wineopenxr64\.json|d3d11\.dll|d3d10core\.dll|d3d9\.dll|dxgi\.dll|d3d8\.dll|"
+                        r"d3d12\.dll|d3d12core\.dll)$", re.I)
+REDIST = re.compile(r"(^|/)(msvc[pr]\d*|vcruntime\d*|vccorlib\d*|ucrtbase|vcomp\d*|mfc\d*|atl\d*|concrt\d*|d3dx\d+_\d+|d3dx\d+|"
+                    r"d3dcompiler_\d+|xaudio\d*_?\d*|xactengine\d*_\d+|x3daudio\d*_\d+|xapofx\d*_\d+|xinput\d*_?\d*|api-ms-)[^/]*$", re.I)
+
+
+def enabled(env):
+    return env.get(SWITCH, "") not in ("", "0")
+
+
+def switched_off(env):
+    """The app's switch is off (=0): prefixes are made real again; unset (no app value) changes nothing."""
+    return env.get(SWITCH, None) == "0"
+
+
+def kind_of(rel):
+    if PER_LAUNCH.search(rel):
+        return "A"
+    return "B" if REDIST.search(rel) else "C"
+
+
+def sha_of(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def row_line(rel, r):
+    return "%s\t%s\t%d\t%s\t%o\t%d\n" % (rel, r["sha"], r["size"], r["kind"], r["mode"], r["mtime"])
+
+
+def read_manifest(compat):
+    """The manifest's rows, then the journal's (links made by a relink that did not get to write the manifest)."""
+    rows = {}
+    for name in (MANIFEST, JOURNAL):
+        try:
+            with open(os.path.join(compat, name), encoding="utf-8") as f:
+                for line in f:
+                    parts = line.rstrip("\n").split("\t")
+                    if len(parts) < 6 or parts[0].startswith("#"):
+                        continue
+                    try:
+                        rows[parts[0]] = {"sha": parts[1], "size": int(parts[2]), "kind": parts[3], "mode": int(parts[4], 8),
+                                          "mtime": int(parts[5])}
+                    except ValueError:  # a line cut short by a kill
+                        continue
+        except OSError:
+            pass
+    return rows
+
+
+def journal_row(compat, rel, row):
+    with open(os.path.join(compat, JOURNAL), "a", encoding="utf-8") as f:
+        f.write(row_line(rel, row))
+        f.flush()
+
+
+def drop_journal(compat):
+    try:
+        os.unlink(os.path.join(compat, JOURNAL))
+    except FileNotFoundError:
+        pass
+
+
+def ref_path(store, compat):
+    return os.path.join(store, REFS, hashlib.sha1(os.path.abspath(compat).encode()).hexdigest()[:24])
+
+
+def write_ref(store, compat, shas):
+    """<store>/.refs/<id>: the prefix's path, then the contents it links to (read by gc when that library is not there).
+    Written before a relink links anything (so gc always knows the prefix) and again with what it linked."""
+    path = ref_path(store, compat)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path + TMP, "w", encoding="utf-8") as f:
+        f.write(os.path.abspath(compat) + "\n")
+        for sha in sorted(shas):
+            f.write(sha + "\n")
+    os.replace(path + TMP, path)
+
+
+def drop_ref(store, compat):
+    try:
+        os.unlink(ref_path(store, compat))
+    except FileNotFoundError:
+        pass
+
+
+def write_manifest(compat, rows):
+    path = os.path.join(compat, MANIFEST)
+    with open(path + TMP, "w", encoding="utf-8") as f:
+        f.write("# droiddeck-pfxlinks: path\tsha256\tsize\tkind\tmode\tmtime_ns\n")
+        for rel in sorted(rows):
+            f.write(row_line(rel, rows[rel]))
+    os.replace(path + TMP, path)
+    drop_journal(compat)
+
+
+def tracked(compat):
+    try:
+        with open(os.path.join(compat, "tracked_files"), encoding="utf-8", errors="replace") as f:
+            names = [l.strip() for l in f]
+    except OSError:
+        return []
+    out = []
+    for rel in names:
+        if not rel or rel.endswith("/") or rel.startswith("/") or ".." in rel.split("/"):
+            continue
+        # only shipped program files: never the registry (*.reg: Wine rewrites it) or anything outside drive_c / in users
+        if not rel.startswith("drive_c/") or rel.startswith("drive_c/users/") or rel.lower().endswith(".reg"):
+            continue
+        out.append(rel)
+    return out
+
+
+def in_store(path, store):
+    try:
+        target = os.readlink(path)
+    except OSError:
+        return None
+    return target if os.path.dirname(target) == os.path.abspath(store) else None
+
+
+def drop_temp(path):
+    tmp = path + TMP
+    if os.path.lexists(tmp):
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+
+
+def wineserver_running(compat):
+    """A wineserver whose WINEPREFIX is this prefix (read from /proc; under proot /proc is the real one)."""
+    want = os.path.realpath(os.path.join(compat, "pfx"))
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit():
+            continue
+        try:
+            with open("/proc/%s/comm" % pid, "rb") as f:
+                if f.read().strip() != b"wineserver":
+                    continue
+            with open("/proc/%s/environ" % pid, "rb") as f:
+                env = f.read().split(b"\0")
+        except OSError:
+            continue
+        for item in env:
+            if item.startswith(b"WINEPREFIX=") and os.path.realpath(os.fsdecode(item[11:])) == want:
+                return True
+    return False
+
+
+class PrefixLock:
+    """Proton's own prefix lock (filelock's UnixFileLock = fcntl.flock on <compatdata>/pfx.lock), without waiting."""
+
+    def __init__(self, compat, wait=0.0):
+        self.path = os.path.join(compat, "pfx.lock")
+        self.fd = None
+        self.wait = wait
+
+    def __enter__(self):
+        self.fd = os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o644)
+        deadline = time.monotonic() + self.wait
+        while True:
+            try:
+                fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return True
+            except OSError as error:
+                if error.errno not in (errno.EWOULDBLOCK, errno.EAGAIN, errno.EACCES) or time.monotonic() >= deadline:
+                    os.close(self.fd)
+                    self.fd = None
+                    if error.errno in (errno.EWOULDBLOCK, errno.EAGAIN, errno.EACCES):
+                        return False
+                    raise
+            time.sleep(0.05)
+
+    def __exit__(self, *exc):
+        if self.fd is not None:
+            fcntl.flock(self.fd, fcntl.LOCK_UN)
+            os.close(self.fd)
+
+
+def volume(path):
+    """st_dev of path, or of its nearest existing parent (the store folder may not exist yet); None if nothing is there."""
+    path = os.path.abspath(path)
+    while True:
+        try:
+            return os.stat(path).st_dev
+        except OSError:
+            parent = os.path.dirname(path)
+            if parent == path:
+                return None
+            path = parent
+
+
+def on_store_volume(compat, store):
+    """The prefix's files live on the store's filesystem (inside the app): only then may they become links into it."""
+    here, there = volume(os.path.join(compat, "pfx")), volume(store)
+    return here is None or there is None or here == there
+
+
+def proton_dist(compat):
+    """The default_pfx folder of the Proton that last set up this prefix (line 8 of its config_info), or None."""
+    try:
+        with open(os.path.join(compat, CONFIG_INFO), encoding="utf-8", errors="replace") as f:
+            lines = f.read().split("\n")
+    except OSError:
+        return None
+    folder = lines[7].strip() if len(lines) > 7 else ""
+    return folder if folder.startswith("/") and os.path.isdir(folder) else None
+
+
+def restore_from(src, path, row):
+    """`path` (a link whose store file is gone) is a real file again from `src` when src has the row's exact content."""
+    try:
+        if not os.path.isfile(src) or os.path.getsize(src) != row["size"] or sha_of(src) != row["sha"]:
+            return False
+        shutil.copyfile(src, path + TMP)
+        if os.path.getsize(path + TMP) != row["size"]:
+            raise OSError(errno.EIO, "short copy")
+        os.chmod(path + TMP, row["mode"])
+        os.utime(path + TMP, ns=(row["mtime"], row["mtime"]))
+        os.replace(path + TMP, path)
+    except OSError:
+        drop_temp(path)
+        return False
+    return True
+
+
+def put_in_store(path, digest, size, store):
+    """The store's copy of this content (made from `path` when new); None if it cannot be trusted."""
+    dst = os.path.join(store, digest)
+    if os.path.isfile(dst):
+        return dst if os.path.getsize(dst) == size else None
+    os.makedirs(store, exist_ok=True)
+    tmp = os.path.join(store, ".in-%d-%s" % (os.getpid(), digest[:16]))
+    shutil.copyfile(path, tmp)
+    if os.path.getsize(tmp) != size or sha_of(tmp) != digest:
+        os.unlink(tmp)
+        return None
+    os.chmod(tmp, 0o444)
+    os.replace(tmp, dst)
+    return dst
+
+
+def relink(compat, store=STORE, server_running=None, dry_run=False):
+    stats = {"linked": 0, "kept": 0, "saved": 0, "skipped": None, "would": []}
+    pfx = os.path.join(compat, "pfx")
+    if not os.path.isdir(pfx):
+        stats["skipped"] = "no prefix"
+        return stats
+    if not on_store_volume(compat, store):  # a card / another volume: links would outlive the app's store
+        stats["skipped"] = "other volume"
+        return stats
+    running = server_running or wineserver_running
+    with PrefixLock(compat) as locked:
+        if not locked:
+            stats["skipped"] = "prefix busy"
+            return stats
+        if running(compat):
+            stats["skipped"] = "wineserver running"
+            return stats
+        old = read_manifest(compat)
+        if not dry_run:  # before anything is linked: a failure here links nothing
+            write_ref(store, compat, {r["sha"] for r in old.values()})
+        rows = {}
+        for rel in tracked(compat):
+            path = os.path.join(pfx, rel)
+            drop_temp(path)
+            target = in_store(path, store)
+            if target:  # already a link into the store: its row follows the content it points at
+                if rel not in rows and os.path.isfile(target):  # tracked_files can name a file twice (a Proton switch appends)
+                    row = old.get(rel)
+                    if not row or row["sha"] != os.path.basename(target):  # a stale row would let gc delete the target
+                        st = os.stat(target)
+                        row = {"sha": os.path.basename(target), "size": st.st_size, "kind": kind_of(rel),
+                               "mode": row["mode"] if row else 0o644, "mtime": row["mtime"] if row else st.st_mtime_ns}
+                    rows[rel] = row
+                continue
+            try:
+                st = os.lstat(path)
+            except OSError:
+                continue
+            if not stat.S_ISREG(st.st_mode) or st.st_size < MIN_SIZE:
+                continue
+            digest = sha_of(path)
+            if dry_run:
+                stats["would"].append((rel, kind_of(rel), st.st_size, digest))
+                stats["linked"] += 1
+                stats["saved"] += st.st_size
+                continue
+            row = {"sha": digest, "size": st.st_size, "kind": kind_of(rel), "mode": stat.S_IMODE(st.st_mode),
+                   "mtime": st.st_mtime_ns}
+            try:
+                source = put_in_store(path, digest, st.st_size, store)
+                if not source or sha_of(source) != digest:  # never a link to other bytes
+                    stats["kept"] += 1
+                    continue
+                journal_row(compat, rel, row)  # named before the link replaces the file
+                os.symlink(source, path + TMP)
+                os.replace(path + TMP, path)
+            except OSError as error:  # this file stays real; a full disk ends the pass (what is linked stays named)
+                drop_temp(path)
+                stats["kept"] += 1
+                if error.errno in (errno.ENOSPC, errno.EDQUOT):
+                    stats["skipped"] = "no space left"
+                    break
+                continue
+            rows[rel] = row
+            stats["linked"] += 1
+            stats["saved"] += st.st_size
+        for rel, row in old.items():  # real again (materialized), not linked this time: keep the row only while linked
+            if rel not in rows and in_store(os.path.join(pfx, rel), store):
+                rows[rel] = row
+        if not dry_run:
+            write_manifest(compat, rows)
+            try:
+                if rows:
+                    write_ref(store, compat, {r["sha"] for r in rows.values()})
+                else:
+                    drop_ref(store, compat)
+            except OSError:  # the reference written at the start still names the prefix; gc reads its manifest
+                pass
+    return stats
+
+
+def materialize(compat, store=STORE, free_floor=1 << 30, statvfs=os.statvfs, kinds=("B", "C")):
+    """Before Proton runs (see the module text). A prefix linked on another volume than the store (an older build) is reverted:
+    every kind real again, no manifest, and relink leaves it real from then on."""
+    if has_links(compat) and not on_store_volume(compat, store):
+        stats = revert(compat, store, free_floor=free_floor, statvfs=statvfs)
+        stats["other_volume"] = True
+        return stats
+    return make_real(compat, store, free_floor, statvfs, kinds)
+
+
+def repair_lost(compat, lost, stats):
+    """Links whose store file is gone: back from the Proton's own copy (same sha256), else the link goes and so does Proton's
+    config_info, so Proton copies its own files again at this launch (update_builtin_libs fills in what is missing)."""
+    dist = proton_dist(compat)
+    for rel, path, row in lost:
+        if dist and restore_from(os.path.join(dist, rel), path, row):
+            stats["restored"] += 1
+            continue
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+        stats["missing"].append(rel)
+    if stats["missing"]:
+        try:
+            os.unlink(os.path.join(compat, CONFIG_INFO))
+        except FileNotFoundError:
+            pass
+        stats["proton_repair"] = True
+
+
+def make_real(compat, store, free_floor, statvfs, kinds):
+    started = time.monotonic()
+    stats = {"materialized": 0, "bytes": 0, "links_kept": 0, "skipped": None, "ms": 0, "restored": 0, "missing": [],
+             "proton_repair": False}
+    pfx = os.path.join(compat, "pfx")
+    rows = read_manifest(compat)
+    todo = []
+    lost = []
+    for rel, row in sorted(rows.items()):
+        path = os.path.join(pfx, rel)
+        drop_temp(path)
+        target = in_store(path, store)
+        if target and not os.path.isfile(target):  # every kind: never a hole, also not one Proton would skip
+            lost.append((rel, path, row))
+            continue
+        if row["kind"] not in kinds:
+            continue
+        if target:
+            todo.append((path, target, row))
+    if lost:
+        repair_lost(compat, lost, stats)
+    if not todo:
+        stats["ms"] = int((time.monotonic() - started) * 1000)
+        return stats
+    need = sum(row["size"] for _, _, row in todo)
+    vfs = statvfs(pfx)
+    if vfs.f_bavail * vfs.f_frsize - need < free_floor:
+        stats["skipped"] = "low space"
+        stats["links_kept"] = len(todo)
+        return stats
+    for path, target, row in todo:
+        try:
+            shutil.copyfile(target, path + TMP)
+            if os.path.getsize(path + TMP) != row["size"]:
+                raise OSError(errno.EIO, "short copy")
+            os.chmod(path + TMP, row["mode"])
+            os.utime(path + TMP, ns=(row["mtime"], row["mtime"]))
+            os.replace(path + TMP, path)
+        except OSError:
+            drop_temp(path)
+            stats["links_kept"] += 1
+            continue
+        stats["materialized"] += 1
+        stats["bytes"] += row["size"]
+    stats["ms"] = int((time.monotonic() - started) * 1000)
+    return stats
+
+
+def revert(compat, store=STORE, free_floor=0, statvfs=os.statvfs):
+    """Every linked file of this prefix real again (all kinds), then no manifest: the prefix is as without this feature."""
+    stats = make_real(compat, store, free_floor, statvfs, ("A", "B", "C"))
+    pfx = os.path.join(compat, "pfx")
+    stats["whole"] = not any(in_store(os.path.join(pfx, rel), store) for rel in read_manifest(compat))
+    if stats["whole"]:
+        try:
+            os.unlink(os.path.join(compat, MANIFEST))
+        except FileNotFoundError:
+            pass
+        drop_journal(compat)
+        drop_ref(store, compat)
+    return stats
+
+
+def has_links(compat):
+    return any(os.path.exists(os.path.join(compat, name)) for name in (MANIFEST, JOURNAL))
+
+
+def revert_before_launch(compat, store=STORE, wait=LAUNCH_WAIT):
+    """The switch off and a game starting: its prefix real again before Proton, under Proton's prefix lock (waiting while
+    revert_all works on it). None when the prefix links nothing (no lock, no delay)."""
+    if not has_links(compat):
+        return None
+    with PrefixLock(compat, wait=wait) as locked:
+        if not locked:
+            return {"materialized": 0, "bytes": 0, "links_kept": 0, "skipped": "prefix busy", "ms": 0, "whole": False}
+        return revert(compat, store)
+
+
+def ref_prefix(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            line = f.readline().strip()
+    except OSError:
+        return None
+    return line or None
+
+
+def drop_empty_store(store):
+    """The store folder goes once no content file and no reference file is left (a temp file of a relink running keeps it)."""
+    try:
+        names = os.listdir(store)
+        refs = os.path.join(store, REFS)
+        if any(name != REFS for name in names) or (os.path.isdir(refs) and os.listdir(refs)):
+            return False
+        if os.path.isdir(refs):
+            os.rmdir(refs)
+        os.rmdir(store)
+    except OSError:
+        return False
+    return True
+
+
+def revert_all(store=STORE, compat_roots=(), server_running=None, statvfs=os.statvfs, margin=REVERT_MARGIN):
+    """Every linked prefix (the store's references: every library; plus manifests in compat_roots) made real again, see the
+    module text. Returns counts: reverted prefixes, bytes copied back, left {reason: n}, store_removed, store_bytes."""
+    stats = {"reverted": 0, "bytes": 0, "left": {}, "removed": 0, "store_removed": False, "store_bytes": 0}
+    running = server_running or wineserver_running
+
+    def leave(reason):
+        stats["left"][reason] = stats["left"].get(reason, 0) + 1
+
+    found = set()
+    folder = os.path.join(store, REFS)
+    try:
+        names = sorted(os.listdir(folder))
+    except OSError:
+        names = []
+    for name in names:
+        if name.endswith(TMP):
+            continue
+        compat = ref_prefix(os.path.join(folder, name))
+        if not compat:
+            continue
+        if not os.path.isdir(os.path.dirname(compat)):
+            leave("library not there")  # its links stay valid: gc keeps what the reference names
+            continue
+        if os.path.isdir(os.path.join(compat, "pfx")):
+            found.add(os.path.abspath(compat))
+    for root in compat_roots:
+        found.update(os.path.abspath(c) for c in manifests(root) if has_links(c))
+    for compat in sorted(found):
+        if not has_links(compat):
+            drop_ref(store, compat)
+            continue
+        with PrefixLock(compat) as locked:
+            if not locked or running(compat):
+                leave("busy")
+                continue
+            result = revert(compat, store, free_floor=margin, statvfs=statvfs)
+        stats["bytes"] += result["bytes"]
+        if result["whole"]:
+            stats["reverted"] += 1
+        else:
+            leave(result["skipped"] or "files kept")
+    if os.path.isdir(store):
+        stats["removed"] = gc(store, None)
+        stats["store_removed"] = drop_empty_store(store)
+        if not stats["store_removed"]:
+            stats["store_bytes"] = tree_bytes(store)
+    return stats
+
+
+def revert_all_line(stats):
+    left = sum(stats["left"].values())
+    return "revert-all: %d prefix(es) made whole (%d MB copied back), %d left%s, %s" % (
+        stats["reverted"], stats["bytes"] >> 20, left,
+        " (" + ", ".join("%s %d" % (k, v) for k, v in sorted(stats["left"].items())) + "; tried again next session)" if left else "",
+        "store removed" if stats["store_removed"] else "store kept (%d MB)" % (stats["store_bytes"] >> 20))
+
+
+def manifests(compat_root):
+    if not compat_root:
+        return []
+    try:
+        names = sorted(os.listdir(compat_root))
+    except OSError:
+        return []
+    return [os.path.join(compat_root, n) for n in names if os.path.isdir(os.path.join(compat_root, n, "pfx"))]
+
+
+def referenced(store):
+    """Contents linked by the prefixes the store's reference files name: read live where the prefix is there; kept from the
+    file while its library is not (a card taken out); a prefix that is gone from a library that is there drops its file."""
+    wanted = set()
+    folder = os.path.join(store, REFS)
+    try:
+        names = os.listdir(folder)
+    except OSError:
+        return wanted
+    for name in names:
+        path = os.path.join(folder, name)
+        if name.endswith(TMP):
+            continue
+        try:
+            with open(path, encoding="utf-8") as f:
+                lines = [l.strip() for l in f if l.strip()]
+        except OSError:
+            continue
+        if not lines:
+            continue
+        compat, shas = lines[0], lines[1:]
+        if os.path.isdir(os.path.join(compat, "pfx")):
+            live = {r["sha"] for r in read_manifest(compat).values()}
+            if live:
+                wanted.update(live)
+                continue
+        elif not os.path.isdir(os.path.dirname(compat)):
+            wanted.update(shas)  # library not there now: keep what it links to
+            continue
+        try:
+            os.unlink(path)  # prefix deleted (or nothing linked any more)
+        except OSError:
+            pass
+    return wanted
+
+
+def gc(store=STORE, compat_root=None):
+    wanted = referenced(store)
+    for compat in manifests(compat_root):
+        wanted.update(row["sha"] for row in read_manifest(compat).values())
+    removed = 0
+    try:
+        names = os.listdir(store)
+    except OSError:
+        return 0
+    for name in names:
+        path = os.path.join(store, name)
+        if name.startswith(".in-") and time.time() - os.path.getmtime(path) > 3600:
+            os.unlink(path)
+        elif re.fullmatch(r"[0-9a-f]{64}", name) and name not in wanted:
+            os.chmod(path, 0o644)
+            os.unlink(path)
+            removed += 1
+    return removed
+
+
+def tree_bytes(top):
+    total = 0
+    for folder, _, files in os.walk(top):
+        for name in files:
+            try:
+                st = os.lstat(os.path.join(folder, name))
+            except OSError:
+                continue
+            if stat.S_ISREG(st.st_mode):
+                total += st.st_blocks * 512
+    return total
+
+
+def sizes_line(compat_root, store=STORE):
+    prefixes = manifests(compat_root)
+    linked = saved = 0
+    for compat in prefixes:
+        for rel, row in read_manifest(compat).items():
+            if in_store(os.path.join(compat, "pfx", rel), store):
+                linked += 1
+                saved += row["size"]
+    disk = sum(tree_bytes(os.path.join(c, "pfx")) for c in prefixes)
+    mb = lambda n: n // (1 << 20)
+    return "prefixes: %d, %d MB on disk, store %d MB, linked %d files (%d MB not stored twice)%s" % (
+        len(prefixes), mb(disk), mb(tree_bytes(store)), linked, mb(saved), "" if enabled(os.environ) else ", links off")
+
+
+def main(argv):
+    if len(argv) < 3 or argv[1] not in ("relink", "dry-run", "materialize", "revert", "sizes", "gc", "revert-all"):
+        print("usage: droiddeck-pfxlinks relink|dry-run|materialize|revert <compatdata/N> | sizes|gc|revert-all <compatdata>",
+              file=sys.stderr)
+        return 2
+    if argv[1] == "revert-all":
+        print("droiddeck-pfxlinks: " + revert_all_line(revert_all(STORE, [argv[2]])))
+        return 0
+    if argv[1] == "dry-run":
+        stats = relink(argv[2], dry_run=True)
+        for rel, kind, size, digest in stats["would"]:
+            print("would link %s %s %d %s" % (kind, digest[:12], size, rel))
+        print("droiddeck-pfxlinks: dry run %s: %d file(s), %d MB%s" % (argv[2], stats["linked"], stats["saved"] >> 20,
+              "; skipped: " + stats["skipped"] if stats["skipped"] else ""))
+        return 0
+    if argv[1] == "revert":
+        print("droiddeck-pfxlinks: revert %s %s" % (argv[2], revert(argv[2])))
+        return 0
+    if argv[1] == "sizes":
+        print(sizes_line(argv[2]))
+    elif argv[1] == "gc":
+        print("droiddeck-pfxlinks: %d store file(s) removed" % gc(STORE, argv[2]))
+    else:
+        print("droiddeck-pfxlinks: %s %s" % (argv[1], (relink if argv[1] == "relink" else materialize)(argv[2])))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

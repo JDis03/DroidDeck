@@ -74,6 +74,8 @@ internal interface AgentPetHost {
  * chat, growing out of it.
  */
 internal object AgentPet {
+    /** MaliBridge: no pet and no "display over other apps" permission; the agent page works without it. */
+    const val AVAILABLE = false
     var enabled by mutableStateOf(false)
         private set
     /** May draw over other apps. */
@@ -114,6 +116,7 @@ internal object AgentPet {
     private const val HEIGHT = "pet_y"
 
     fun set(context: Context, on: Boolean) {
+        if (!AVAILABLE) { enabled = false; return }
         enabled = on
         AgentHost.prefs(context).edit().putBoolean(KEY, on).apply()
         if (on) {
@@ -136,7 +139,7 @@ internal object AgentPet {
     }
 
     fun install(app: Application) {
-        enabled = AgentHost.prefs(app).getBoolean(KEY, false)
+        enabled = AVAILABLE && AgentHost.prefs(app).getBoolean(KEY, false)
         allowed = PetWindows.allowed(app)
         val scope = MainScope()
         scope.launch {

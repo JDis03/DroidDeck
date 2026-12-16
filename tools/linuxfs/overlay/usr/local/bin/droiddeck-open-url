@@ -40,9 +40,11 @@ def main(argv):
     if url.startswith(("https://", "http://")) and launch_dir:
         hand_over(url, launch_dir)
         return 0
-    here = os.path.dirname(os.path.realpath(sys.argv[0]))
+    # Anything else goes to the next program of the name we were started as (xdg-open, kde-open5, kde-open), skipping our own dir.
+    here = os.path.dirname(os.path.abspath(sys.argv[0]))
+    name = os.path.basename(sys.argv[0]) if os.path.basename(sys.argv[0]) in ("kde-open5", "kde-open") else "xdg-open"
     for d in os.environ.get("PATH", "").split(os.pathsep):
-        candidate = os.path.join(d, "xdg-open")
+        candidate = os.path.join(d, name)
         if os.access(candidate, os.X_OK) and os.path.realpath(candidate) != os.path.realpath(__file__) and os.path.abspath(d) != here:
             os.execv(candidate, [candidate] + argv)
     return 1

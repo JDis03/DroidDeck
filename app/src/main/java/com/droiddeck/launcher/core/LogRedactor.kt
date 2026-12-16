@@ -77,30 +77,86 @@ object LogRedactor {
     }
 
     private val EMAIL = Regex("[A-Za-z0-9._%+\\-]+@[A-Za-z0-9.\\-]+\\.[A-Za-z]{2,}")
+    // LOG-AUDIT: the bridge names a process or a wait '<exe or call>@<thread>.exe' (255 corpus lines); no mail domain ends so.
+    private val NOT_A_MAIL_DOMAIN = Regex("(?i).*\\.(?:exe|dll)$")
     private val HIDL_SHARED_LIBRARY = Regex(
         "(?:android\\.(?:hardware|frameworks|hidl|system)|vendor\\.[A-Za-z0-9_]+\\.hardware)" +
             "(?:\\.[A-Za-z0-9_]+)+@[0-9]+\\.[0-9]+(?:-[A-Za-z0-9_]+)*\\.so"
     )
 
     private val JWT_LABELLED = Regex("(?i)(\\bJWT[\\s=:]+)(\\d{8,})")
-    private val JWT_BASE64 = Regex("ey[A-Za-z0-9_\\-]{6,}\\.[A-Za-z0-9_\\-]{6,}\\.[A-Za-z0-9_\\-]{6,}")
+    // A JWT's header starts the text (Steam's: 'eyAi', others 'eyJ'), never in the middle of a word: a MIUI window name
+    // 'sendBackKeyEvent-com.droiddeck.launcher.mali' was taken for one (LOG-AUDIT, 118 corpus lines).
+    private val JWT_BASE64 = Regex("(?<![A-Za-z0-9_\\-.])ey[A-Za-z0-9_\\-]{6,}\\.[A-Za-z0-9_\\-]{6,}\\.[A-Za-z0-9_\\-]{6,}")
     private val GUID = Regex("\\b[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\\b")
+    private const val GUID_TEXT = "[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}"
+    // COM interface/class IDs are public constants that name a type (the same on every PC), so they stay readable
+    // where only they can appear (a player log: the interface RE3 asked DXVK's D3D11 device for was scrubbed):
+    //  - DXVK's own line for an unknown QueryInterface: its level prefix and the bare ID, nothing else on the line
+    //    (com_guid.cpp prints it so, right after 'Unknown interface query');
+    //  - a Wine/vkd3d debug line of a COM or graphics channel, braced IDs only ({...} = debugstr_guid).
+    // Everything else stays redacted: device/driver UUIDs, boot ids, Steam/cloud file names, volume and device
+    // instance IDs (mountmgr, dinput, setupapi, hid... channels), and bare IDs even inside a COM line (paths).
+    private val DXVK_IID_LINE = Regex("^\\s*(?:trace|debug|info|warn|err):  \\{?$GUID_TEXT\\}?\\s*$")
+    private val WINE_COM_LINE = Regex(
+        "^\\s*(?:[0-9]+\\.[0-9]+:)?(?:[0-9A-Fa-f]{4,8}:){0,2}(?:fixme|err|warn|trace):(?:" +
+            "combase|ole|oleaut|d3d|d3d8|d3d9|d3d10|d3d11|d3d12|dxgi|d3dcompiler|d3dx|wined3d|ddraw|dxcore|" +
+            "mfplat|mf|mfreadwrite|quartz|strmbase|windowscodecs|xaudio2|vkd3d):|" +
+            "^\\s*[0-9A-Fa-f]{4}:(?:fixme|err|warn|info|trace):[A-Za-z0-9_]*QueryInterface:"
+    )
+    private fun redactGuids(text: String): String {
+        if (DXVK_IID_LINE.matches(text)) return text
+        val comLine = WINE_COM_LINE.containsMatchIn(text)
+        return replaceMatches(text, GUID) { m ->
+            val braced = m.start() > 0 && text[m.start() - 1] == '{' && m.end() < text.length && text[m.end()] == '}'
+            if (comLine && braced) m.group() else "<redacted:guid>"
+        }
+    }
     private val SECRET_KV = Regex(
-        "(?i)(\\b(?:access[_-]?token|refresh[_-]?token|auth[_-]?token|authtoken|token|authcode|" +
+        "(?i)(\\b(?:access[_-]?token|refresh[_-]?token|auth[_-]?token|authtoken|token|authcode|auth[_-]?password|" +
             "auth[_-]?ticket|ticket|sessionid|steamloginsecure|webapikey|api[_-]?key|" +
             "machine[_-]?auth(?:[_-]?token)?|machineauth|password|passwd|pwd|secret)[\"']?\\s*[=:]\\s*)" +
             "(?:([\"'])((?:\\\\.|(?!\\2)[^\\\\\\r\\n]){4,})\\2|([^\\s\"'<>&;,]{4,}))"
     )
     private val GUARD_CODE = Regex(
-        "(?i)((?:steam\\s*)?guard\\s*code[\\s:=]*|two[\\s-]?factor[\\s:=]*|2fa[\\s:=]*)([A-Za-z0-9]{5})"
+        // a word of its own: '2fa' inside a hex hash (Steam's library cache, the stuck-pipeline list) is no code (LOG-AUDIT)
+        "(?i)(?<![A-Za-z0-9])((?:steam\\s*)?guard\\s*code[\\s:=]*|two[\\s-]?factor[\\s:=]*|2fa[\\s:=]*)([A-Za-z0-9]{5})"
     )
     private val WEBAPI_KEY = Regex("\\b[0-9A-Fa-f]{32}\\b")
+    // 32-hex ids that name no person (LOG-AUDIT, corpus counts): the Mali driver's build id after its version
+    // ('v1.r44p1-01eac0.<id>', the same on every phone with that firmware), an SDL pad-model GUID ('SDL Mapping for 45e/28e: <id>,'
+    // = bus, vendor, product, version) and the bridge's pipeline-cache file names ('<vendor>-<device>-<pipelineCacheUUID>-<exe>.vkpc').
+    private val KEY_KEPT_BEFORE = Regex("(?:\\bv\\d+\\.r\\d+p\\d+-[0-9A-Za-z]{2,8}\\.|SDL Mapping for [0-9a-fA-F]{1,4}/[0-9a-fA-F]{1,4}: |" +
+        "vkbridge-pipelines/(?:probe-)?[0-9a-f]{4}-[0-9a-f]{8}-|" +
+        // DXVK's shader names '<stage>.<hash>' (d3d11/dxgi logs): the hash of the game's shader code, which triage needs
+        "(?:^|[\\s:,(])(?:vs|hs|ds|gs|ps|fs|cs)\\.)$")
+    private val KEY_KEPT_AFTER = Regex("^(?:-[A-Za-z0-9_.+\\-]{1,40}\\.vkpc\\b|,)")
+    private fun keptKey(text: String, m: java.util.regex.Matcher): Boolean {
+        val before = text.substring(maxOf(0, m.start() - 48), m.start())
+        if (!KEY_KEPT_BEFORE.containsMatchIn(before)) return false
+        val after = text.substring(m.end(), minOf(text.length, m.end() + 48))
+        return before.endsWith(".") || KEY_KEPT_AFTER.containsMatchIn(after)
+    }
     private val RESIDUAL = Regex(
         "(?i)\\b(jwt|token|ticket|sessionid|steamloginsecure|machineauth)\\b[\\s=:]*([A-Za-z0-9+/=_\\-]{12,})"
     )
     private val LONG_TOKEN = Regex("[A-Za-z0-9_\\-]{88,}")
+    // Diagnostic dumps (FEX MBAV/MBDEC 'bytes@<addr> <hex>', 'stack ... @<sp> <hex>'): a run of hex digits only, right after an '@<hex address>'
+    // marker, is code or stack bytes, not a secret (11-29: it ate FEX dumps). A bare or labelled hex blob still goes.
+    private val HEX_DUMP_MARKER = Regex("@[0-9A-Fa-f]{4,16}\\s+$")
+    private fun isHexDump(text: String, m: java.util.regex.Matcher): Boolean =
+        m.group().all(::isHex) && HEX_DUMP_MARKER.containsMatchIn(text.substring(maxOf(0, m.start() - 24), m.start()))
+    // DroidDeck's own session ids ('2026-11-29-01-steam', '2026-11-29-03-sh'): a date, a counter and the mode, no secret.
+    private val OWN_SESSION_ID = Regex("\\d{4}-\\d{2}-\\d{2}-\\d{2,3}-[a-z]{1,12}")
     private val STEAMID64 = Regex("\\b(76561)(\\d{8})(\\d{4})\\b")
     private val STEAMID3 = Regex("\\[U:1:(\\d+)]")
+    // More forms of the same account id (11-30 corpus scan): Steam's userdata/<account id>/ folder in its own logs (nearly every upload),
+    // parental_log.txt's 'Account ID: <id>', a hex SteamID64 (0x0110000100000000 + id, UE online-subsystem lines) and SteamID2 STEAM_X:Y:Z.
+    private val STEAM_USERDATA = Regex("(?i)(userdata[/\\\\]+)(\\d{3,10})(?=[/\\\\'\"\\s]|$)")
+    private val STEAM_ACCOUNT_ID = Regex("(?i)(\\baccount\\s?id\\s*[:=]\\s*)(\\d{3,10})\\b")
+    private val STEAMID64_HEX = Regex("(?i)(?<![0-9a-z])((?:0x)?0?1100001)([0-9a-f]{4})([0-9a-f]{4})(?![0-9a-z])")
+    private val STEAMID2 = Regex("\\b(STEAM_[0-5]:[01]:)(\\d+)\\b")
+    private fun maskDigits(id: String) = if (id.length > 4) "*".repeat(id.length - 4) + id.takeLast(4) else id
     private val EXTERNAL_ADDR = Regex("(?i)(external\\s+(?:ip\\s+)?address\\s*[:=]?\\s*|external\\s+ip\\s*[:=]?\\s*)([0-9A-Fa-f:.]{7,})")
     private val IPV4 = Regex("(?<![0-9.])(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})(?![0-9.])")
     private val IPV6 = Regex("(?<![0-9A-Za-z:])[0-9A-Fa-f]{0,4}(?::[0-9A-Fa-f]{0,4}){2,7}(?:%[A-Za-z0-9_.]+)?(?![0-9A-Za-z:])")
@@ -125,6 +181,18 @@ object LogRedactor {
     private val LOGIN_KV = Regex(
         "(?i)(?<![A-Za-z0-9_])(login)(\\s*=\\s*|[\"']\\s*[=:]\\s*|[\"']\\s+)" + ACCOUNT_VALUE
     )
+
+    // Steam's LAN / Remote Play / peer-content lines name the other PC (its computer name, often a person's name; T29 S10+ a player log:
+    // remote_connections.txt and content_log.txt): "client <id> (<name>)", "peer server '<name>'", "to host <name> (", "Peer - <name> (".
+    // DroidDeck (the guest's own name) stays.
+    private val HOST_CLIENT = Regex("(?i)(\\bclient\\b[^()\\r\\n]{0,40}?\\d{5,}\\s*\\()([^()\\r\\n]{1,64})(\\))")
+    private val HOST_PEER_SERVER = Regex("(?i)(\\bpeer server ')([^'\\r\\n]{1,64})(')")
+    private val HOST_TO_HOST = Regex("(?i)(\\binterface to host )(\\S{1,64})( \\()")
+    private val HOST_PEER = Regex("(\\bPeer - )([^()\\r\\n]{1,64}?)( \\()")
+    private const val OWN_HOST = "DroidDeck"
+
+    private fun hostName(m: java.util.regex.Matcher): String =
+        if (m.group(2) == OWN_HOST) m.group() else "${m.group(1)}<redacted:host>${m.group(3)}"
 
     private class Learned(val regex: Regex, val needs: String?)
 
@@ -278,7 +346,9 @@ object LogRedactor {
         true
     }
 
-    const val RULES_VERSION = 3
+    fun isText(file: java.io.File): Boolean = file.isFile && file.length() < IN_MEMORY_SCRUB_MAX && !isBinary(file)
+
+    const val RULES_VERSION = 4
 
     private val LAN_IPV4 = Regex(
         "(?<![\\d.])(?:10\\.\\d{1,3}|192\\.168|172\\.(?:1[6-9]|2\\d|3[01])|169\\.254)\\.\\d{1,3}\\.\\d{1,3}(?!\\.?\\d)"
@@ -290,12 +360,24 @@ object LogRedactor {
         shouldStop: () -> Boolean = { false },
     ): Boolean = scrubLines(src, out, ::redact, shouldStop)
 
+    // LOG-AUDIT (a player log app.log 'resolver: ... fd06:f832:7b61:0:3e37:12ff:fe5b:9e55'): private (fc00::/7) and link-local IPv6 leave the
+    // zip like private IPv4; a public IPv6 whose interface id is EUI-64 (ff:fe in its middle = a network card's MAC) goes too.
+    // Other public addresses (DNS servers, Steam's servers) stay.
+    private fun lanIpv6(address: String): String? = when (kind(address)) {
+        "private IPv6", "link-local IPv6" -> "<lan-address>"
+        "public IPv6" -> expand6(address)?.let { g ->
+            if (g[5].padStart(4, '0').endsWith("ff") && g[6].padStart(4, '0').startsWith("fe")) "<redacted:ip>" else null
+        }
+        else -> null
+    }
+
     fun redactForShare(line: String): String {
         if (line.isEmpty()) return line
         if (line.length > MAX_LINE_LENGTH) return OVERSIZED_LINE
         return try {
             val out = SecretScrub.scrub(redact(line), SecretScrub.Urls.KEEP_PATH, "<redacted:token>")
-            replaceMatches(out, LAN_IPV4, "<lan-address>")
+            val lan = replaceMatches(out, LAN_IPV4, "<lan-address>")
+            if ("::" in lan || lan.count { it == ':' } >= 7) replaceMatches(lan, IPV6) { m -> lanIpv6(m.group()) ?: m.group() } else lan
         } catch (t: Throwable) {
             "<redaction failed; line withheld>"
         }
@@ -457,11 +539,28 @@ object LogRedactor {
 
     private fun isHex(c: Char) = c in '0'..'9' || c in 'a'..'f' || c in 'A'..'F'
 
+    // Android's audit log writes a value with a space, quote or other special character as hex (the kernel's
+    // audit_log_n_untrustedstring), else quoted: 'path=2F73746F...'. Read back so the other rules scrub the text itself (an account
+    // name in a path still goes) instead of LONG_TOKEN taking the whole path for a token (LOG-AUDIT: 274 corpus lines). A value that
+    // is not printable text stays as it is.
+    private val AUDIT_HEX = Regex("(?<![A-Za-z0-9_])(path|name|comm|exe)=((?:[0-9A-F]{2}){4,512})(?![0-9A-Za-z])")
+    private fun auditText(m: java.util.regex.Matcher): String {
+        val hex = m.group(2)
+        val bytes = ByteArray(hex.length / 2) { i -> hex.substring(2 * i, 2 * i + 2).toInt(16).toByte() }
+        val text = runCatching {
+            Charsets.UTF_8.newDecoder().onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+                .decode(java.nio.ByteBuffer.wrap(bytes)).toString()
+        }.getOrNull() ?: return m.group()
+        if (text.any { it.code < 0x20 || it == '"' || it.code == 0x7f }) return m.group()
+        return "${m.group(1)}=\"$text\""
+    }
+
     fun redact(line: String): String {
         if (line.isEmpty()) return line
         if (line.length > MAX_LINE_LENGTH) return OVERSIZED_LINE
         return try {
             val out = Line(line)
+            if ("avc:" in out.text) out.set(replaceMatches(out.text, AUDIT_HEX) { m -> auditText(m) })
             if (out.has("mac")) out.set(replaceMatches(out.text, MAC_FIELD) { "${it.group(1)}<redacted:mac>" })
             if (out.holds(':', 5) || out.holds('-', 5)) out.set(replaceMatches(out.text, MAC, "<redacted:mac>"))
             if (out.has("serial", "android")) out.set(replaceMatches(out.text, DEVICE_IDENTIFIER) {
@@ -469,24 +568,38 @@ object LogRedactor {
                 val quote = value.first().takeIf { char -> char == '\"' || char == '\'' }?.toString().orEmpty()
                 "${it.group(1)}${quote}<redacted:serial>${quote}"
             })
-            if (out.holds('-', 4)) out.set(replaceMatches(out.text, GUID, "<redacted:guid>"))
+            if (out.holds('-', 4)) out.set(redactGuids(out.text))
             if (out.has("jwt")) out.set(replaceMatches(out.text, JWT_LABELLED) { "${it.group(1)}<redacted:jwt>" })
             if ("ey" in out.text) out.set(replaceMatches(out.text, JWT_BASE64, "<redacted:jwt>"))
             if (out.has("token", "auth", "ticket", "sessionid", "steamloginsecure", "api", "machine", "pass", "pwd", "secret")) {
                 out.set(replaceMatches(out.text, SECRET_KV) {
                     val quote = it.group(2).orEmpty()
-                    "${it.group(1)}${quote}<redacted:token>${quote}"
+                    val value = it.group(3) ?: it.group(4).orEmpty()
+                    if (it.group(1).trimStart().startsWith("sessionid", ignoreCase = true) && OWN_SESSION_ID.matches(value)) it.group()
+                    else "${it.group(1)}${quote}<redacted:token>${quote}"
                 })
 
             }
             if (out.has("guard", "factor", "2fa")) out.set(replaceMatches(out.text, GUARD_CODE) { "${it.group(1)}<redacted:code>" })
-            if (out.hasRun(32, ::isHex)) out.set(replaceMatches(out.text, WEBAPI_KEY, "<redacted:key>"))
+            if (out.hasRun(32, ::isHex)) out.set(replaceMatches(out.text, WEBAPI_KEY) { m ->
+                if (keptKey(out.text, m)) m.group() else "<redacted:key>"
+            })
             if ("76561" in out.text) out.set(replaceMatches(out.text, STEAMID64) { "${it.group(1)}********${it.group(3)}" })
             if ("[U:1:" in out.text) out.set(replaceMatches(out.text, STEAMID3) { m ->
                 val id = m.group(1)
                 "[U:1:${if (id.length > 4) "*".repeat(id.length - 4) + id.takeLast(4) else id}]"
             })
+            if (out.has("userdata")) out.set(replaceMatches(out.text, STEAM_USERDATA) { "${it.group(1)}${maskDigits(it.group(2))}" })
+            if (out.has("account")) out.set(replaceMatches(out.text, STEAM_ACCOUNT_ID) { "${it.group(1)}${maskDigits(it.group(2))}" })
+            if ("1100001" in out.text) out.set(replaceMatches(out.text, STEAMID64_HEX) { "${it.group(1)}****${it.group(3)}" })
+            if ("STEAM_" in out.text) out.set(replaceMatches(out.text, STEAMID2) { "${it.group(1)}${maskDigits(it.group(2))}" })
             if (out.has("external")) out.set(replaceMatches(out.text, EXTERNAL_ADDR) { "${it.group(1)}<redacted:ip>" })
+            if (out.has("client")) out.set(replaceMatches(out.text, HOST_CLIENT, ::hostName))
+            if (out.has("peer")) {
+                out.set(replaceMatches(out.text, HOST_PEER_SERVER, ::hostName))
+                out.set(replaceMatches(out.text, HOST_PEER, ::hostName))
+            }
+            if (out.has("host")) out.set(replaceMatches(out.text, HOST_TO_HOST, ::hostName))
             for (r in own) if (r.needs == null || out.has(r.needs)) out.set(replaceMatches(out.text, r.regex, "<redacted:ip>"))
             if (out.has("onloginstatechange")) out.set(replaceMatches(out.text, LOGIN_STATE) { "${it.group(1)}<redacted:account>" })
             if ("OnLoginUsersChanged " in out.text) out.set(replaceMatches(out.text, LOGIN_USERS) { "${it.group(1)}<redacted:account>" })
@@ -496,14 +609,15 @@ object LogRedactor {
             if (out.has("login")) out.set(replaceMatches(out.text, LOGIN_KV) { "${it.group(1)}${it.group(2)}${quoted(it.group(3))}" })
             for (r in accounts) if (r.needs == null || out.has(r.needs)) out.set(replaceMatches(out.text, r.regex, "<redacted:account>"))
             if ('@' in out.text) out.set(replaceMatches(out.text, EMAIL) { m ->
-                m.group().takeIf { isHidlLoaderDiagnostic(out.text, m) } ?: "<redacted:email>"
+                m.group().takeIf { isHidlLoaderDiagnostic(out.text, m) || matchesEntire(m.group(), NOT_A_MAIL_DOMAIN) }
+                    ?: "<redacted:email>"
 
             })
             if (out.has("jwt", "token", "ticket", "sessionid", "steamloginsecure", "machineauth")) {
                 out.set(replaceMatches(out.text, RESIDUAL) { "${it.group(1)}=<redacted:token>" })
             }
             if (out.hasRun(88) { it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' || it == '_' || it == '-' }) {
-                out.set(replaceMatches(out.text, LONG_TOKEN, "<redacted:token>"))
+                out.set(replaceMatches(out.text, LONG_TOKEN) { m -> m.group().takeIf { isHexDump(out.text, m) } ?: "<redacted:token>" })
             }
             out.text
         } catch (t: Throwable) {

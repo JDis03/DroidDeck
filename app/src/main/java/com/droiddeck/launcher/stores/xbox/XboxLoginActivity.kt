@@ -42,6 +42,8 @@ class XboxLoginActivity : ComponentActivity() {
     @Volatile private var session = 0L
     @Volatile private var closed = false
     @Volatile private var step = "starting"
+    /** A result (signed in or failed) was written; closing after it adds nothing. */
+    @Volatile private var outcome = false
     private val codes = java.util.concurrent.CopyOnWriteArrayList<String>()
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -147,6 +149,7 @@ class XboxLoginActivity : ComponentActivity() {
                     record.put("username", account.getString("username"))
                     StoreAccounts.write(this, Store.XBOX, record)
                 }
+                outcome = true
                 logStep("signed in")
                 runOnUiThread { finish() }
             } catch (e: Exception) {
@@ -154,6 +157,7 @@ class XboxLoginActivity : ComponentActivity() {
                 if (closed) return@Thread
                 val failed = step
                 val reason = failure(e)
+                outcome = true
                 logStep("failed while $failed: $reason")
                 if (e is java.io.IOException) logStep("I/O detail: ${e.message.orEmpty().take(300)}")
                 runOnUiThread {
@@ -276,6 +280,8 @@ class XboxLoginActivity : ComponentActivity() {
         if (::progressBar.isInitialized) progressBar.visibility = View.GONE
     }
     override fun onDestroy() {
+        // A window closed with no result: say so (the sign-in thread returns silently once closed).
+        if (!outcome && isFinishing && !isChangingConfigurations) logStep("closed before it finished, while $step")
         closed = true
         val current = child; child = null
         Thread({ runCatching { current?.close() } }, "xbox-login-close").start()

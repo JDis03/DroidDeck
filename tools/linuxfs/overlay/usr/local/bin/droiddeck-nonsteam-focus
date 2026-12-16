@@ -1,0 +1,240 @@
+#!/usr/bin/python3
+"""Keeps the game's own window on screen when a game runs without Steam (Start without Steam).
+
+    droiddeck-nonsteam-focus DISPLAY...
+
+Without Steam gamescope gives every window an app id of its own (its window id, again at every map) and shows the
+newest mapped one. A Wine game that opens a console (conhost.exe) beside its window lost to it: the screen showed
+the console at 2 fps while the game rendered 60 fps into a window nobody saw (Project DIVA).
+gamescope reads STEAM_GAME on a window when it changes, after the window is mapped, and puts a window with
+an app id before every one without. So when NO window on a display has a Steam app id, this tags the game's
+windows (never a Wine console, never the Wine desktop while a game window exists) with a fixed id of its own.
+Every other window is then hidden with opacity 0 (not a focus candidate), since gamescope gives each window an app
+id of its own and the newest mapped one wins. With any other id on any window (Steam's, or a client's) it does nothing, and it removes only its own tag.
+"""
+import ctypes
+import os
+import signal
+import sys
+import time
+
+OUR_ID = 2147480001
+MIN_SHARE = 4  # a window under 1/MIN_SHARE of the largest candidate's area is not the game
+CONSOLE_COMMS = ("conhost", "wineconsole")
+CONSOLE_CLASSES = ("consolewindowclass",)
+DESKTOP_COMMS = ("explorer",)
+
+
+def is_console(window):
+    comm = (window.get("comm") or "").lower()
+    cls = (window.get("cls") or "").lower()
+    return comm.startswith(CONSOLE_COMMS) or cls in CONSOLE_CLASSES or cls.startswith(CONSOLE_COMMS)
+
+
+def is_desktop(window):
+    comm = (window.get("comm") or "").lower()
+    cls = (window.get("cls") or "").lower()
+    return comm.startswith(DESKTOP_COMMS) or cls.startswith(DESKTOP_COMMS)
+
+
+def choose(windows):
+    """(ids to tag, ids to untag) for one display's top-level windows."""
+    if any(w["tag"] and w["tag"] != OUR_ID for w in windows):
+        return [], []  # a Steam game (or a client's own tag): gamescope's own order, untouched
+    shown = [w for w in windows if w["viewable"] and not w["override"] and w["w"] * w["h"] > 1]
+    real = [w for w in shown if not is_console(w) and not is_desktop(w)]
+    tiers = [real, [w for w in shown if is_desktop(w) and not is_console(w)]]  # never a console: not even alone
+    pool = next((tier for tier in tiers if tier), [])
+    largest = max((w["w"] * w["h"] for w in pool), default=0)
+    want = {w["id"] for w in pool if w["w"] * w["h"] * MIN_SHARE >= largest}
+    tag = [w["id"] for w in windows if w["id"] in want and w["tag"] != OUR_ID]
+    untag = [w["id"] for w in windows if w["id"] not in want and w["tag"] == OUR_ID]
+    return tag, untag
+
+
+def plan(windows, hidden):
+    """(tag, untag, hide, unhide) for one display. `hidden` = the ids this helper has hidden (opacity 0).
+
+    gamescope (non-Steam mode) gives EVERY window an app id of its own (its window id), and a window that is
+    mapped again gets it back, so a tag or an untag never keeps a console behind: the newest mapped window wins.
+    A window with opacity 0 is not a focus candidate at all, so while a game window is tagged every other
+    window of the display is hidden that way; it comes back when our tags go.
+    """
+    tag, untag = choose(windows)
+    if any(w["tag"] and w["tag"] != OUR_ID for w in windows):
+        return [], [], [], sorted(hidden & {w["id"] for w in windows})  # Steam's order: put our changes back
+    mine = {w["id"] for w in windows if w["tag"] == OUR_ID or w["id"] in tag} - set(untag)
+    shown = [w for w in windows if w["viewable"] and not w["override"] and w["w"] * w["h"] > 1]
+    hide = [w["id"] for w in shown if mine and w["id"] not in mine and w["id"] not in hidden]
+    keep = {w["id"] for w in shown if w["id"] not in mine} if mine else set()
+    unhide = [wid for wid in sorted(hidden) if wid not in keep]
+    return tag, untag, hide, unhide
+
+
+class XWindowAttributes(ctypes.Structure):
+    _fields_ = [("x", ctypes.c_int), ("y", ctypes.c_int), ("width", ctypes.c_int), ("height", ctypes.c_int),
+                ("border_width", ctypes.c_int), ("depth", ctypes.c_int), ("visual", ctypes.c_void_p),
+                ("root", ctypes.c_ulong), ("c_class", ctypes.c_int), ("bit_gravity", ctypes.c_int),
+                ("win_gravity", ctypes.c_int), ("backing_store", ctypes.c_int), ("backing_planes", ctypes.c_ulong),
+                ("backing_pixel", ctypes.c_ulong), ("save_under", ctypes.c_int), ("colormap", ctypes.c_ulong),
+                ("map_installed", ctypes.c_int), ("map_state", ctypes.c_int), ("all_event_masks", ctypes.c_long),
+                ("your_event_masks", ctypes.c_long), ("do_not_propagate_mask", ctypes.c_long),
+                ("override_redirect", ctypes.c_int), ("screen", ctypes.c_void_p)]
+
+
+class XClassHint(ctypes.Structure):
+    _fields_ = [("res_name", ctypes.c_void_p), ("res_class", ctypes.c_void_p)]
+
+
+X_ERRORS = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)(lambda display, error: 0)
+
+
+class Server:
+    def __init__(self, name):
+        x = self.x = ctypes.CDLL("libX11.so.6")
+        v, ul, i = ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int
+        x.XOpenDisplay.restype, x.XOpenDisplay.argtypes = v, [ctypes.c_char_p]
+        x.XDefaultRootWindow.restype, x.XDefaultRootWindow.argtypes = ul, [v]
+        x.XInternAtom.restype, x.XInternAtom.argtypes = ul, [v, ctypes.c_char_p, i]
+        x.XQueryTree.argtypes = [v, ul, ctypes.POINTER(ul), ctypes.POINTER(ul), ctypes.POINTER(ctypes.POINTER(ul)), ctypes.POINTER(ctypes.c_uint)]
+        x.XGetWindowAttributes.argtypes = [v, ul, ctypes.POINTER(XWindowAttributes)]
+        x.XGetClassHint.argtypes = [v, ul, ctypes.POINTER(XClassHint)]
+        x.XGetWindowProperty.argtypes = [v, ul, ul, ctypes.c_long, ctypes.c_long, i, ul] + [ctypes.c_void_p] * 5
+        x.XChangeProperty.argtypes = [v, ul, ul, ul, i, i, ctypes.c_void_p, i]
+        x.XDeleteProperty.argtypes = [v, ul, ul]
+        x.XFree.argtypes = [v]
+        x.XFlush.argtypes = [v]
+        x.XSync.argtypes = [v, i]
+        x.XCloseDisplay.argtypes = [v]
+        x.XSetErrorHandler(X_ERRORS)
+        self.display = x.XOpenDisplay(name.encode())
+        if not self.display:
+            raise OSError("no X server " + name)
+        self.root = x.XDefaultRootWindow(self.display)
+        self.game = x.XInternAtom(self.display, b"STEAM_GAME", 0)
+        self.pid = x.XInternAtom(self.display, b"_NET_WM_PID", 0)
+        self.opacity = x.XInternAtom(self.display, b"_NET_WM_WINDOW_OPACITY", 0)
+
+    def cardinal(self, window, atom):
+        kind, width, count, after = ctypes.c_ulong(), ctypes.c_int(), ctypes.c_ulong(), ctypes.c_ulong()
+        data = ctypes.c_void_p()
+        if self.x.XGetWindowProperty(self.display, window, atom, 0, 1, 0, 6, ctypes.byref(kind), ctypes.byref(width),
+                                     ctypes.byref(count), ctypes.byref(after), ctypes.byref(data)) != 0:
+            return 0
+        value = 0
+        if data.value:
+            if count.value and width.value == 32:
+                value = ctypes.cast(data, ctypes.POINTER(ctypes.c_ulong))[0] & 0xffffffff
+            self.x.XFree(data)
+        return value
+
+    def windows(self):
+        root, parent, kids, count = ctypes.c_ulong(), ctypes.c_ulong(), ctypes.POINTER(ctypes.c_ulong)(), ctypes.c_uint()
+        if not self.x.XQueryTree(self.display, self.root, ctypes.byref(root), ctypes.byref(parent), ctypes.byref(kids), ctypes.byref(count)):
+            return []
+        ids = [kids[n] for n in reversed(range(count.value))]  # top of the stack first
+        if kids:
+            self.x.XFree(kids)
+        found = []
+        for wid in ids:
+            attrs = XWindowAttributes()
+            if not self.x.XGetWindowAttributes(self.display, wid, ctypes.byref(attrs)) or attrs.c_class != 1:
+                continue
+            hint, cls = XClassHint(), ""
+            if self.x.XGetClassHint(self.display, wid, ctypes.byref(hint)):
+                cls = ctypes.string_at(hint.res_class).decode("latin-1") if hint.res_class else ""
+                for part in (hint.res_name, hint.res_class):
+                    if part:
+                        self.x.XFree(part)
+            pid = self.cardinal(wid, self.pid)
+            try:
+                with open("/proc/%d/comm" % pid) as source:
+                    comm = source.read().strip()
+            except OSError:
+                comm = ""
+            found.append(dict(id=wid, w=attrs.width, h=attrs.height, comm=comm, cls=cls, tag=self.cardinal(wid, self.game),
+                              viewable=attrs.map_state == 2, override=bool(attrs.override_redirect)))
+        return found
+
+    def tag(self, window, on):
+        if on:
+            value = ctypes.c_ulong(OUR_ID)
+            self.x.XChangeProperty(self.display, window, self.game, 6, 32, 0, ctypes.byref(value), 1)
+        else:
+            self.x.XDeleteProperty(self.display, window, self.game)
+        self.x.XFlush(self.display)
+        self.x.XSync(self.display, 0)
+
+    def hide(self, window, on):
+        """Opacity 0 takes a window out of gamescope's focus candidates; deleting the property gives it back."""
+        if on:
+            value = ctypes.c_ulong(0)
+            self.x.XChangeProperty(self.display, window, self.opacity, 6, 32, 0, ctypes.byref(value), 1)
+        else:
+            self.x.XDeleteProperty(self.display, window, self.opacity)
+        self.x.XFlush(self.display)
+        self.x.XSync(self.display, 0)
+
+    def close(self):
+        self.x.XCloseDisplay(self.display)
+
+
+def apply(server, tag, untag, hide, unhide, tagged):
+    """Writes one plan. Our gamescope (p19, without upstream's #3031) re-picks focus when STEAM_GAME changes but not
+    when _NET_WM_WINDOW_OPACITY does, so the other windows are hidden FIRST and the game tag is written AFTER them;
+    when windows were hidden but no tag changed, the game window's tag is written again so the pick runs once more
+    with the hidden windows already out of the candidates."""
+    for wid in hide:
+        server.hide(wid, True)
+    for wid in unhide:
+        server.hide(wid, False)
+    for wid in untag:
+        server.tag(wid, False)
+    for wid in tag:
+        server.tag(wid, True)
+    if hide and not tag:
+        for wid in tagged:
+            server.tag(wid, False)
+            server.tag(wid, True)
+
+
+def main(argv):
+    names = argv[1:] or [os.environ.get("DISPLAY", ":0")]
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    try:
+        ctypes.CDLL(None, use_errno=True).prctl(1, signal.SIGTERM, 0, 0, 0)  # PR_SET_PDEATHSIG
+    except Exception:
+        pass
+    servers = {}
+    said = {}
+    hiding = {}
+    while True:
+        for name in names:
+            try:
+                server = servers.get(name) or servers.setdefault(name, Server(name))
+                windows = server.windows()
+                hidden = hiding.setdefault(name, set())
+                tag, untag, hide, unhide = plan(windows, hidden)
+                tagged = [w["id"] for w in windows if w["tag"] == OUR_ID and w["id"] not in untag]
+                apply(server, tag, untag, hide, unhide, tagged)
+                hidden.update(hide)
+                hidden.difference_update(unhide)
+                if tag or untag or hide or unhide:
+                    by_id = {w["id"]: w for w in windows}
+                    desc = lambda ids: ["0x%x %dx%d %s" % (w, by_id[w]["w"], by_id[w]["h"], by_id[w]["comm"]) if w in by_id else "0x%x" % w for w in ids]
+                    note = "%s tagged %s untagged %s hidden %s shown again %s" % (name, desc(tag), ["0x%x" % w for w in untag], desc(hide), desc(unhide))
+                    if said.get(name) != note:
+                        said[name] = note
+                        print("== nonsteam focus: " + note, flush=True)
+                table = "; ".join("0x%x %dx%d %s %s%s%s" % (w["id"], w["w"], w["h"], w["comm"] or "?", w["cls"] or "?", "" if w["viewable"] else " unmapped",
+                                                           " tag=%d" % w["tag"] if w["tag"] else "") for w in windows)
+                if said.get(name + "/windows") != table:
+                    said[name + "/windows"] = table
+                    print("== nonsteam focus: %s windows: %s" % (name, table), flush=True)
+            except OSError:
+                servers.pop(name, None)
+        time.sleep(1.0)
+
+
+if __name__ == "__main__":
+    main(sys.argv)

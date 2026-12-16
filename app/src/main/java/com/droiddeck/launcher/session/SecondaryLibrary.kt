@@ -1,5 +1,8 @@
 package com.droiddeck.launcher.session
 
+import com.droiddeck.launcher.files.guestDeleteRecursively
+import com.droiddeck.launcher.files.guestFiles
+import com.droiddeck.launcher.files.guestWalk
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
@@ -62,11 +65,19 @@ object SecondaryLibrary {
 
     val CARD_GUESTS = listOf("/mnt/droiddeck-sd", "/mnt/bannerlator-sd")
 
-    fun binds(files: File, library: File, guests: List<String> = CARD_GUESTS, content: File = library): List<String> {
+    /** One migration at a time per process. Each copies through a shared `<target>.migrating` folder; two session
+     * starts at once (a player log) deleted each other's stage mid-copy (NoSuchFileException), and the newer session
+     * fell back to internal storage only. The second caller now waits for the copy and finds it done. */
+    private val migrationLock = Any()
+
+    fun binds(files: File, library: File, guests: List<String> = CARD_GUESTS, content: File = library): List<String> =
+        synchronized(migrationLock) { bindsLocked(files, library, guests, content) }
+
+    private fun bindsLocked(files: File, library: File, guests: List<String>, content: File): List<String> {
         val private = privateRoot(files, library)
         val apps = File(library, "steamapps")
         val tools = LinkedHashMap(bootstrapTools)
-        apps.listFiles()?.filter { it.name.matches(Regex("appmanifest_\\d+\\.acf")) }?.forEach { manifest ->
+        apps.guestFiles()?.filter { it.name.matches(Regex("appmanifest_\\d+\\.acf")) }?.forEach { manifest ->
             val text = manifest.readText()
             val id = Regex("\"appid\"\\s+\"(\\d+)\"").find(text)?.groupValues?.get(1)
             val dir = Regex("\"installdir\"\\s+\"([^\"]+)\"").find(text)?.groupValues?.get(1)
@@ -83,7 +94,7 @@ object SecondaryLibrary {
             for (relative in listOf("steamapps/common/$dir", "steamapps/downloading/$id")) {
                 val target = File(private, relative)
                 migrate(File(library, relative), target)
-                target.walkTopDown().filter { it.isFile }.forEach { it.setExecutable(true, true) }
+                target.guestWalk().filter { it.isFile }.forEach { it.setExecutable(true, true) }
                 overrides.add(target to relative)
                 val lower = relative.lowercase(Locale.ROOT)
                 if (lower != relative) overrides.add(target to lower)
@@ -107,7 +118,7 @@ object SecondaryLibrary {
             return
         }
         val stage = File(target.parentFile, "${target.name}.migrating")
-        check(!stage.exists() || stage.deleteRecursively()) { "cannot clear $stage" }
+        check(!stage.exists() || stage.guestDeleteRecursively()) { "cannot clear $stage" }
         check(stage.mkdirs()) { "cannot create $stage" }
         try {
             Files.walk(source.toPath()).use { paths ->
@@ -120,7 +131,7 @@ object SecondaryLibrary {
             check(stage.renameTo(target)) { "cannot finish migration to $target" }
             migrated.writeText(source.canonicalPath)
         } catch (e: Exception) {
-            stage.deleteRecursively()
+            stage.guestDeleteRecursively()
             throw e
         }
     }

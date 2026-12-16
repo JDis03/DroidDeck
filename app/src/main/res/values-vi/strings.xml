@@ -210,6 +210,7 @@
     <string name="session_end_steam_download">Không thể tải xuống client Steam. Mạng hoặc VPN của bạn có thể đang chặn máy chủ Steam; hãy kiểm tra kết nối rồi thử lại.</string>
     <string name="session_end_steam_setup">Không thể thiết lập client Steam. Hãy kiểm tra kết nối và dung lượng trống rồi thử lại.</string>
     <string name="session_end_fex_missing">%1$s được build cho PC x86 và chạy qua FEX, hiện chưa được cài. Khởi động Steam một lần khi đã đăng nhập và để nó tải FEX cùng Steam Linux Runtime, sau đó khởi động lại ứng dụng này.</string>
+    <string name="session_end_re5_tool">Resident Evil 5 cần DroidDeck-Proton 11-11.10 để khởi động. Hãy chọn nó cho trò chơi trong Steam (Thuộc tính &gt; Tương thích) hoặc cài đặt trong danh sách Proton.</string>
     <string name="add_app_flatpak_hint">Một app ID Flathub hoặc trang Flathub của nó. Flatpak sẽ được thiết lập trước nếu chưa có.</string>
     <string name="add_app_file">Tệp</string>
     <string name="add_app_no_file">Chưa chọn tệp</string>
@@ -1424,6 +1425,15 @@
     <string name="load_desktop_detail">Đang chuẩn bị desktop</string>
     <string name="load_opening">Đang mở</string>
     <string name="load_opening_detail">Đang chờ khung hình đầu tiên</string>
+    <string name="ff_stalled">Sau %1$d giây vẫn chưa có hình. %2$s Nếu vẫn như vậy, hãy hủy rồi chạm vào Send logs to MaliBridge.</string>
+    <string name="ff_gpu_call">%1$s bị kẹt trong trình điều khiển GPU của thiết bị (%2$s, %3$d giây).</string>
+    <string name="ff_gpu_wait">%1$s đang chờ GPU của thiết bị (%2$s, %3$d giây).</string>
+    <string name="ff_gamescope">gamescope, thành phần đưa Steam lên màn hình, không chạy.</string>
+    <string name="ff_xwayland">Xwayland, màn hình mà Steam vẽ vào, chưa khởi động.</string>
+    <string name="ff_screen_refused">Khung hình của Steam đã đến, nhưng trình điều khiển GPU của thiết bị từ chối hiển thị.</string>
+    <string name="ff_steam_process">Bản thân Steam chưa khởi động.</string>
+    <string name="ff_steam_ui">Steam đang chạy, nhưng giao diện (steamwebhelper) chưa khởi động.</string>
+    <string name="ff_steam_window">Steam đang chạy, nhưng chưa vẽ cửa sổ.</string>
     <string name="load_starting_steam">Đang khởi động Steam</string>
     <string name="load_ended">Phiên đã kết thúc</string>
     <string name="load_step">Bước %1$d trong %2$d</string>
@@ -1470,7 +1480,8 @@
     <string name="proton_queued">Đang chờ từ một yêu cầu trước</string>
     <string name="proton_not_installed">Chưa cài</string>
     <string name="proton_update_available">Có cập nhật → %1$s</string>
-    <string name="proton_remove_older">Xóa các phiên bản %1$s cũ</string>
+    <string name="proton_needed_for">Cần cho %1$s → %2$s</string>
+    <string name="proton_remove_older">Xóa %1$s cũ</string>
     <string name="proton_remove_older_body">Xóa %1$s. Game đang đặt dùng các phiên bản này phải chuyển sang một Proton khác.</string>
     <string name="proton_remove_body">Game đang đặt dùng phiên bản này phải chuyển sang một Proton khác.</string>
     <string name="proton_install_now">Cài ngay</string>
@@ -2372,11 +2383,9 @@
     <string name="drivers_mali_bridge_auto">Chưa có trình điều khiển mã nguồn mở nào hỗ trợ Mali này: cầu nối Mali đang bật.</string>
     <string name="upd_block_non_adreno_test">Đây là bản thử nghiệm cho máy không dùng Snapdragon: các bản chính thức ở đây chỉ chạy trên Adreno, nên không được cài đè lên bản này. Các bản thử nghiệm mới có tại github.com/The412Banner/droiddeck-nonadreno-drivers.</string>
     <string name="session_killed_for_memory">Phiên chạy trước kết thúc vì Android đã đóng DroidDeck để giải phóng bộ nhớ, không phải do sự cố. Hãy đóng các ứng dụng khác hoặc giảm thiết lập texture của game, rồi thử lại.</string>
-    <string name="drivers_route_venus">Mali (Venus)</string>
     <string name="drivers_route_bridge">cầu nối Mali</string>
     <string name="drivers_mali_no_pair_auto">Chưa có trình điều khiển mã nguồn mở nào hỗ trợ Mali này: dùng %1$s, trên trình điều khiển gốc của máy.</string>
     <string name="drivers_mali_unpublished_auto">%1$s chưa được phát hành: tạm dùng %2$s cho đến khi ra mắt.</string>
-    <string name="drivers_mali_old_vulkan_bridge">%1$s không khả dụng, và trình điều khiển gốc của máy báo Vulkan %2$s (Venus cần 1.2): cầu nối Mali được dùng.</string>
     <string name="drivers_mali_bridge_fallback">%1$s chưa được phát hành: cầu nối Mali đang bật cho đến khi ra mắt.</string>
     <string name="cmgr_powervr_dxvk_queued">Đã xếp hàng: %1$s (đang đợi một trình điều khiển runtime khác)</string>
     <string name="cmgr_powervr_dxvk_managed">DXVK được cung cấp bởi runtime PowerVR của hệ thống. Các gói DXVK khác vẫn có thể được lưu nhưng không được áp dụng với trình điều khiển này.</string>
@@ -2622,6 +2631,9 @@
     <string name="epic_client_checking">Đang kiểm tra phiên bản mới nhất…</string>
     <string name="epic_client_unpacking">Đang giải nén…</string>
     <string name="epic_client_unreachable">Máy chủ tải xuống không phản hồi</string>
+    <string name="epic_client_not_offered">Hiện Epic không cung cấp trình khởi chạy Linux để tải xuống</string>
+    <string name="epic_launch_signed_out">%1$s cần đăng nhập Epic của bạn. Hãy đăng nhập Epic Games ở trang Cửa hàng rồi mở lại trò chơi.</string>
+    <string name="epic_launch_no_code">Không lấy được đăng nhập Epic cho %1$s. Hãy kiểm tra kết nối internet rồi mở lại trò chơi.</string>
     <string name="epic_client_needs_fex">Epic Games Launcher cần FEX, do Steam tải xuống. Hãy mở lại launcher sau khi Steam đã khởi động.</string>
     <string name="epic_client_download_failed">Tải xuống thất bại: %1$s</string>
     <string name="epic_client_unpack_failed">Không thể giải nén launcher: %1$s</string>
@@ -2923,9 +2935,6 @@
     <string name="gog_achievements_enable_store">Bật thành tích GOG trong phần cài đặt Stores</string>
     <string name="gog_achievements_unavailable">Không có thành tích; hãy kiểm tra nhật ký phiên</string>
     <string name="achievement_unlocked">Đã mở khóa thành tích</string>
-    <string name="setup_gpu_venus_off">Mali (Venus): tắt</string>
-    <string name="setup_gpu_venus_on">Mali (Venus): bật</string>
-    <string name="setup_gpu_venus_host_too_old">Trình điều khiển trên %1$s báo Vulkan %2$s. Mali (Venus) cần Vulkan 1.2 trở lên (gamescope không khởi động trên bản cũ hơn), nên các phiên chạy bỏ qua Venus và dùng cặp trình điều khiển PanVK thay vào đó.</string>
     <string name="touch_paste">Dán</string>
     <string name="touch_left_stick">Cần analog trái</string>
     <string name="touch_right_stick">Cần analog phải</string>
@@ -3857,10 +3866,12 @@
     <string name="integration_wifi_denied">Vị trí bị từ chối · hãy cho phép trong Thông tin ứng dụng</string>
     <string name="integration_brightness_hint">Thanh trượt của Steam đặt độ sáng màn hình</string>
     <string name="integration_home_hint">Home mở menu Steam trong phiên</string>
+    <string name="integration_brightness_needed">Bật Độ sáng trong Thiết lập → Tích hợp Steam</string>
     <string name="integration_shortcuts_hint">Alt+Tab, phím Win và nút Trang chủ giữ trong phiên</string>
     <string name="integration_shortcuts_maybe_restricted">Bị làm mờ trong Android? Thông tin ứng dụng → ⋮ → Cho phép chế độ cài đặt bị hạn chế</string>
     <string name="integration_shortcuts_restricted">Bị Android chặn · Thông tin ứng dụng → ⋮ → Cho phép chế độ cài đặt bị hạn chế</string>
-    <string name="integration_brightness_needed">Bật Độ sáng trong Thiết lập → Tích hợp Steam</string>
+    <string name="integration_shortcuts_service">Phím hệ thống DroidDeck</string>
+    <string name="integration_shortcuts_service_description">Giữ Alt+Tab, phím Win và nút Trang chủ trong phiên DroidDeck đang dùng thay vì Android.</string>
     <string name="setup_gpu_bridge_off">Cầu Mali: tắt</string>
     <string name="setup_gpu_bridge_unusable">%1$s không thể dùng cầu nối Mali (cần GPU Mali không có đường dẫn qua trình điều khiển hệ thống), nên công tắc này không có tác dụng ở đây.</string>
     <string name="setup_gpu_bridge_on">Cầu Mali: bật</string>
@@ -3972,6 +3983,7 @@
     <string name="gog_repair_action">Sửa tệp</string>
     <string name="gog_refresh_action">Làm mới bản cài</string>
     <string name="gog_select_patch">Chọn</string>
+    <string name="rail_library">MaliBridge</string>
     <string name="stores_gamejolt_not_owned">Không có trong thư viện Game Jolt của bạn</string>
     <string name="stores_gamejolt_no_build">Không có bản tải Windows cho game này</string>
     <string name="stores_gamejolt_no_exe">Không tìm thấy trò chơi Windows trong bản tải xuống</string>
@@ -4022,6 +4034,8 @@
     <string name="input_layout_import_failed">Không thể nhập bố cục này</string>
     <string name="epic_third_party_managed">Cài đặt qua %1$s</string>
     <string name="theme_white_red">Tuyết đỏ thẫm</string>
+    <string name="game_start_cue">Trò chơi vẫn đang khởi động. Một số trò chơi cần khoảng một phút để hiện hình ảnh đầu tiên.</string>
+    
     <string name="theme_white_red_detail">Bề mặt trắng với điểm nhấn màu đỏ.</string>
     <string name="rail_soundtracks">Nhạc nền</string>
     <string name="rail_music">Nhạc</string>
@@ -4121,6 +4135,18 @@
     <string name="theme_custom_warning">Cảnh báo</string>
     <string name="hud_only_during_game">Chỉ hiển thị HUD khi đang chơi</string>
     <string name="hud_only_during_game_hint">Ẩn HUD khi không phát hiện khung hình trò chơi.</string>
+    <!-- restored from MaliBridge side (upstream #2853 removed the manual memory controls; PerformanceDialog still uses them) -->
+    <string name="perf_memory">Bộ nhớ</string>
+    <string name="perf_cap_auto">Mặc định của driver</string>
+    <string name="perf_zram_client">Nén Steam khi game đang chạy</string>
+    <string name="perf_zram_client_hint">20 giây sau khi game bắt đầu, client Steam được nén vào zRAM để game có thêm bộ nhớ, và được đọc lại khi game đóng. Tắt nếu phiên bị đóng ngay sau khi game bắt đầu. Giới hạn RAM ở trên vẫn nén Steam khi phiên vượt quá mức đó.</string>
+    <string name="perf_ram_cap">Giới hạn RAM</string>
+    <string name="perf_ram_cap_hint">Áp dụng khi client Steam đang chạy, ở chế độ Steam hoặc từ desktop. Khi phiên dùng nhiều hơn mức này, Steam rồi đến các tiến trình được hỗ trợ khác của phiên sẽ bị nén vào zRAM. Giới hạn mềm: không có gì bị đóng, nhưng game có thể giật khi các trang được nạp lại.</string>
+    <string name="perf_ram_cap_unavailable">Cần swap zRAM, thiết bị này không có.</string>
+    <string name="perf_vram_cap">Giới hạn VRAM</string>
+    <string name="perf_vram_cap_hint">Báo ngân sách bộ nhớ video này cho các trò chơi Direct3D 9 đến 12 để giảm mức dùng bộ nhớ. Trò chơi có thể vượt ngân sách; tính năng này không bổ sung phân trang GPU hay bảo đảm tránh lỗi do hết bộ nhớ. Có hiệu lực ở phiên tiếp theo.</string>
+    <string name="perf_gpuclock_hint">Chỉ dành cho Adreno. Ít giật hơn, dùng nhiều pin và nhiệt hơn.</string>
+    <string name="drawer_second_screen_mode">Chế độ</string>
     <string name="steam_store_close_steam">Hãy đóng Steam trước</string>
     <string name="steam_store_session_wait">Hãy tạm dừng tải xuống Steam trước</string>
     <string name="steam_store_linux_build">Trò chơi này cài bản dành cho Linux. Hãy cài từ Steam.</string>

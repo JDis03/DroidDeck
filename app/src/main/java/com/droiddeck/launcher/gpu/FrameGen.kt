@@ -30,6 +30,22 @@ object FrameGen {
 
     fun engine(context: Context): String = mode(context).engine
 
+    /** Steam's own window (the client in Big Picture), as the app id gamescope reports it. */
+    const val STEAM_CLIENT_APP = 769L
+
+    /** True while the Steam client is what has focus and no game does: the focused app is the client, or nothing
+     *  is focused and the client is the only window. */
+    fun steamClientFocused(focusedApp: Long?, focusableApps: List<Long>): Boolean =
+        focusedApp == STEAM_CLIENT_APP ||
+            (focusedApp == null && focusableApps.isNotEmpty() && focusableApps.all { it == STEAM_CLIENT_APP })
+
+    /** What the compositor is armed with: the chosen mode, except off in a picture-in-picture window, in the
+     *  desktop (generated frames on the KDE desktop are pointless; a player log) and in a Steam session while no game
+     *  has focus (the Steam menu runs near 1 fps and generating frames for it only heats the phone; a player log). */
+    fun armedMode(sessionMode: String?, pip: Boolean, chosen: Mode, steamClientFocused: Boolean = false): Mode =
+        if (pip || sessionMode == com.droiddeck.launcher.session.SessionService.MODE_DESKTOP ||
+            (sessionMode == com.droiddeck.launcher.session.SessionService.MODE_STEAM && steamClientFocused)) Mode.OFF else chosen
+
     fun mode(context: Context): Mode = mode(context, null)
 
     fun mode(context: Context, appId: String?): Mode {

@@ -68,6 +68,19 @@ fi
 gpu=("${BASH_SOURCE[0]%/*}/droiddeck-game-gpu")
 [ ${#flags[@]} -gt 0 ] && gpu+=(--chromium)
 run=("${gpu[@]}" -- "${run[@]}")
+# Links the app opens (sign-in pages): the same URL shim as Steam game launches (steam-compatibility dd_store_launch), first in
+# PATH and as BROWSER (portland xdg-open uses $BROWSER in generic mode, so an AppRun that puts its bundled xdg-open first still
+# reaches it); KDE-mode names too, since a KDE session makes portland xdg-open call kde-open5. The x86 runtime's own xdg-open
+# (steam-runtime-urlopen) has no D-Bus route here and drops the URL. Seen 11-29: an AppImage's sign-in button did nothing.
+open_url=${DD_OPEN_URL:-/usr/local/bin/droiddeck-open-url}
+shim=${DD_BROWSER_SHIM_DIR:-/tmp/droiddeck-browser}
+# DD_APPIMAGE_URL_SHIM=0 (droiddeck-env) = no shim (the AppImage keeps the x86 runtime's or its own xdg-open, as in the RC)
+if [ "${DD_APPIMAGE_URL_SHIM:-1}" != 0 ] && [ -x "$open_url" ] && mkdir -p "$shim" 2>/dev/null; then
+  for name in xdg-open kde-open5 kde-open; do ln -sfn "$open_url" "$shim/$name"; done
+  [ -n "${DD_LAUNCH_DIR:-}" ] && printf '%s\n' "$DD_LAUNCH_DIR" > "$shim/launch-dir"
+  export PATH="$shim${PATH:+:$PATH}"
+  [ -z "${BROWSER:-}" ] && export BROWSER="$shim/xdg-open"
+fi
 echo "== appimage $ARGV0 ($APPDIR) ${flags[*]} FEX $fex Qt $qt${QT_QPA_PLATFORM:+ ($QT_QPA_PLATFORM)}"
 cd "$APPDIR" || exit 1
 started=$(mktemp "${TMPDIR:-/tmp}/droiddeck-appimage.XXXXXX")

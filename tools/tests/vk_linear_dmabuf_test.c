@@ -111,7 +111,16 @@ static void check_ownership(void) {
     assert(written.srcAccessMask == VK_ACCESS_TRANSFER_WRITE_BIT);
 }
 
+/* A driver without VK_EXT_external_memory_dma_buf (Huawei Maleoon 910, MaliBridge issue #95): a dma-buf that is not one of the GPU
+ * bridge's is not imported with the DMA_BUF handle type (what the driver reads then is undefined: a picture cut into 128-pixel columns,
+ * black); the compositor's CPU copy takes the frame. A driver with the extension, and every bridge buffer, as before. */
+static void check_dmabuf_import_possible(void) {
+    assert(vkp_dmabuf_import_possible(1));  /* Mali, Adreno, ...: both extensions are there */
+    assert(!vkp_dmabuf_import_possible(0)); /* Maleoon: a dma-buf that is not the bridge's is not imported (the bridge's own are taken before) */
+}
+
 int main(void) {
+    check_dmabuf_import_possible();
     check_padded_rows();
     check_offset_and_wide_texels();
     check_rejected_layouts();

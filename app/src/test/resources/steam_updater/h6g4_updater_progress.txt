@@ -1,0 +1,48 @@
+[2026-11-07 23:19:59] Client version: 0
+[2026-11-07 23:19:59] Using update UI: glx
+[2026-11-07 23:19:59] Create window
+[2026-11-07 23:20:00] Set status message: Verifying installation...
+[2026-11-07 23:20:00] Set status message: Downloading update...
+[2026-11-07 23:20:00] Show window
+[2026-11-07 23:20:00] Set status message: Checking for available updates...
+[2026-11-07 23:20:01] Set percent complete: 2
+[2026-11-07 23:20:01] Set percent complete: 9
+[2026-11-07 23:20:03] Set percent complete: 15
+[2026-11-07 23:20:04] Set percent complete: 20
+[2026-11-07 23:20:06] Set percent complete: 24
+[2026-11-07 23:20:08] Set percent complete: 28
+[2026-11-07 23:20:10] Set percent complete: 31
+[2026-11-07 23:20:11] Set percent complete: 34
+[2026-11-07 23:20:13] Set percent complete: 38
+[2026-11-07 23:20:14] Set percent complete: 41
+[2026-11-07 23:20:16] Set percent complete: 44
+[2026-11-07 23:20:17] Set percent complete: 47
+[2026-11-07 23:20:19] Set percent complete: 50
+[2026-11-07 23:20:20] Set percent complete: 54
+[2026-11-07 23:20:22] Set percent complete: 57
+[2026-11-07 23:20:23] Set percent complete: 60
+[2026-11-07 23:20:25] Set percent complete: 62
+[2026-11-07 23:20:26] Set percent complete: 63
+[2026-11-07 23:20:28] Set percent complete: 65
+[2026-11-07 23:20:29] Set percent complete: 67
+[2026-11-07 23:20:31] Set percent complete: 68
+[2026-11-07 23:20:33] Set percent complete: 69
+[2026-11-07 23:20:34] Set percent complete: 70
+[2026-11-07 23:20:36] Set percent complete: 71
+[2026-11-07 23:20:38] Set percent complete: 73
+[2026-11-07 23:20:39] Set percent complete: 74
+[2026-11-07 23:20:41] Set percent complete: 76
+[2026-11-07 23:20:42] Set percent complete: 78
+[2026-11-07 23:20:44] Set percent complete: 80
+[2026-11-07 23:20:46] Set percent complete: 86
+[2026-11-07 23:20:48] Set percent complete: 89
+[2026-11-07 23:20:49] Set percent complete: 90
+[2026-11-07 23:20:51] Set percent complete: 97
+[2026-11-07 23:20:52] Set percent complete: 100
+[2026-11-07 23:20:53] Set percent complete: 100
+[2026-11-07 23:20:53] Set status message: Download complete.
+[2026-11-07 23:20:53] Set percent complete: -1
+[2026-11-07 23:20:54] Set status message: Extracting package...
+[2026-11-07 23:22:07] Set status message: Installing update...
+[2026-11-07 23:22:27] ProcessNextMessage: socket disconnected
+[2026-11-07 23:22:27] No more messages are expected - exiting

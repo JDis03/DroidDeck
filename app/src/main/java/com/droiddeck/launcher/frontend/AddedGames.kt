@@ -1,5 +1,7 @@
 package com.droiddeck.launcher.frontend
 
+import com.droiddeck.launcher.files.guestFiles
+import com.droiddeck.launcher.files.guestNames
 import android.content.Context
 import android.util.Log
 import com.droiddeck.launcher.runtime.LinuxRuntime
@@ -180,7 +182,7 @@ object AddedGames {
     )
 
     internal fun groupGames(folder: File, reuse: Boolean = false): List<File>? {
-        val files = folder.listFiles() ?: return null
+        val files = folder.guestFiles() ?: return null
         if (files.any { it.isFile && it.name.endsWith(".exe", ignoreCase = true) && !skipExe(it.name) }) return null
         if (declaredExes(folder).isNotEmpty()) return null
         val dirs = files.filter { it.isDirectory && !it.name.startsWith(".") && !isSteamLibraryFolder(it.name) }.sortedBy { it.name.lowercase() }
@@ -229,7 +231,7 @@ object AddedGames {
         for (dir in folders.distinctBy { it.absolutePath }) {
             if (!dir.isDirectory) { Log.w(TAG, "$dir is not a folder; skipped"); continue }
             val steamInstalls = steamInstallDirs(dir)
-            for (folder in dir.listFiles { f -> f.isDirectory }?.sortedBy { it.name.lowercase() } ?: emptyList()) {
+            for (folder in dir.guestFiles { f -> f.isDirectory }?.sortedBy { it.name.lowercase() } ?: emptyList()) {
                 if (folder.name.lowercase() in steamInstalls || isSteamLibraryFolder(folder.name)) continue
                 if (folder.path in removed) continue
                 if (folder.name == "Games" && StoreInstallRoot.roots(context).any { it.absolutePath == folder.absolutePath }) continue
@@ -380,7 +382,7 @@ object AddedGames {
         var already = 0
         val fresh = ArrayList<String>()
         val added = ArrayList<Game>()
-        for (sub in dir.listFiles { f -> f.isDirectory && (showHidden || !f.name.startsWith(".")) }?.sortedBy { it.name.lowercase() }.orEmpty().flatMap { expand(it, entries) }) {
+        for (sub in dir.guestFiles { f -> f.isDirectory && (showHidden || !f.name.startsWith(".")) }?.sortedBy { it.name.lowercase() }.orEmpty().flatMap { expand(it, entries) }) {
             val path = canonical(sub)
             if (listed.any { it == path || inside(path, it) || inside(it, path) }) { already++; continue }
             onChecking(sub.name)
@@ -421,7 +423,7 @@ object AddedGames {
             GameStorage.effective(context)?.let { File(it.path, "steamapps/common") },
         )
         for (dir in dirs.distinctBy { it.absolutePath }) {
-            for (folder in dir.listFiles { f -> f.isDirectory }.orEmpty()) {
+            for (folder in dir.guestFiles { f -> f.isDirectory }.orEmpty()) {
                 if (folder.path in removed || isSteamLibraryFolder(folder.name)) continue
                 if (folder.name == "Games" && StoreInstallRoot.roots(context).any { it.absolutePath == folder.absolutePath }) continue
                 expand(folder, entries).filter { it.path !in removed }.forEach { out.add(canonical(it)) }
@@ -435,7 +437,7 @@ object AddedGames {
 
     internal fun steamInstallDirs(dir: File): Set<String> {
         val steamapps = dir.parentFile?.takeIf { dir.name == "common" && it.name == "steamapps" } ?: return emptySet()
-        return steamapps.listFiles { f -> f.isFile && f.name.startsWith("appmanifest_") && f.name.endsWith(".acf") }
+        return steamapps.guestFiles { f -> f.isFile && f.name.startsWith("appmanifest_") && f.name.endsWith(".acf") }
             .orEmpty()
             .mapNotNull { manifest ->
                 runCatching { INSTALL_DIR.find(manifest.readText())?.groupValues?.get(1)?.trim()?.lowercase() }.getOrNull()
@@ -456,7 +458,12 @@ object AddedGames {
             val picked = SessionPrefs.addedGameExe(context, folder.path)
             val chosen = picked.takeIf { it.isNotEmpty() }?.let { File(it) }?.takeIf { it.isFile }
                 ?: single?.takeIf { it.picked }?.let { File(it.exe) }?.takeIf { it.isFile }
-            val found = chosen ?: sidecar?.exeFile(folder)?.takeIf { it.isFile } ?: candidates.firstOrNull() ?: return
+            // GOG: the game's own primary play task beats the exe guessed at install time (a player log: installs made
+            // before this fix kept galaxy_timeshift_2.0.0.3.exe in the sidecar); a pick in Added games still wins.
+            val gogPrimary = sidecar?.takeIf { it.store == Store.GOG && (!it.exeFile(folder).isFile ||
+                    com.droiddeck.launcher.stores.gog.GogPlayTask.storedExeLooksGuessed(it.exe, it.title)) }
+                ?.let { com.droiddeck.launcher.stores.gog.GogPlayTask.primaryExe(folder) }?.let { File(folder, it) }
+            val found = chosen ?: gogPrimary ?: sidecar?.exeFile(folder)?.takeIf { it.isFile } ?: candidates.firstOrNull() ?: return
             val storeLauncher = sidecar?.takeIf { chosen == null || canonical(chosen) == canonical(it.exeFile(folder)) }
                 ?.launcherFile(folder)?.takeIf { it.isFile }
             val launch = storeLauncher ?: found
@@ -517,7 +524,7 @@ object AddedGames {
         }.filter { it.mostRecent || it.autoLogin || it.timestamp > 0 }.toList().asReversed()
             .maxWithOrNull(compareBy<LoginUser>({ it.mostRecent }, { it.autoLogin }, { it.timestamp }))
         val account = recent?.id?.toLongOrNull()?.let { (it - 76561197960265728L).toString() }
-            ?: File(root, "userdata").list()?.filter { it.isNotEmpty() && it.all(Char::isDigit) && it != "0" }?.singleOrNull()
+            ?: File(root, "userdata").guestNames()?.filter { it.isNotEmpty() && it.all(Char::isDigit) && it != "0" }?.singleOrNull()
         return account?.let { File(root, "userdata/$it/config") }
     }
 

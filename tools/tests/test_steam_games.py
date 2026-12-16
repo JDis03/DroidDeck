@@ -315,6 +315,7 @@ class ImportsTest(unittest.TestCase):
         idle = imports.downloads_idle
         result = Mock(returncode=0, stdout='DROIDDECK_OWNERSHIP=' + json.dumps(dict(account='123', owned={'42': True})))
         with patch.object(imports, 'identify', side_effect=[None, 42]) as identify, \
+             patch.object(imports, 'game_running', return_value=False), \
              patch.object(imports, 'request_restart'), \
              patch.object(imports, 'ask_restart', return_value=True), \
              patch.object(imports, 'time', Mock(monotonic=Mock(side_effect=[0, 301]),

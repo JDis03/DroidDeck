@@ -223,10 +223,10 @@ else
             install -m644 tools/linuxfs/xclipse-layer/VkLayer_droiddeck_xclipse.json "$d/usr/local/lib/droiddeck-xclipse/"
             mkdir -p "$d/usr/local/bin"
             external/MaliBridge/scripts/build-client-linux.sh "$d" aarch64-linux-gnu-gcc
-            aarch64-linux-gnu-gcc -O2 -Wall -o "$d/usr/local/bin/droiddeck-glprobe" tools/venus/glprobe.c -ldl
-            aarch64-linux-gnu-strip --strip-unneeded "$d/usr/local/bin/droiddeck-glprobe"
             aarch64-linux-gnu-gcc -O2 -Wall -Wextra -o "$d/usr/local/bin/droiddeck-clipboard" tools/linuxfs/clipboard/clipboard.c -ldl
             aarch64-linux-gnu-strip --strip-unneeded "$d/usr/local/bin/droiddeck-clipboard"
+            aarch64-linux-gnu-gcc -O2 -Wall -Wextra -o "$d/usr/local/bin/droiddeck-sehfilter" tools/linuxfs/sehfilter/sehfilter.c
+            aarch64-linux-gnu-strip --strip-unneeded "$d/usr/local/bin/droiddeck-sehfilter"
             for script in tools/linuxfs/overlay/usr/local/bin/droiddeck-* tools/linuxfs/overlay/usr/local/bin/steam-compatibility; do
                 put "$script" "$d/usr/local/bin/$(basename "$script")"
             done
@@ -244,7 +244,7 @@ else
         '
 
     x86_key=$(inputs_hash bullseye tools/linuxfs/build-x86-preloads.sh tools/linuxfs/preload tools/linuxfs/fex \
-        app/src/main/cpp/fakeinput_steam.cpp)
+        app/src/main/cpp/fakeinput_steam.cpp app/src/main/cpp/fakeinput_pacing.h)
     x86_stage="${staging_dir}/x86-preloads"
     if restore_step x86-preloads "${x86_key}" "${linuxfs_dir}"; then :; else
         x86_platform=linux/amd64
@@ -434,6 +434,25 @@ if [[ -f "${repo_root}/tools/droiddeck-esync/release.env" ]]; then
     done
     rm -f "${sync_index}"
 fi
+# DROIDDECK_PUBLISHED_PACKS=1 (a release candidate): the proot and DirectAudio packs this APK pins are the ones published on
+# DroidDeck-Components (tools/packs/<name>/release.env), because a fresh install downloads exactly those bytes, and a pack built
+# here differs from CI's (another zstd, another proot toolchain), so no device could download it. The proot in the APK's
+# libraries is then the published one, so that the recorded runtime inputs and the pinned pack agree.
+published_pack() { # published_pack <name> <destination>
+    local name=$1 sha size
+    sha=$(sed -n "s/^${name^^}_PACK_SHA256=//p" "${repo_root}/tools/packs/${name}/release.env")
+    [[ -n "${sha}" ]] || { echo "tools/packs/${name}/release.env pins no ${name} pack" >&2; exit 1; }
+    bash "${repo_root}/tools/packs/fetch-verified.sh" \
+        "https://github.com/Droid-Deck/DroidDeck-Components/releases/download/pack-${name}-${sha:0:16}/${name}.tar.zst" "${sha}" "$2"
+}
+if [[ "${DROIDDECK_PUBLISHED_PACKS:-0}" == 1 ]]; then
+    published_pack proot "${staging_dir}/published-proot.tar.zst"
+    mkdir -p "${staging_dir}/published-proot"
+    zstd -dc "${staging_dir}/published-proot.tar.zst" | tar -xf - -C "${staging_dir}/published-proot"
+    install -m755 "${staging_dir}/published-proot/libproot.so" "${staging_dir}/published-proot/libproot-loader.so" "${proot_out}/"
+    echo "${proot_inputs}+published" > "${proot_out}/.proot-inputs"
+    (cd "${proot_out}" && shasum -a 256 libproot.so libproot-loader.so > .proot-outputs)
+fi
 
 syncthing_src="${repo_root}/tools/syncthing/syncthing-android/syncthing/src/github.com/syncthing/syncthing"
 git -C "${repo_root}" submodule update --init --recursive tools/syncthing/syncthing-android
@@ -469,7 +488,8 @@ if [[ "${ci_components}" != 1 ]]; then
         "${bundle_dir}/modules/arm64/module-aaudio-sink.so"
     install -m755 "${sink_output}/module-directaudio-native-sink.so" \
         "${bundle_dir}/modules/arm64/module-directaudio-native-sink.so"
-    tar -cf - -C "${bundle_dir}" . | zstd -19 -T0 -c > "${staging_dir}/pulseaudio.tzst"
+    # --numeric-owner: the members keep their uid/gid but not the builder's user and group names
+    tar --numeric-owner -cf - -C "${bundle_dir}" . | zstd -19 -T0 -c > "${staging_dir}/pulseaudio.tzst"
     mkdir -p "${repo_root}/app/build/prepared-assets"
     mv "${staging_dir}/pulseaudio.tzst" "${repo_root}/app/build/prepared-assets/pulseaudio.tzst"
 fi
@@ -496,7 +516,9 @@ cd "${repo_root}"
 [[ "${ci_components}" == 1 ]] || python3 tools/quest/build-driver.py "${NDK}"
 xbox_out="${linuxfs_dir}/usr/local/lib/droiddeck-xbox"
 xbox_key=$(inputs_hash "native-arm64-ubuntu24.04" tools/xbox)
-if [[ "${ci_components}" == 1 ]] && fetch_ci_xbox; then
+if [[ "${DROIDDECK_SKIP_PACKS:-0}" == 1 ]]; then
+    echo "DROIDDECK_SKIP_PACKS=1: the Xbox backend is left out of this build" >&2
+elif [[ "${ci_components}" == 1 ]] && fetch_ci_xbox; then
     echo "xbox: reused main CI run ${ci_run}"
 elif ! restore_step xbox "${xbox_key}" "${xbox_out}"; then
     bash tools/xbox/build-local.sh
@@ -538,12 +560,36 @@ if [[ "${DROIDDECK_SKIP_RUST:-0}" != 1 ]]; then
         save_step epic "${epic_key}" "${epic_out}"
     fi
 fi
-python3 tools/powervr/fetch.py
-bash tools/packs/build.sh app/build/packs
+# DROIDDECK_SKIP_PACKS=1 (with the Xbox backend above): the downloadable packs are left out; the APK does not carry them
+if [[ "${DROIDDECK_SKIP_PACKS:-0}" != 1 ]]; then
+    python3 tools/powervr/fetch.py
+    bash tools/packs/build.sh app/build/packs
+fi
+if [[ "${DROIDDECK_PUBLISHED_PACKS:-0}" == 1 && "${DROIDDECK_SKIP_PACKS:-0}" != 1 ]]; then
+    for pack_name in proot directaudio; do
+        published_pack "${pack_name}" "${staging_dir}/published-${pack_name}.tar.zst"
+        install -m644 "${staging_dir}/published-${pack_name}.tar.zst" "app/build/packs/${pack_name}.tar.zst"
+    done
+fi
+# Files Gradle's stageSessionScripts copies into the linuxfs assets (app/build.gradle) must be there before the record,
+# or verifyRuntimeInputs sees a file set the record did not (the restored linuxfs snapshot does not carry them):
+# Resident Evil 5's FEX build (ledger 362) and its movie playback fix (winedmo, ledger 378).
+for re5_file in libwow64fex.dll winedmo.dll winedmo.so; do
+    install -D -m "$(stat -c %a "tools/linuxfs/overlay/usr/local/lib/droiddeck-fex/re5/${re5_file}")" \
+        "tools/linuxfs/overlay/usr/local/lib/droiddeck-fex/re5/${re5_file}" \
+        "app/src/main/assets/linuxfs/usr/local/lib/droiddeck-fex/re5/${re5_file}"
+done
+# MaliBridge's FFmpeg libs for proton-cachyos 10 and their notice (ledger 509): same reason
+ff_overlay=tools/linuxfs/overlay/usr/local
+for ff_file in $(cd "${ff_overlay}" && ls lib/mb-ffmpeg/* share/licenses/mb-ffmpeg/NOTICE); do
+    install -D -m "$(stat -c %a "${ff_overlay}/${ff_file}")" "${ff_overlay}/${ff_file}" "app/src/main/assets/linuxfs/usr/local/${ff_file}"
+done
 python3 tools/release/runtime_inputs.py record
 ./gradlew "${gradle_task}" --console=plain -PndkVersion="${ndk_version}" ${gradle_rust_arg}
 python3 tools/release/check_session_assets.py "app/build/outputs/apk/${build_variant}/app-${build_variant}.apk"
 python3 tools/release/runtime_inputs.py apk "app/build/outputs/apk/${build_variant}/app-${build_variant}.apk"
+# A build that pins no proot or DirectAudio pack installs only over an older install (fresh: "Cannot download proot")
+[[ "${DROIDDECK_SKIP_PACKS:-0}" == 1 ]] || python3 tools/release/check_pack_pins.py "app/build/outputs/apk/${build_variant}/app-${build_variant}.apk" app/build/packs
 
 apk="${repo_root}/app/build/outputs/apk/${build_variant}/app-${build_variant}.apk"
 audio_check="${staging_dir}/audio-check"

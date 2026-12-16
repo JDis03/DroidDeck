@@ -1,5 +1,7 @@
 package com.droiddeck.launcher.session
 
+import com.droiddeck.launcher.files.guestFiles
+import com.droiddeck.launcher.files.guestWalk
 import android.content.Context
 import android.util.AtomicFile
 import android.util.Log
@@ -21,7 +23,8 @@ import java.util.zip.ZipInputStream
 
 object WinComponents {
     private const val TAG = "WinComponents"
-    const val CATALOG_URL = "https://raw.githubusercontent.com/Droid-Deck/DroidDeck-Components/main/components.json"
+    // MaliBridge: the copy pinned in this build (CatalogPins), never DroidDeck-Components' main.
+    const val CATALOG_URL = com.droiddeck.launcher.core.CatalogPins.WIN_COMPONENTS
     private const val SELECTION = "wincomponents.json"
     private const val GUEST_SELECTION = "root/.config/droiddeck/wincomponents.json"
     private const val STORE = "opt/droiddeck/wincomponents"
@@ -87,20 +90,30 @@ object WinComponents {
 
     private val SNAPSHOT_COVERS = INSTALLER_STEPS + setOf("download_archive", "archive_extract", "copy_dll", "copy_file") + OFFLINE_STEPS
 
-    fun fetch(): List<Component>? = Downloader.downloadString(CATALOG_URL)?.let { parse(it) }
-
-    private const val CATALOG_CACHE = "wincomponents-catalog.json"
-
-    fun fetch(context: Context): List<Component>? {
-        val cache = File(context.filesDir, CATALOG_CACHE)
-        Downloader.downloadString(CATALOG_URL)?.let { body ->
-            parse(body)?.let { runCatching { write(cache, body) }; return it }
-        }
-        return runCatching { parse(cache.readText()) }.getOrNull()
+    private val pinned: List<Component>? by lazy {
+        runCatching { parse(com.droiddeck.launcher.core.CatalogPins.text(CATALOG_URL)) }
+            .onFailure { Log.w(TAG, "catalog: $it") }.getOrNull()
     }
 
-    fun cached(context: Context): List<Component>? =
-        runCatching { parse(File(context.filesDir, CATALOG_CACHE).readText()) }.getOrNull()
+    /** The pinned catalog; nothing is read from the network (an older build's cached live copy is not used either). */
+    fun fetch(): List<Component>? = pinned
+
+    @Suppress("UNUSED_PARAMETER")
+    fun fetch(context: Context): List<Component>? = pinned
+
+    @Suppress("UNUSED_PARAMETER")
+    fun cached(context: Context): List<Component>? = pinned
+
+    /** The sha256 a download must have: the pinned digest of a DroidDeck-Components asset the catalog names without one. */
+    internal fun pinnedSha256(url: String): String? = com.droiddeck.launcher.core.CatalogPins.assetSha256(url)
+
+    /** Downloads [url], checked against its pinned sha256 when there is one. */
+    private fun fetchChecked(url: String, file: File, onProgress: (Float) -> Unit): String? {
+        val sha = pinnedSha256(url)
+        if (!Downloader.downloadFile(url, file, false, sha) { f -> onProgress(f) }) return "download failed"
+        if (sha != null && !digest(file, "SHA-256").equals(sha, ignoreCase = true)) return "checksum mismatch"
+        return null
+    }
 
     const val VCREDIST_ARM64 = "vcredist2022_arm64"
 
@@ -176,14 +189,14 @@ object WinComponents {
     )
 
     internal fun downloadedIds(store: File): List<String> =
-        store.listFiles { f -> f.isDirectory && validId(f.name) }.orEmpty()
+        store.guestFiles { f -> f.isDirectory && validId(f.name) }.orEmpty()
             .filter { installedVersion(it, 0) != null }.map { it.name }.sorted()
 
     fun downloadedIds(context: Context): List<String> = downloadedIds(File(LinuxRuntime.rootDir(context), STORE))
 
     fun installedIds(context: Context): List<String> {
         val revisions = cached(context).orEmpty().associate { it.name to it.revision }
-        return File(LinuxRuntime.rootDir(context), STORE).listFiles { f -> f.isDirectory && validId(f.name) }
+        return File(LinuxRuntime.rootDir(context), STORE).guestFiles { f -> f.isDirectory && validId(f.name) }
             .orEmpty().filter { installedVersion(it, revisions[it.name] ?: 0) != null }.map { it.name }.sorted()
     }
 
@@ -253,8 +266,8 @@ object WinComponents {
                     val byRuntime = name.lowercase().let { it.endsWith(".exe") || it.endsWith(".cab") }
                     val file = if (byRuntime) File(root, "$MSI_CACHE/${archives.size}-$name").apply { parentFile?.mkdirs() }
                         else File(work, "${archives.size}-$name")
-                    val ok = Downloader.downloadFile(url, file, false) { f -> onProgress(Progress(c.name, name, Phase.DOWNLOAD, if (f < 0) -1 else Math.round(f * 100f))) }
-                    if (!ok) return "download failed: $name"
+                    fetchChecked(url, file) { f -> onProgress(Progress(c.name, name, Phase.DOWNLOAD, if (f < 0) -1 else Math.round(f * 100f))) }
+                        ?.let { return "$it: $name" }
                     step.str("file_checksum").takeIf { it.length == 32 }?.let { md5 ->
                         if (!digest(file, "MD5").equals(md5, ignoreCase = true)) return "checksum mismatch: $name"
                     }
@@ -276,7 +289,7 @@ object WinComponents {
                 val containers = runtimeArchives[pattern]?.let { listOf(it) } ?: run {
                     val folder = File(temp, pattern.substringBeforeLast('/', "").replace('\\', '/'))
                     val rx = globRegex(pattern.substringAfterLast('/'))
-                    folder.listFiles { f -> f.isFile && rx.matches(f.name) }?.sortedBy { it.name }.orEmpty()
+                    folder.guestFiles { f -> f.isFile && rx.matches(f.name) }?.sortedBy { it.name }.orEmpty()
                 }
                 if (containers.isEmpty()) return "nothing is called $pattern"
                 val dest = step.str("dest").replace('\\', '/')
@@ -380,9 +393,8 @@ object WinComponents {
         val root = LinuxRuntime.rootDir(context)
         val name = c.snapshot.substringAfterLast('/')
         val json = File(work, "${c.name}.snapshot.json")
-        if (!Downloader.downloadFile(c.snapshot, json, false) { f -> onProgress(Progress(c.name, name, Phase.DOWNLOAD, if (f < 0) -1 else Math.round(f * 100f))) }) {
-            return null to "download failed: $name"
-        }
+        fetchChecked(c.snapshot, json) { f -> onProgress(Progress(c.name, name, Phase.DOWNLOAD, if (f < 0) -1 else Math.round(f * 100f))) }
+            ?.let { return null to "$it: $name" }
         val snapshot = runCatching { JSONObject(json.readText()) }.getOrNull() ?: return null to "the recording could not be read"
         if (snapshot.optInt("schema") != 1) return null to "the recording is of a newer kind than this app reads"
         val files = snapshot.optJSONArray("files") ?: JSONArray()
@@ -405,7 +417,7 @@ object WinComponents {
             onProgress(Progress(c.name, "unpacking $archiveName", Phase.INSTALL, -1))
             if (!extract(file, staging)) return null to "could not unpack $archiveName"
             file.delete()
-            placed = drive.walkTopDown().count { it.isFile }
+            placed = drive.guestWalk().count { it.isFile }
         } else {
             val step = c.steps.firstOrNull { it.action in INSTALLER_STEPS && it.str("url").startsWith("https://") }
                 ?: return null to "the recording needs the installer, which the catalog does not name"
@@ -415,9 +427,8 @@ object WinComponents {
             val installer = File(cache, "${c.name}-snapshot-src.bin")
             var unpacked: File? = null
             try {
-                if (!Downloader.downloadFile(url, installer, false) { f -> onProgress(Progress(c.name, installerName, Phase.DOWNLOAD, if (f < 0) -1 else Math.round(f * 100f))) }) {
-                    return null to "download failed: $installerName"
-                }
+                fetchChecked(url, installer) { f -> onProgress(Progress(c.name, installerName, Phase.DOWNLOAD, if (f < 0) -1 else Math.round(f * 100f))) }
+                    ?.let { return null to "$it: $installerName" }
                 unpacked = unpackInRuntime(context, c, installer, "snapshot", onProgress) ?: return null to "could not open $installerName"
                 var missing = 0
                 for (i in 0 until files.length()) {
@@ -491,9 +502,8 @@ object WinComponents {
         val ext = if (listOf(step.str("file_name"), name).any { it.endsWith(".exe", ignoreCase = true) }) "exe" else "msi"
         val file = File(cache, "${c.name}-${c.steps.indexOf(step)}.$ext")
         try {
-            if (!Downloader.downloadFile(url, file, false) { f -> onProgress(Progress(c.name, name, Phase.DOWNLOAD, if (f < 0) -1 else Math.round(f * 100f))) }) {
-                return null to "download failed: $name"
-            }
+            fetchChecked(url, file) { f -> onProgress(Progress(c.name, name, Phase.DOWNLOAD, if (f < 0) -1 else Math.round(f * 100f))) }
+                ?.let { return null to "$it: $name" }
             step.str("file_checksum").takeIf { it.length == 32 }?.let { md5 ->
                 if (!digest(file, "MD5").equals(md5, ignoreCase = true)) return null to "checksum mismatch: $name"
             }
@@ -558,7 +568,7 @@ object WinComponents {
     private fun copyMatching(srcRoot: File, pattern: String, dest: File, arch: String?) {
         if (pattern.isEmpty()) return
         val rx = Regex("^" + pattern.split("*").joinToString(".*") { Regex.escape(it) } + "$", RegexOption.IGNORE_CASE)
-        var matches = srcRoot.walkTopDown().filter { it.isFile && rx.matches(it.name) }.toList()
+        var matches = srcRoot.guestWalk().filter { it.isFile && rx.matches(it.name) }.toList()
         if (arch != null) {
             val inArch = matches.filter { it.path.contains("/$arch/", true) }
             val other = if (arch == "win64") "win32" else "win64"

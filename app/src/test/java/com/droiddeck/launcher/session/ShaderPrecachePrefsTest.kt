@@ -20,9 +20,10 @@ class ShaderPrecachePrefsTest {
         SessionPrefs.steamRoot(context, SessionPrefs.steamClientArch(context)).deleteRecursively()
     }
 
-    @Test fun clientWithoutConfigStartsWithPrecachingOn() {
-        assertEquals(true, SessionPrefs.pendingShaderPrecache(context))
-        assertEquals(true, SessionPrefs.shaderPrecache(context))
+    // MaliBridge keeps pre-caching off on a new Steam install (upstream #2888 turned it on; held back, UpstreamSwitches).
+    @Test fun clientWithoutConfigStartsWithPrecachingOff() {
+        assertEquals(false, SessionPrefs.pendingShaderPrecache(context))
+        assertEquals(false, SessionPrefs.shaderPrecache(context))
     }
 
     @Test fun existingConfigKeepsTheClientsChoice() {

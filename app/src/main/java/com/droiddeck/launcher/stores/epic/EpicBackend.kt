@@ -24,6 +24,13 @@ object EpicBackend : StoreBackend, EpicLaunchSupport {
     }
 
     override fun signIn(context: Context) {
+        if (!EpicNative.ready()) {
+            val line = context.getString(R.string.stores_engine_missing, store.label)
+            StoresState.logLine(line)
+            StoresState.post { StoresState.problems[store] = line }
+            android.widget.Toast.makeText(context, line, android.widget.Toast.LENGTH_LONG).show()
+            return
+        }
         context.startActivity(
             Intent(context, StoreLoginActivity::class.java)
                 .putExtra(StoreLoginActivity.EXTRA_STORE, store.id)
@@ -100,4 +107,22 @@ object EpicBackend : StoreBackend, EpicLaunchSupport {
     }
 
     override fun signInExpired(context: Context): Boolean = EpicCredentialStore.expired(context)
+
+    override fun needsOwnershipToken(context: Context, namespace: String, catalogItemId: String): Boolean? {
+        val prefs = EpicPrefs.get(context)
+        val key = EpicOwnership.prefKey(namespace, catalogItemId)
+        if (prefs.contains(key)) return prefs.getBoolean(key, false)
+        val token = EpicCredentialStore.getValidAccessToken(context) ?: return null
+        val value = EpicApiClient.getCustomAttribute(token, namespace, catalogItemId, "OwnershipToken") ?: return null
+        val needs = EpicOwnership.attributeSaysNeeded(value)
+        prefs.edit().putBoolean(key, needs).apply()
+        return needs
+    }
+
+    override fun ownershipToken(context: Context, namespace: String, catalogItemId: String): ByteArray? {
+        val token = EpicCredentialStore.getValidAccessToken(context) ?: return null
+        val account = EpicCredentialStore.load(context)?.accountId.orEmpty()
+        if (account.isEmpty()) return null
+        return EpicOwnership.fetch(token, account, namespace, catalogItemId)
+    }
 }

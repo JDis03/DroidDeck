@@ -50,6 +50,11 @@ class DroidDeckHudHostCollapseTest {
         root.measure(exactly(2000), exactly(1000))
         root.layout(0, 0, 2000, 1000)
         hud.x = hudX; hud.y = hudY
+        // MaliBridge (T75 hudpill): a locked HUD (the default) hands a touch outside what it draws, the inset around its panel,
+        // to the game, so the press goes on the panel, as close to the asked spot as the panel reaches.
+        val panel = hud.panelForTest()!!
+        val px = pressX.coerceIn(hudX + panel.left + 1f, hudX + panel.right - 1f)
+        val py = pressY.coerceIn(hudY + panel.top + 1f, hudY + panel.bottom - 1f)
         if (layoutDuringCollapse) {
             @Suppress("UNCHECKED_CAST")
             val collapse = DroidDeckHudView::class.java.getDeclaredField("onHoldListener").also { it.isAccessible = true }.get(hud) as BiConsumer<Float, Float>
@@ -61,9 +66,9 @@ class DroidDeckHudHostCollapseTest {
             }
         }
         val down = SystemClock.uptimeMillis()
-        MotionEvent.obtain(down, down, MotionEvent.ACTION_DOWN, pressX, pressY, 0).also { root.dispatchTouchEvent(it); it.recycle() }
+        MotionEvent.obtain(down, down, MotionEvent.ACTION_DOWN, px, py, 0).also { root.dispatchTouchEvent(it); it.recycle() }
         shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(ViewConfiguration.getLongPressTimeout() + 300L))
-        MotionEvent.obtain(down, SystemClock.uptimeMillis(), MotionEvent.ACTION_UP, pressX, pressY, 0).also { root.dispatchTouchEvent(it); it.recycle() }
+        MotionEvent.obtain(down, SystemClock.uptimeMillis(), MotionEvent.ACTION_UP, px, py, 0).also { root.dispatchTouchEvent(it); it.recycle() }
         shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(1000))
         root.measure(exactly(2000), exactly(1000))
         root.layout(0, 0, 2000, 1000)

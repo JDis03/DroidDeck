@@ -6,6 +6,8 @@ import tempfile
 import threading
 import unittest
 
+from inotify_slots import NO_SLOT
+
 PRELOAD = Path(__file__).resolve().parents[1] / "linuxfs/preload"
 
 FAKE = r"""
@@ -359,6 +361,11 @@ int main(int argc, char **argv) {
 """
 
 
+# The cache keeps a listing only while an inotify watch guards it; without one, opendir reads the real
+# directory every time (correct, just uncached). Tests that count real reads need the watch.
+needs_inotify = unittest.skipIf(NO_SLOT, "cache hits can't be counted: %s" % NO_SLOT)
+
+
 @unittest.skipUnless(shutil.which("cc"), "needs a C compiler")
 class DirCachePreloadTest(unittest.TestCase):
     @classmethod
@@ -423,10 +430,12 @@ class DirCachePreloadTest(unittest.TestCase):
         self.assertEqual(0, probe.returncode)
         return before + after.splitlines()
 
+    @needs_inotify
     def test_repeated_listings_read_the_directory_once(self):
         out = self.run_program("list", self.staging, "list", self.staging, "list", self.staging, "opens")
         self.assertEqual(["a.bundle,b.bundle"] * 3 + ["1"], out)
 
+    @needs_inotify
     def test_own_changes_keep_the_listing_exact(self):
         s = self.staging
         out = self.run_program(
@@ -443,6 +452,7 @@ class DirCachePreloadTest(unittest.TestCase):
         self.assertEqual("d.bundle", out[-2])
         self.assertEqual("1", out[-1])
 
+    @needs_inotify
     def test_moves_between_directories_update_both(self):
         common = self.lib / "common/Game"
         common.mkdir(parents=True)
@@ -467,6 +477,7 @@ class DirCachePreloadTest(unittest.TestCase):
         self.assertEqual(out[4], out[3])
         self.assertEqual("b.bundle,c.bundle,x.bundle", out[3])
 
+    @needs_inotify
     def test_own_changes_stay_cached_when_directory_times_are_coarse(self):
         s = self.staging
         out = self.run_program("list", s, "create", s / "c.bundle", "rename", s / "c.bundle", s / "d.bundle",
@@ -478,6 +489,7 @@ class DirCachePreloadTest(unittest.TestCase):
         out = self.run_program("list", s, "drain", s, "list", s, "raw", s, env={"COARSE": "1"})
         self.assertEqual(["1", "", ""], out[1:])
 
+    @needs_inotify
     def test_directories_opened_through_fdopendir_underneath(self):
         s = self.staging
         out = self.run_program("list", s, "list", s, "sneak", s / "x.bundle", "list", s, "rewind", s,
@@ -501,14 +513,17 @@ class DirCachePreloadTest(unittest.TestCase):
         self.assertEqual(["a.bundle,b.bundle"], first)
         self.assertEqual(["a.bundle,b.bundle,y.bundle"], self.run_program("list", s))
 
+    @needs_inotify
     def test_a_listing_read_halfway_is_not_kept(self):
         out = self.run_program("half", self.staging, "list", self.staging, "list", self.staging, "opens")
         self.assertEqual(["a.bundle,b.bundle", "a.bundle,b.bundle", "2"], out)
 
+    @needs_inotify
     def test_rewind_and_dirfd_work_on_a_cached_listing(self):
         out = self.run_program("list", self.staging, "rewind", self.staging, "opens")
         self.assertEqual(["4 4 1", "1"], out[1:])
 
+    @needs_inotify
     def test_seekdir_returns_to_a_told_position(self):
         for name in ("c.bundle", "d.bundle", "e.bundle"):
             (self.staging / name).touch()

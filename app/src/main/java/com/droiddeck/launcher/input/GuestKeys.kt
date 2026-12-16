@@ -10,9 +10,19 @@ object GuestKeys {
     }
 
     /** Sends [event] as evdev presses, with Shift around characters typed by a keyboard that has no Shift key; false when it has no evdev code. */
-    fun send(event: KeyEvent, sendKey: (code: Int, down: Boolean) -> Unit): Boolean {
+    fun send(event: KeyEvent, layout: Map<Int, KeyLayouts.Key>? = null, sendKey: (code: Int, down: Boolean) -> Unit): Boolean {
         val down = event.action == KeyEvent.ACTION_DOWN
         if (!down && event.action != KeyEvent.ACTION_UP) return false
+        // a non-US guest layout (null = the default US path below, unchanged): position/char table instead of the US guesses
+        if (layout != null) {
+            val escape = isKeyboardEscape(event.keyCode, event.scanCode)
+            val keyEvdev = if (escape) KEY_ESC else EvdevKeys.fromKeyCode(event.keyCode)
+            val shift = event.keyCode == KeyEvent.KEYCODE_SHIFT_LEFT || event.keyCode == KeyEvent.KEYCODE_SHIFT_RIGHT
+            val presses = LayoutKeys.translate(layout, virtual = event.deviceId <= 0, scanCode = event.scanCode,
+                ch = event.unicodeChar, keyEvdev = keyEvdev, shiftKey = shift, down = down) ?: return false
+            for (press in presses) sendKey(press.evdev, press.down)
+            return true
+        }
         var evdev = if (isKeyboardEscape(event.keyCode, event.scanCode)) KEY_ESC else EvdevKeys.fromKeyCode(event.keyCode)
         val ch = event.unicodeChar
         val plain = if (ch > 0) EvdevKeys.unshiftedChar(ch) else 0

@@ -210,6 +210,7 @@
     <string name="session_end_steam_download">No se ha podido descargar el cliente de Steam. Puede que tu red o VPN esté bloqueando los servidores de Steam; comprueba la conexión y vuelve a intentarlo.</string>
     <string name="session_end_steam_setup">No se ha podido configurar el cliente de Steam. Comprueba la conexión y el espacio libre y vuelve a intentarlo.</string>
     <string name="session_end_fex_missing">%1$s está hecho para PC x86 y se ejecuta con FEX, que aún no está instalado. Abre Steam una vez con tu sesión iniciada y deja que descargue FEX y el Steam Linux Runtime; después vuelve a iniciarlo.</string>
+    <string name="session_end_re5_tool">Resident Evil 5 necesita DroidDeck-Proton 11-11.10 para iniciarse. Elígelo para el juego en Steam (Propiedades &gt; Compatibilidad) o instálalo en la lista de Proton.</string>
     <string name="add_app_flatpak_hint">Un ID de app de Flathub o su página en Flathub. Flatpak se configura primero si aún no lo está.</string>
     <string name="add_app_file">Archivo</string>
     <string name="add_app_no_file">Ningún archivo elegido</string>
@@ -1439,6 +1440,15 @@
     <string name="load_desktop_detail">Preparando el escritorio</string>
     <string name="load_opening">Abriendo</string>
     <string name="load_opening_detail">Esperando el primer fotograma</string>
+    <string name="ff_stalled">Sin imagen después de %1$d s. %2$s Si sigue así, cancela y toca Send logs to MaliBridge.</string>
+    <string name="ff_gpu_call">%1$s está atascado en el controlador de GPU del dispositivo (%2$s, %3$d s).</string>
+    <string name="ff_gpu_wait">%1$s está esperando a la GPU del dispositivo (%2$s, %3$d s).</string>
+    <string name="ff_gamescope">gamescope, que muestra Steam en la pantalla, no se está ejecutando.</string>
+    <string name="ff_xwayland">Xwayland, la pantalla en la que dibuja Steam, no se ha iniciado.</string>
+    <string name="ff_screen_refused">Las imágenes de Steam llegan, pero el controlador de GPU del dispositivo se niega a mostrarlas.</string>
+    <string name="ff_steam_process">Steam no se ha iniciado.</string>
+    <string name="ff_steam_ui">Steam se está ejecutando, pero su interfaz (steamwebhelper) no se ha iniciado.</string>
+    <string name="ff_steam_window">Steam se está ejecutando, pero aún no ha dibujado su ventana.</string>
     <string name="load_starting_steam">Iniciando Steam</string>
     <string name="load_ended">La sesión terminó</string>
     <string name="load_step">Paso %1$d de %2$d</string>
@@ -1485,7 +1495,8 @@
     <string name="proton_queued">Pendiente de una solicitud anterior</string>
     <string name="proton_not_installed">No instalada</string>
     <string name="proton_update_available">Actualización disponible → %1$s</string>
-    <string name="proton_remove_older">Quitar versiones antiguas de %1$s</string>
+    <string name="proton_needed_for">Necesario para %1$s → %2$s</string>
+    <string name="proton_remove_older">Quitar %1$s antiguos</string>
     <string name="proton_remove_older_body">Elimina %1$s. Los juegos configurados con estas versiones deberán cambiarse a otro Proton.</string>
     <string name="proton_remove_body">Los juegos configurados con esta versión deberán cambiarse a otro Proton.</string>
     <string name="proton_install_now">Instalar ahora</string>
@@ -2423,11 +2434,9 @@
     <string name="drivers_mali_bridge_auto">Aún no hay ningún controlador de código abierto que admita este Mali: el puente Mali está activado.</string>
     <string name="upd_block_non_adreno_test">Esta es la compilación de prueba para dispositivos sin Snapdragon: las compilaciones oficiales de aquí solo funcionan en Adreno, así que no se instalan sobre ella. Las nuevas compilaciones de prueba están en github.com/The412Banner/droiddeck-nonadreno-drivers.</string>
     <string name="session_killed_for_memory">La última sesión terminó porque Android cerró DroidDeck para liberar memoria, no por un fallo. Cierra otras aplicaciones o reduce los ajustes de texturas del juego y vuelve a intentarlo.</string>
-    <string name="drivers_route_venus">Mali (Venus)</string>
     <string name="drivers_route_bridge">el puente Mali</string>
     <string name="drivers_mali_no_pair_auto">Aún no hay ningún controlador de código abierto que admita este Mali: se usa %1$s, sobre el controlador propio del teléfono.</string>
     <string name="drivers_mali_unpublished_auto">%1$s aún no se ha publicado: se usa %2$s hasta que se publique.</string>
-    <string name="drivers_mali_old_vulkan_bridge">%1$s no está disponible y el controlador de este teléfono informa de Vulkan %2$s (Venus necesita 1.2): se usa el puente Mali.</string>
     <string name="drivers_mali_bridge_fallback">%1$s aún no se ha publicado: el puente Mali está activado hasta que se publique.</string>
     <string name="cmgr_powervr_dxvk_queued">En cola: %1$s (a la espera de otro controlador del entorno de ejecución)</string>
     <string name="cmgr_powervr_dxvk_managed">DXVK lo proporciona el entorno de ejecución PowerVR del sistema. Se pueden guardar otros paquetes de DXVK, pero no se aplican con este controlador.</string>
@@ -2673,6 +2682,9 @@
     <string name="epic_client_checking">Comprobando la versión más reciente…</string>
     <string name="epic_client_unpacking">Descomprimiendo…</string>
     <string name="epic_client_unreachable">El servidor de descargas no respondió</string>
+    <string name="epic_client_not_offered">Epic no ofrece ahora mismo su launcher para Linux para descargar</string>
+    <string name="epic_launch_signed_out">%1$s necesita tu inicio de sesión de Epic. Inicia sesión en Epic Games en la página Tiendas y vuelve a iniciar el juego.</string>
+    <string name="epic_launch_no_code">No se pudo obtener tu inicio de sesión de Epic para %1$s. Revisa la conexión a internet y vuelve a iniciar el juego.</string>
     <string name="epic_client_needs_fex">Epic Games Launcher necesita FEX, que descarga Steam. Vuelve a abrir el launcher cuando Steam se haya iniciado.</string>
     <string name="epic_client_download_failed">La descarga falló: %1$s</string>
     <string name="epic_client_unpack_failed">No se pudo descomprimir el launcher: %1$s</string>
@@ -2975,9 +2987,6 @@
     <string name="gog_achievements_enable_store">Activa los logros de GOG en los ajustes de tiendas</string>
     <string name="gog_achievements_unavailable">Logros no disponibles; revisa los registros de la sesión</string>
     <string name="achievement_unlocked">Logro desbloqueado</string>
-    <string name="setup_gpu_venus_off">Mali (Venus): desactivado</string>
-    <string name="setup_gpu_venus_on">Mali (Venus): activado</string>
-    <string name="setup_gpu_venus_host_too_old">El controlador de %1$s informa de Vulkan %2$s. Mali (Venus) necesita Vulkan 1.2 o posterior (gamescope no se inicia en versiones anteriores), así que las sesiones omiten Venus y usan en su lugar el par de controladores PanVK.</string>
     <string name="touch_paste">Pegar</string>
     <string name="touch_left_stick">Stick izquierdo</string>
     <string name="touch_right_stick">Stick derecho</string>
@@ -3925,10 +3934,12 @@
     <string name="integration_wifi_denied">Ubicación denegada · permítela en Información de la aplicación</string>
     <string name="integration_brightness_hint">El control deslizante de Steam ajusta el brillo de la pantalla</string>
     <string name="integration_home_hint">Inicio abre el menú de Steam en una sesión</string>
+    <string name="integration_brightness_needed">Activa Brillo en Configuración → Integración con Steam</string>
     <string name="integration_shortcuts_hint">Alt+Tab, la tecla Win y el botón Inicio se quedan en la sesión</string>
     <string name="integration_shortcuts_maybe_restricted">¿Aparece en gris en Android? Información de la aplicación → ⋮ → Permitir ajustes restringidos</string>
     <string name="integration_shortcuts_restricted">Bloqueado por Android · Información de la aplicación → ⋮ → Permitir ajustes restringidos</string>
-    <string name="integration_brightness_needed">Activa Brillo en Configuración → Integración con Steam</string>
+    <string name="integration_shortcuts_service">Teclas del sistema de DroidDeck</string>
+    <string name="integration_shortcuts_service_description">Mantiene Alt+Tab, la tecla Win y el botón Inicio en una sesión activa de DroidDeck en lugar de Android.</string>
     <string name="setup_gpu_bridge_off">Puente Mali: desactivado</string>
     <string name="setup_gpu_bridge_unusable">%1$s no puede usar el puente Mali (necesita una GPU Mali sin ruta de controlador del sistema), así que este interruptor no tiene efecto aquí.</string>
     <string name="setup_gpu_bridge_on">Puente Mali: activado</string>
@@ -4042,6 +4053,7 @@
     <string name="gog_repair_action">Reparar archivos</string>
     <string name="gog_refresh_action">Renovar la instalación</string>
     <string name="gog_select_patch">Seleccionar</string>
+    <string name="rail_library">MaliBridge</string>
     <string name="stores_gamejolt_not_owned">No está en tu biblioteca de Game Jolt</string>
     <string name="stores_gamejolt_no_build">No hay descarga para Windows de este juego</string>
     <string name="stores_gamejolt_no_exe">No se ha encontrado un juego de Windows en la descarga</string>
@@ -4092,6 +4104,8 @@
     <string name="input_layout_import_failed">No se ha podido importar esta disposición</string>
     <string name="epic_third_party_managed">Se instala mediante %1$s</string>
     <string name="theme_white_red">Nieve escarlata</string>
+    <string name="game_start_cue">El juego aún se está iniciando. Algunos juegos tardan un minuto en mostrar la primera imagen.</string>
+    
     <string name="theme_white_red_detail">Superficies blancas con acentos rojos.</string>
     <string name="rail_soundtracks">Bandas sonoras</string>
     <string name="rail_music">Música</string>
@@ -4191,6 +4205,18 @@
     <string name="theme_custom_warning">Advertencia</string>
     <string name="hud_only_during_game">Mostrar el HUD solo durante una partida</string>
     <string name="hud_only_during_game_hint">Ocultar el HUD cuando no se detecten fotogramas del juego.</string>
+    <!-- restored from MaliBridge side (upstream #2853 removed the manual memory controls; PerformanceDialog still uses them) -->
+    <string name="perf_memory">Memoria</string>
+    <string name="perf_cap_auto">Predeterminado del controlador</string>
+    <string name="perf_zram_client">Comprimir Steam mientras se ejecuta un juego</string>
+    <string name="perf_zram_client_hint">20 s después de que empiece un juego, el cliente de Steam se comprime en zRAM para dejarle más memoria al juego, y se vuelve a leer cuando el juego se cierra. Desactívalo si la sesión se cierra poco después de iniciar los juegos. Un límite de RAM definido arriba sigue comprimiendo Steam cuando la sesión lo supera.</string>
+    <string name="perf_ram_cap">Límite de RAM</string>
+    <string name="perf_ram_cap_hint">Se aplica mientras se ejecuta el cliente de Steam, en modo Steam o desde el escritorio. Cuando la sesión usa más de esto, Steam y luego los demás procesos compatibles de la sesión se comprimen en zRAM. Es un límite flexible: no se cierra nada, pero los juegos pueden tener tirones mientras se recuperan las páginas.</string>
+    <string name="perf_ram_cap_unavailable">Requiere swap de zRAM, y este dispositivo no lo tiene.</string>
+    <string name="perf_vram_cap">Límite de VRAM</string>
+    <string name="perf_vram_cap_hint">Informa a los juegos Direct3D 9 a 12 de este presupuesto de memoria de vídeo para reducir su uso. Los juegos pueden superarlo; no añade paginación de GPU ni garantiza evitar fallos por falta de memoria. Se aplica en la próxima sesión.</string>
+    <string name="perf_gpuclock_hint">Solo Adreno. Menos tirones, más consumo de batería y calor.</string>
+    <string name="drawer_second_screen_mode">Modo</string>
     <string name="steam_store_close_steam">Cierra Steam primero</string>
     <string name="steam_store_session_wait">Pausa primero la descarga de Steam</string>
     <string name="steam_store_linux_build">Este juego instala su versión para Linux. Instálalo desde Steam.</string>

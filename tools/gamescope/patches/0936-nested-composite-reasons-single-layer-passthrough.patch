@@ -1,0 +1,209 @@
+diff --git a/src/Backends/WaylandBackend.cpp b/src/Backends/WaylandBackend.cpp
+index e9d2923..f1d256a 100644
+--- a/src/Backends/WaylandBackend.cpp
++++ b/src/Backends/WaylandBackend.cpp
+@@ -12,8 +12,10 @@
+ #include "Utils/TempFiles.h"
+ #include "Utils/CursorRouting.h"
+ #include "Utils/WaylandScaling.h"
++#include "Utils/NestedComposite.h"
+ #include "droiddeck_frame_trace.hpp"
+ 
++#include <cstdio>
+ #include <cstring>
+ #include <unordered_map>
+ #include <unordered_set>
+@@ -52,6 +54,8 @@ extern bool g_bBorderlessOutputWindow;
+ extern gamescope::ConVar<bool> cv_adaptive_sync;
+ 
+ extern gamescope::ConVar<bool> cv_composite_force;
++gamescope::ConVar<bool> cv_composite_force_single_passthrough{ "composite_force_single_passthrough", false,
++    "composite_force spares a frame that is one opaque full-output layer: it goes to the host as one plane (DroidDeck: DROIDDECK_GAMESCOPE_PASSTHROUGH=1)" };
+ extern bool g_bColorSliderInUse;
+ extern bool fadingOut;
+ extern std::string g_reshade_effect;
+@@ -1103,6 +1107,49 @@ namespace gamescope
+         }
+     }
+ 
++    // The 10 s "nested present" line: how many frames went to the host composited (and why) and how many as
++    // planes, so a device log shows which path a scene takes (e.g. the Steam menu on the Mali bridge).
++    static void CountNestedPresent( uint32_t uReasons, bool bSpared, int nPlanes )
++    {
++        static uint64_t s_ulWindowStart = 0;
++        static uint64_t s_ulComposited = 0, s_ulDirect = 0, s_ulSpared = 0;
++        static uint64_t s_ulReason[ gamescope::NestedComposite_Count ] = {};
++        static uint64_t s_ulPlanes[ 4 ] = {}; // 1, 2, 3, 4+
++        const uint64_t ulNow = get_time_in_nanos();
++        if ( !s_ulWindowStart )
++            s_ulWindowStart = ulNow;
++        if ( uReasons )
++        {
++            s_ulComposited++;
++            for ( uint32_t i = 0; i < gamescope::NestedComposite_Count; i++ )
++                if ( uReasons & ( 1u << i ) )
++                    s_ulReason[ i ]++;
++        }
++        else
++        {
++            s_ulDirect++;
++            s_ulPlanes[ nPlanes <= 1 ? 0 : nPlanes >= 4 ? 3 : nPlanes - 1 ]++;
++        }
++        if ( bSpared )
++            s_ulSpared++;
++        if ( ulNow - s_ulWindowStart < 10'000'000'000ul )
++            return;
++        char szWhy[ 256 ] = "";
++        size_t uLen = 0;
++        for ( uint32_t i = 0; i < gamescope::NestedComposite_Count && uLen < sizeof( szWhy ) - 32; i++ )
++            if ( s_ulReason[ i ] )
++                uLen += snprintf( szWhy + uLen, sizeof( szWhy ) - uLen, "%s%s %lu", uLen ? ", " : "",
++                                  gamescope::NestedCompositeReasonName( 1u << i ), (unsigned long)s_ulReason[ i ] );
++        xdg_log.infof( "nested present, last 10 s: %lu composited%s%s%s, %lu as planes (1 layer %lu, 2 %lu, 3 %lu, 4+ %lu), %lu spared by composite_force_single_passthrough",
++                       (unsigned long)s_ulComposited, uLen ? " (" : "", szWhy, uLen ? ")" : "", (unsigned long)s_ulDirect,
++                       (unsigned long)s_ulPlanes[ 0 ], (unsigned long)s_ulPlanes[ 1 ], (unsigned long)s_ulPlanes[ 2 ], (unsigned long)s_ulPlanes[ 3 ],
++                       (unsigned long)s_ulSpared );
++        s_ulWindowStart = ulNow;
++        s_ulComposited = s_ulDirect = s_ulSpared = 0;
++        for ( uint64_t &n : s_ulReason ) n = 0;
++        for ( uint64_t &n : s_ulPlanes ) n = 0;
++    }
++
+     int CWaylandConnector::Present( const FrameInfo_t *pFrameInfo, bool bAsync )
+     {
+         droiddeck::frame_trace::Record( droiddeck::frame_trace::Event::OutputPresent );
+@@ -1125,24 +1172,41 @@ namespace gamescope
+             bool bNeedsCompositeFromFilter = ( eLayer0Filter == GamescopeUpscaleFilter::NEAREST ||
+                                                eLayer0Filter == GamescopeUpscaleFilter::PIXEL ) && !bLayer0ScreenSize;
+ 
+-            bNeedsFullComposite |= cv_composite_force;
+-            bNeedsFullComposite |= cv_wayland_overlay_planes >= 0 && pFrameInfo->layers.count() > 1 + cv_wayland_overlay_planes;
+-            bNeedsFullComposite |= pFrameInfo->useFSRLayer0;
+-            bNeedsFullComposite |= pFrameInfo->useNISLayer0;
+-            bNeedsFullComposite |= pFrameInfo->useSGSRLayer0;
+-            bNeedsFullComposite |= pFrameInfo->blurLayer0;
+-            bNeedsFullComposite |= bNeedsCompositeFromFilter;
+-            bNeedsFullComposite |= g_bColorSliderInUse;
+-            bNeedsFullComposite |= pFrameInfo->bFadingOut;
+-            bNeedsFullComposite |= !g_reshade_effect.empty();
++            using namespace gamescope;
++            uint32_t uReasons = 0;
++            if ( cv_composite_force ) uReasons |= NestedComposite_Force;
++            if ( pFrameInfo->useFSRLayer0 || pFrameInfo->useNISLayer0 || pFrameInfo->useSGSRLayer0 ) uReasons |= NestedComposite_Upscaler;
++            if ( pFrameInfo->blurLayer0 ) uReasons |= NestedComposite_Blur;
++            if ( bNeedsCompositeFromFilter ) uReasons |= NestedComposite_Filter;
++            if ( g_bColorSliderInUse ) uReasons |= NestedComposite_ColorSlider;
++            if ( pFrameInfo->bFadingOut ) uReasons |= NestedComposite_Fade;
++            if ( !g_reshade_effect.empty() ) uReasons |= NestedComposite_Reshade;
++
++            if ( cv_wayland_overlay_planes >= 0 && pFrameInfo->layers.count() > 1 + cv_wayland_overlay_planes )
++                uReasons |= NestedComposite_OverlayLimit;
+ 
+-            if ( g_bOutputHDREnabled )
+-                bNeedsFullComposite |= g_bHDRItmEnable;
++            if ( g_bOutputHDREnabled && g_bHDRItmEnable )
++                uReasons |= NestedComposite_Hdr;
+ 
+-            if ( !m_pBackend->SupportsColorManagement() )
+-                bNeedsFullComposite |= ColorspaceIsHDR( pFrameInfo->layers.get( 0 ).colorspace );
++            if ( !m_pBackend->SupportsColorManagement() && ColorspaceIsHDR( pFrameInfo->layers.get( 0 ).colorspace ) )
++                uReasons |= NestedComposite_Hdr;
+ 
+-            bNeedsFullComposite |= !!(g_uCompositeDebug & CompositeDebugFlag::Heatmap);
++            if ( g_uCompositeDebug & CompositeDebugFlag::Heatmap )
++                uReasons |= NestedComposite_Heatmap;
++
++            NestedFrameShape shape;
++            shape.nLayers = pFrameInfo->layers.count();
++            if ( shape.nLayers >= 1 )
++            {
++                shape.bLayer0FullScreen = pFrameInfo->layers.get( 0 ).isScreenSize() &&
++                                          close_enough( pFrameInfo->layers.get( 0 ).offset.x, 0.0f ) &&
++                                          close_enough( pFrameInfo->layers.get( 0 ).offset.y, 0.0f );
++                shape.bLayer0Opaque = !pFrameInfo->layers.get( 0 ).hasAlpha();
++            }
++            const uint32_t uWanted = uReasons;
++            uReasons = NestedCompositeReasons( uReasons, shape, cv_composite_force_single_passthrough );
++            bNeedsFullComposite = uReasons != 0;
++            CountNestedPresent( uReasons, uWanted != uReasons, bNeedsFullComposite ? 1 : shape.nLayers );
+ 
+             if ( !bNeedsFullComposite )
+             {
+diff --git a/src/Utils/NestedComposite.h b/src/Utils/NestedComposite.h
+new file mode 100644
+index 0000000..dbab851
+--- /dev/null
++++ b/src/Utils/NestedComposite.h
+@@ -0,0 +1,72 @@
++#pragma once
++
++// Why the nested (Wayland backend) present composites a frame instead of handing its layers to the host
++// compositor as planes (subsurfaces). One bit per reason, so the backend can count them (the 10 s
++// "nested present" line) and the DroidDeck pass-through switch can drop exactly one of them.
++//
++// composite_force_single_passthrough (off by default; DroidDeck's session sets it only when asked,
++// DROIDDECK_GAMESCOPE_PASSTHROUGH=1): composite_force no longer composites a frame that is a single
++// opaque layer covering the whole output at its origin. Such a frame goes to the host as one plane with
++// no backing plane under it, the same buffer the composite would have copied. Any other frame (two or
++// more layers, a layer with alpha, a smaller or moved one) is still composited, and every other reason
++// (an upscaler, blur, a fade, the colour slider, HDR, reshade, the heatmap, the overlay plane limit) still composites too.
++
++#include <cstdint>
++
++namespace gamescope
++{
++    enum NestedCompositeReason : uint32_t
++    {
++        NestedComposite_Force       = 1u << 0, // composite_force (DroidDeck: the Mali bridge's menus, BL_VKBRIDGE_COMPOSITE)
++        NestedComposite_Upscaler    = 1u << 1, // FSR, NIS or SGSR on layer 0
++        NestedComposite_Blur        = 1u << 2,
++        NestedComposite_Filter      = 1u << 3, // a NEAREST or PIXEL filter on a scaled layer 0
++        NestedComposite_ColorSlider = 1u << 4,
++        NestedComposite_Fade        = 1u << 5,
++        NestedComposite_Reshade     = 1u << 6,
++        NestedComposite_Hdr         = 1u << 7, // HDR ITM, or an HDR layer 0 without host colour management
++        NestedComposite_Heatmap     = 1u << 8,
++        NestedComposite_OverlayLimit = 1u << 9, // more layers than wayland_overlay_planes allows as planes
++        NestedComposite_Count       = 10,
++    };
++
++    inline const char *NestedCompositeReasonName( uint32_t uBit )
++    {
++        switch ( uBit )
++        {
++            case NestedComposite_Force:       return "force";
++            case NestedComposite_Upscaler:    return "upscaler";
++            case NestedComposite_Blur:        return "blur";
++            case NestedComposite_Filter:      return "filter";
++            case NestedComposite_ColorSlider: return "color slider";
++            case NestedComposite_Fade:        return "fade";
++            case NestedComposite_Reshade:     return "reshade";
++            case NestedComposite_Hdr:         return "hdr";
++            case NestedComposite_Heatmap:     return "heatmap";
++            case NestedComposite_OverlayLimit: return "overlay limit";
++            default:                          return "?";
++        }
++    }
++
++    struct NestedFrameShape
++    {
++        int nLayers = 0;
++        bool bLayer0FullScreen = false; // scale 1 (screen size) and offset 0, 0
++        bool bLayer0Opaque = false;
++    };
++
++    // One opaque full-output layer: the host needs no backing plane and gets exactly what a composite would make.
++    inline bool NestedFrameIsSingleOpaqueLayer( const NestedFrameShape &shape )
++    {
++        return shape.nLayers == 1 && shape.bLayer0FullScreen && shape.bLayer0Opaque;
++    }
++
++    // The reasons that still apply: composite_force is dropped for a single opaque full-output layer when
++    // the pass-through switch is on; nothing else changes.
++    inline uint32_t NestedCompositeReasons( uint32_t uReasons, const NestedFrameShape &shape, bool bSingleLayerPassthrough )
++    {
++        if ( bSingleLayerPassthrough && ( uReasons & NestedComposite_Force ) && NestedFrameIsSingleOpaqueLayer( shape ) )
++            uReasons &= ~uint32_t( NestedComposite_Force );
++        return uReasons;
++    }
++}

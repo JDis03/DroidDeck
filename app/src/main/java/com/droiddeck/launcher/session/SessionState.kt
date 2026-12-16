@@ -43,6 +43,10 @@ object SessionState {
     @Volatile
     var stopRequested = false
 
+    /** A Stop is waiting for the running game to close itself first (GameCloseStop). */
+    @Volatile
+    var closingGame = false
+
     val startLock = Any()
 
     @Volatile
@@ -150,6 +154,11 @@ object SessionState {
 
     @Volatile
     var outputSize: Pair<Int, Int> = Pair(1920, 1080)
+
+    /** The display mode the running game was refused on a smaller screen before (DisplayModeFloor), or null: the output is
+     *  lifted to hold it while that game runs (DisplayFloorWatch). */
+    @Volatile
+    var displayFloor: Pair<Int, Int>? = null
 
     @Volatile
     var followScales: Pair<Float?, Float?> = null to null

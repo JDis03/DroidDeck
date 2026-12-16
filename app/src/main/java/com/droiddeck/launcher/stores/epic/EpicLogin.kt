@@ -26,12 +26,15 @@ internal class EpicLogin internal constructor(
         val code = EpicNative.call("auth.codeFromPage", JSONObject().put("text", url))?.optString("code", "").orEmpty()
         if (code.isEmpty()) {
             Log.w(TAG, "the redirect page carried no authorization code")
+            activity.failureReason = "no authorization code in the redirect page"
             return activity.getString(R.string.stores_login_error_verification)
         }
         val answer = EpicNative.call("auth.signIn", JSONObject().put("code", code))
         val tokens = answer?.let(EpicCredentialStore.TokenResult::from)
         if (tokens == null) {
-            Log.w(TAG, "code exchange failed: ${answer?.optString("error").orEmpty().ifEmpty { "no answer" }}")
+            val why = answer?.optString("error").orEmpty().ifEmpty { "no answer" }
+            Log.w(TAG, "code exchange failed: $why")
+            activity.failureReason = "code exchange failed (${com.droiddeck.launcher.stores.SignInLog.reason(why)})"
             return activity.getString(R.string.stores_login_error_generic)
         }
         return try {
@@ -39,6 +42,7 @@ internal class EpicLogin internal constructor(
             null
         } catch (e: Exception) {
             Log.w(TAG, "saving the sign-in failed: ${e.javaClass.simpleName}")
+            activity.failureReason = "saving the sign-in failed (${e.javaClass.simpleName})"
             activity.getString(R.string.stores_login_error_generic)
         }
     }

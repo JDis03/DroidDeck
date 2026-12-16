@@ -1,5 +1,6 @@
 package com.droiddeck.launcher.storage
 
+import com.droiddeck.launcher.files.guestFiles
 import android.content.Context
 import android.os.StatFs
 import android.system.Os
@@ -12,6 +13,7 @@ import com.droiddeck.launcher.session.ComponentsManager
 import com.droiddeck.launcher.session.SecondaryLibrary
 import com.droiddeck.launcher.session.SessionPaths
 import com.droiddeck.launcher.session.SessionPrefs
+import com.droiddeck.launcher.files.GuestFiles
 import java.io.File
 
 enum class Bucket { GAMES, GAME_DATA, TOOLS, COMPONENTS, STORES, DESKTOP, SYSTEM, DROIDDECK }
@@ -19,7 +21,8 @@ enum class Bucket { GAMES, GAME_DATA, TOOLS, COMPONENTS, STORES, DESKTOP, SYSTEM
 class GameUsage(
     val appId: Int, val name: String, val art: File?, val library: String, val internal: Boolean, val lastPlayed: Long,
     val game: Long, val prefix: Long, val shaders: Long, val workshop: Long, val shaderDirs: List<File>,
-    val x64: Boolean = false, val prefixDir: File? = null,
+    val x64: Boolean = false, val prefixDir: File? = null, val shaderSplit: ShaderSplit? = null,
+    val pipelineFiles: List<File> = emptyList(), val pipelineBytes: Long = 0,
 ) {
     val data: Long get() = prefix + shaders + workshop
     val total: Long get() = game + data
@@ -73,8 +76,14 @@ class StorageReport(
     val storeGames: List<StoreGameUsage> = emptyList(),
     val systemCaches: List<SystemCacheUsage> = emptyList(),
     val checkouts: List<CheckoutUsage> = emptyList(),
+    /** What prefix sharing saves now: linked rows' sizes minus the store (PrefixSharing.savedBytes). */
+    val prefixSharingSaved: Long = 0,
+    /** Entries whose names are not text (no java.io File can name them), as the scan found them: counted in the sizes by their bytes path. */
+    val unreadableNames: Int = 0,
 ) {
     val systemCacheBytes: Long get() = systemCaches.sumOf { it.bytes }
+    /** What the one-tap clean-ups may remove: Proton logs go only through their own Clear button. */
+    val systemCacheBulkBytes: Long get() = systemCaches.filter { it.kind != SystemCache.PROTON_LOGS }.sumOf { it.bytes }
     val otherPrefixes: Long get() = kept.sumOf { it.bytes }
     val droiddeck: Long get() = buckets.values.sum()
     val installedShaders: Long get() = games.sumOf { it.shaders }
@@ -88,15 +97,40 @@ object StorageScan {
     private class Walker {
         private val seen = HashSet<Long>()
         val known = HashMap<String, Long>()
+        /** Entries whose names are not text, by their bytes path (each once however often a tree is measured). */
+        val unnamed = HashSet<java.nio.file.Path>()
+
+        private class Stat(val dir: Boolean, val nlink: Long, val ino: Long, val dev: Long, val bytes: Long)
+
+        /**
+         * lstat through android.system.Os; where that is not there (host unit tests: it throws, or Robolectric gives a StructStat with inode 0 and no blocks,
+         * which no real file has), nio's unix view with the size in 4 KiB blocks.
+         */
+        private fun lstat(file: File): Stat? = try {
+            Os.lstat(file.path).takeIf { it.st_ino != 0L }!!.let { Stat(OsConstants.S_ISDIR(it.st_mode), it.st_nlink, it.st_ino, it.st_dev, it.st_blocks * 512) }
+        } catch (e: Throwable) {
+            runCatching {
+                val a = java.nio.file.Files.readAttributes(file.toPath(), "unix:mode,nlink,ino,dev,size", java.nio.file.LinkOption.NOFOLLOW_LINKS)
+                val mode = (a["mode"] as Number).toInt()
+                val dir = mode and 0xF000 == 0x4000
+                val link = mode and 0xF000 == 0xA000
+                val size = (a["size"] as Number).toLong()
+                Stat(dir, (a["nlink"] as Number).toLong(), (a["ino"] as Number).toLong(), (a["dev"] as Number).toLong(),
+                    if (link) 0 else (size + 4095) / 4096 * 4096)
+            }.getOrNull()
+        }
 
         fun size(file: File): Long {
             known[file.path]?.let { return it }
-            val st = try { Os.lstat(file.path) } catch (e: Exception) { return 0 }
-            if (st.st_nlink > 1 && !OsConstants.S_ISDIR(st.st_mode)) {
-                if (!seen.add(st.st_ino xor (st.st_dev shl 40))) return 0
+            val st = lstat(file) ?: return 0
+            if (st.nlink > 1 && !st.dir) {
+                if (!seen.add(st.ino xor (st.dev shl 40))) return 0
             }
-            var total = st.st_blocks * 512
-            if (OsConstants.S_ISDIR(st.st_mode)) file.list()?.forEach { total += size(File(file, it)) }
+            var total = st.bytes
+            if (st.dir) GuestFiles.list(file)?.let { l ->
+                for (child in l.files) total += if (child.name.any { it.isSurrogate() }) GuestFiles.diskBytes(child.toPath(), seen, unnamed) else size(child)
+                for (p in l.unnamed) total += GuestFiles.diskBytes(p, seen, unnamed)
+            }
             return total
         }
 
@@ -158,9 +192,10 @@ object StorageScan {
         val uses = listOfNotNull(armUse, x64Use)
         fun gamesOn(tool: String) = uses.sumOf { it.games(tool) }
 
-        val libraryDataRoots = File(files, "steam-libraries").listFiles().orEmpty().filter { it.isDirectory }
+        val libraryDataRoots = File(files, "steam-libraries").guestFiles().orEmpty().filter { it.isDirectory }
         val tools = LinkedHashMap<String, ToolUsage>()
         val games = ArrayList<GameUsage>()
+        val pipelineDir = File(files, "vkbridge-pipelines")
         val countedShaders = HashSet<String>()
         for (lib in libs) {
             for (m in lib.manifests.orEmpty()) {
@@ -206,18 +241,22 @@ object StorageScan {
                 val prefix = prefixDir?.let { walker.measure(it) } ?: 0
                 val shaderDirs = ((listOf(lib) + libs.filter { it !== lib && it.x64 == lib.x64 }).map { it.data } + libraryDataRoots)
                     .map { File(it, "steamapps/shadercache/${m.appId}") }.filter { it.isDirectory }.distinctBy { canonical(it) }
-                val shaders = shaderDirs.filter { countedShaders.add(canonical(it)) }.sumOf { walker.measure(it) }
+                val countedDirs = shaderDirs.filter { countedShaders.add(canonical(it)) }
+                val shaders = countedDirs.sumOf { walker.measure(it) }
+                val split = countedDirs.fold(ShaderSplit()) { acc, d -> acc + runCatching { ShaderParts.split(d) }.getOrDefault(ShaderSplit()) }
                 val workshop = File(lib.root, "steamapps/workshop/content/${m.appId}").takeIf { it.isDirectory }?.let { walker.measure(it) } ?: 0
+                val pipelines = ShaderParts.pipelineFiles(pipelineDir, m.appId)
+                val pipelineBytes = pipelines.sumOf { walker.measure(it) }
                 val known = art[lib.x64]?.get(m.appId)
                 games.add(GameUsage(
                     m.appId, known?.name ?: m.name, known?.art, lib.label, lib.internal, m.lastPlayed,
-                    gameBytes, prefix, shaders, workshop, shaderDirs, lib.x64, prefixDir,
+                    gameBytes, prefix, shaders, workshop, shaderDirs, lib.x64, prefixDir, split, pipelines, pipelineBytes,
                 ))
             }
         }
 
         phase("manifests and games")
-        File(steamRoot, "compatibilitytools.d").listFiles()?.sortedBy { it.name }?.forEach { dir ->
+        File(steamRoot, "compatibilitytools.d").guestFiles()?.sortedBy { it.name }?.forEach { dir ->
             if (!dir.isDirectory) return@forEach
             val bytes = walker.measure(dir)
             if (dir.name.startsWith(".") || dir.name.startsWith("droiddeck-") || dir.name.startsWith("bannerlator-") ||
@@ -241,9 +280,9 @@ object StorageScan {
         for (lib in libs) {
             if (!everyLibraryRead) break
             val everyId = clientIds[lib.x64].orEmpty()
-            val prefixes = File(lib.data, "steamapps/compatdata").listFiles().orEmpty()
+            val prefixes = File(lib.data, "steamapps/compatdata").guestFiles().orEmpty()
                 .mapNotNull { f -> SteamStorage.leftoverId(f.name)?.takeIf { it !in everyId && f.isDirectory }?.let { it to f } }.toMap()
-            val caches = File(lib.data, "steamapps/shadercache").listFiles().orEmpty()
+            val caches = File(lib.data, "steamapps/shadercache").guestFiles().orEmpty()
                 .mapNotNull { f -> SteamStorage.leftoverId(f.name)?.takeIf { it !in everyId && f.isDirectory }?.let { it to f } }.toMap()
             for (id in (prefixes.keys + caches.keys).sorted()) {
                 val prefix = prefixes[id]
@@ -266,7 +305,7 @@ object StorageScan {
         phase("logs")
         val flatpakDir = File(rootfs, "root/.local/share/flatpak")
         val flatpakNames = runCatching { FlatpakManager.installedApps(context) }.getOrDefault(emptyList()).associate { it.id to it.name }
-        val flatpakApps = File(flatpakDir, "app").listFiles().orEmpty().filter { it.isDirectory }.map { dir ->
+        val flatpakApps = File(flatpakDir, "app").guestFiles().orEmpty().filter { it.isDirectory }.map { dir ->
             FlatpakUsage(dir.name, flatpakNames[dir.name] ?: dir.name.substringAfterLast('.'), walker.measure(dir))
         }.sortedByDescending { it.bytes }
         val flatpakRuntimes = File(flatpakDir, "runtime").takeIf { it.isDirectory }?.let { walker.measure(it) } ?: 0
@@ -303,8 +342,8 @@ object StorageScan {
         phase("added games and shortcuts")
         val kept = ArrayList<KeptPrefix>()
         for (lib in libs) {
-            val dirs = File(lib.data, "steamapps/compatdata").listFiles().orEmpty().filter { it.isDirectory && SteamStorage.leftoverId(it.name) == null }
-            val caches = File(lib.data, "steamapps/shadercache").listFiles().orEmpty()
+            val dirs = File(lib.data, "steamapps/compatdata").guestFiles().orEmpty().filter { it.isDirectory && SteamStorage.leftoverId(it.name) == null }
+            val caches = File(lib.data, "steamapps/shadercache").guestFiles().orEmpty()
                 .mapNotNull { f -> SteamStorage.shortcutId(f.name)?.takeIf { f.isDirectory }?.let { it to f } }.toMap()
             for (dir in dirs) {
                 val bytes = walker.measure(dir)
@@ -345,7 +384,7 @@ object StorageScan {
         phase("store games")
         val clientRoots = listOfNotNull(steamRoot, x64Root)
         val apps = clientRoots.map { File(it, "steamapps") }
-        val privateRoots = File(files, "steam-libraries").listFiles().orEmpty().filter { it.isDirectory }
+        val privateRoots = File(files, "steam-libraries").guestFiles().orEmpty().filter { it.isDirectory }
         fun m(file: File): Long = if (file.exists()) walker.measure(file) else 0
         fun inApps(name: String): Long = apps.sumOf { m(File(it, name)) }
         val toolDirs = tools.values.flatMap { it.dirs }.distinctBy { it.path }
@@ -370,8 +409,13 @@ object StorageScan {
         val componentBytes = m(componentsDir)
         val droiddeck = m(files) + m(context.cacheDir) - rootfsBytes - privateBytes - componentBytes +
             (privateBytes - toolsPrivate - privatePrefixes - privateShaders)
+        val prefixSharingSaved = runCatching {
+            PrefixSharing.savedBytes(rootfs, libs.flatMap { listOf(File(it.data, "steamapps/compatdata"), File(it.root, "steamapps/compatdata")) })
+        }.getOrDefault(0L)
         phase("totals")
         Log.i("StorageScan", "scan ms: " + phases.joinToString(", "))
+        if (walker.unnamed.isNotEmpty()) Log.w("StorageScan", "${walker.unnamed.size} entries have names that are not text (counted by their bytes), " +
+            "in: " + walker.unnamed.mapNotNull { it.parent?.toString() }.distinct().take(5).joinToString())
         val stat = StatFs(files.path)
         return StorageReport(
             System.currentTimeMillis(), stat.totalBytes, stat.availableBytes,
@@ -388,6 +432,7 @@ object StorageScan {
             prefixes, shaders, workshop, flatpak,
             games.sortedByDescending { it.total }, tools.values.toList(), leftovers, logs, logBytes,
             components, flatpakApps, flatpakRuntimes, kept, everyLibraryRead, storeGames, systemCaches, checkouts,
+            prefixSharingSaved, walker.unnamed.size,
         )
     }
 }

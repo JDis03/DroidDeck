@@ -247,11 +247,18 @@ class LinuxNetworkLinkComponent(
         }
     }
 
+    /**
+     * DNS servers of every connected Wi-Fi or Ethernet network (and their default gateways, apart), for
+     * when the active network lists none that work: on networks where the public resolvers are blocked
+     * or slow, Steam's downloads then still resolve. Nothing while a VPN is the active network, so a
+     * lookup never goes around the VPN.
+     */
     private fun localDnsServers(): Pair<List<String>, List<String>> {
         val active = connectivity.activeNetwork?.let { connectivity.getNetworkCapabilities(it) }
         if (active?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true) return Pair(emptyList(), emptyList())
         val servers = LinkedHashSet<String>()
         val gateways = LinkedHashSet<String>()
+        @Suppress("DEPRECATION")
         for (network in connectivity.allNetworks) {
             val capabilities = connectivity.getNetworkCapabilities(network) ?: continue
             if (!capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) continue
@@ -266,8 +273,7 @@ class LinuxNetworkLinkComponent(
                 it.isDefaultRoute && (it.gateway as? Inet4Address)?.let { g -> !g.isLoopbackAddress && !g.isAnyLocalAddress } == true
             }?.gateway?.hostAddress?.substringBefore('%')?.let { gateways.add(it) }
         }
-        val order = compareBy<String>({ if (it.contains(':')) 1 else 0 })
-        return Pair(servers.sortedWith(order), gateways.sortedWith(order))
+        return Pair(ipv4First(servers), ipv4First(gateways))
     }
 
     /**
@@ -291,8 +297,10 @@ class LinuxNetworkLinkComponent(
             .filter { !it.isLinkLocalAddress && !it.isLoopbackAddress && !it.isAnyLocalAddress }
             .sortedBy { if (it is Inet4Address) 0 else 1 }
             .mapNotNull { it.hostAddress?.substringBefore('%') }
-        val (discovered, gateways) = localDnsServers()
-        val servers = (own + discovered + listOf("8.8.8.8", "1.1.1.1", "2001:4860:4860::8888") + gateways).distinct().take(6)
+        val (discovered, gateways) = runCatching { localDnsServers() }
+            .onFailure { Log.w(TAG, "Could not list the other networks' DNS servers", it) }
+            .getOrDefault(Pair(emptyList(), emptyList()))
+        val servers = resolverOrder(own, discovered, gateways)
         val text = buildString {
             append("# Written by the app from the device's active network; edits are overwritten.\n")
             for (server in servers) append("nameserver $server\n")
@@ -303,7 +311,8 @@ class LinuxNetworkLinkComponent(
             replace(File(etc, "resolv.conf"), text)
             val hosts = File(etc, "hosts")
             val existing = if (hosts.isFile) hosts.readText() else null
-            val wanted = hostsText(existing)
+            val refuseUnity = unityHostsRefused(com.droiddeck.launcher.gpu.GpuInfo.systemProperty("debug.droiddeck.unity_hosts"))
+            val wanted = hostsText(existing, refuseUnity)
             if (wanted != existing) replace(hosts, wanted)
             Log.i(TAG, "resolver: " + servers.joinToString(" "))
         } catch (e: IOException) {
@@ -338,42 +347,59 @@ class LinuxNetworkLinkComponent(
     companion object {
         private val WRITES = Any()
 
-        private const val HOSTS_BLOCK_START = "# DroidDeck: Unity telemetry is refused (start)"
-        private const val HOSTS_BLOCK_END = "# DroidDeck: Unity telemetry is refused (end)"
+        internal const val HOSTS_BLOCK_START = "# DroidDeck: Unity telemetry is refused (start)"
+        internal const val HOSTS_BLOCK_END = "# DroidDeck: Unity telemetry is refused (end)"
 
-        // Unity 5's player seeds its bundled OpenSSL before its first HTTPS request, and that code jumps
-        // to a bad address under FEX (Windlands, 428370). Refusing these telemetry hosts makes the request
-        // fail before TLS starts; the games run without them.
+        /* Unity 5.x players seed their bundled OpenSSL before the first HTTPS request, which is the engine's own telemetry
+         * (Unity Analytics is on by default in 5.x), and that code jumps to a bad address under FEX: the game crashes
+         * (upstream DroidDeck #3394 had the idea, Windlands). Refusing only these telemetry/analytics hosts makes that request
+         * fail before TLS starts; games run without them (they are what an offline start already lacks). No login, store,
+         * download, multiplayer or asset host is listed. */
         internal val UNITY_TELEMETRY_HOSTS = listOf(
             "config.uca.cloud.unity3d.com", "api.uca.cloud.unity3d.com", "cdp.cloud.unity3d.com",
             "stats.unity3d.com", "perf-events.cloud.unity3d.com",
         )
 
-        internal fun hostsText(existing: String?): String {
+        /** Switch (debug.droiddeck.unity_hosts): on unless set to 0; off takes the block out of /etc/hosts again. */
+        internal fun unityHostsRefused(prop: String): Boolean = prop.trim() != "0"
+
+        /** The guest's /etc/hosts: every line of [existing] kept (localhost added only when missing), plus one marked block that
+         *  refuses [UNITY_TELEMETRY_HOSTS] when [refuseUnity]; an older or broken block is replaced, so a rerun changes nothing. */
+        internal fun hostsText(existing: String?, refuseUnity: Boolean = true): String {
             val kept = mutableListOf<String>()
             var block: MutableList<String>? = null
             for (line in existing.orEmpty().lines()) {
                 when {
-                    line == HOSTS_BLOCK_START -> {
-                        block?.let(kept::addAll)
-                        block = mutableListOf()
-                    }
+                    line == HOSTS_BLOCK_START -> { block?.let(kept::addAll); block = mutableListOf() }
                     line == HOSTS_BLOCK_END -> block = null
-                    block != null -> block!!.add(line)
+                    block != null -> block.add(line)
                     else -> kept.add(line)
                 }
             }
-            block?.let(kept::addAll)
+            block?.let(kept::addAll)   // a start marker with no end: the lines after it were the player's
             kept.removeAll { it.isBlank() }
             return buildString {
-                if (kept.none { it.substringBefore('#').contains("localhost") }) append("127.0.0.1 localhost\n::1 localhost\n")
-                kept.forEach { append(it).append('\n') }
-                append(HOSTS_BLOCK_START).append('\n')
-                append("0.0.0.0 ").append(UNITY_TELEMETRY_HOSTS.joinToString(" ")).append('\n')
-                append(HOSTS_BLOCK_END).append('\n')
+                if (kept.none { "localhost" in it.substringBefore('#') }) append("127.0.0.1 localhost\n::1 localhost\n")
+                for (line in kept) append(line).append('\n')
+                if (refuseUnity) {
+                    append(HOSTS_BLOCK_START).append('\n')
+                    append("0.0.0.0 ").append(UNITY_TELEMETRY_HOSTS.joinToString(" ")).append('\n')
+                    append(HOSTS_BLOCK_END).append('\n')
+                }
             }
         }
 
+        internal val PUBLIC_DNS = listOf("8.8.8.8", "1.1.1.1", "2001:4860:4860::8888")
+
+        internal fun ipv4First(servers: Collection<String>): List<String> = servers.sortedBy { if (it.contains(':')) 1 else 0 }
+
+        /**
+         * resolv.conf order: the active network's own servers, then those of the other connected Wi-Fi or
+         * Ethernet networks, then the public ones, then default gateways (many routers answer DNS);
+         * at most six, no repeats.
+         */
+        internal fun resolverOrder(own: List<String>, discovered: List<String>, gateways: List<String>): List<String> =
+            (own + discovered + PUBLIC_DNS + gateways).distinct().take(6)
         internal fun gateways(properties: LinkProperties?, capabilities: NetworkCapabilities?): List<InetAddress> =
             listOf(Inet4Address::class.java, Inet6Address::class.java).mapNotNull { family ->
                 properties?.routes.orEmpty()

@@ -1,3 +1,4 @@
+#include "firstframe.h"
 #include <jni.h>
 #include <errno.h>
 #include <stdbool.h>
@@ -445,6 +446,11 @@ Java_com_droiddeck_launcher_wayland_WaylandCompositor_nativeZeroCopyLastFrameAge
 }
 
 JNIEXPORT jint JNICALL
+Java_com_droiddeck_launcher_wayland_WaylandCompositor_nativeBaseBlackAgeMs(JNIEnv *env, jclass clazz) {
+    return (jint)vkp_base_black_age_ms();
+}
+
+JNIEXPORT jint JNICALL
 Java_com_droiddeck_launcher_wayland_WaylandCompositor_nativeZeroCopyFrames(JNIEnv *env, jclass clazz) {
     return (jint)g_zero_copy_last;
 }
@@ -483,10 +489,34 @@ Java_com_droiddeck_launcher_wayland_WaylandCompositor_nativeSetPanelRates(JNIEnv
 }
 
 extern void vkp_reset_first_frame(void);
+extern void vkp_prio_new_session(void);
 JNIEXPORT void JNICALL
 Java_com_droiddeck_launcher_wayland_WaylandCompositor_nativeResetFirstFrame(JNIEnv *env, jclass clazz) {
     (void)env; (void)clazz;
     vkp_reset_first_frame();
+    ff_reset();
+    vkp_prio_new_session();
+}
+
+extern void vkp_set_state_dir(const char *dir);
+JNIEXPORT void JNICALL
+Java_com_droiddeck_launcher_wayland_WaylandCompositor_nativeSetStateDir(JNIEnv *env, jclass clazz, jstring dir) {
+    (void)clazz;
+    char *d = dup_jstr(env, dir);
+    vkp_set_state_dir(d);
+    free(d);
+}
+
+/* The first-frame watchdog's view of the compositor (firstframe.h, enum ff_counter order). */
+JNIEXPORT jint JNICALL
+Java_com_droiddeck_launcher_wayland_WaylandCompositor_nativeFirstFrameProbe(JNIEnv *env, jclass clazz, jintArray out) {
+    (void)clazz;
+    if (!out) return 0;
+    int v[FF_COUNT];
+    jsize n = (*env)->GetArrayLength(env, out);
+    int k = ff_probe(v, n < FF_COUNT ? (int)n : FF_COUNT);
+    (*env)->SetIntArrayRegion(env, out, 0, k, (const jint *)v);
+    return k;
 }
 
 JNIEXPORT void JNICALL
@@ -606,6 +636,15 @@ JNIEXPORT void JNICALL
 Java_com_droiddeck_launcher_wayland_WaylandCompositor_nativeLogDisplay(JNIEnv *env, jclass clazz, jstring message) {
     char *s = dup_jstr(env, message);
     if (s) droiddeck_log("display", "%s", s);
+    free(s);
+}
+
+void droiddeck_session_log_follow(const char *path);
+
+JNIEXPORT void JNICALL
+Java_com_droiddeck_launcher_wayland_WaylandCompositor_nativeSetSessionLog(JNIEnv *env, jclass clazz, jstring path) {
+    char *s = dup_jstr(env, path);
+    if (s) droiddeck_session_log_follow(s);
     free(s);
 }
 

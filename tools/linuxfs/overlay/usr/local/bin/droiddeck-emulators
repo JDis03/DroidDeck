@@ -4,11 +4,23 @@ export FLATPAK_BWRAP=/usr/local/bin/droiddeck-bwrap
 cores="libretro-core-info libretro-beetle-pce-fast libretro-beetle-psx libretro-beetle-vb libretro-beetle-wswan
   libretro-bsnes-mercury-performance libretro-desmume libretro-gambatte libretro-genesisplusgx libretro-mgba
   libretro-nestopia libretro-sameboy libretro-snes9x"
+# dpkg left interrupted by a killed install blocks every apt-get; fix it first (0 clean, 10 recovered, else failed).
+recover() {
+  droiddeck-root /usr/local/bin/droiddeck-apt-recover
+  rc=$?
+  [ "$rc" = 0 ] || [ "$rc" = 10 ] || { echo "== FAIL dpkg --configure -a"; exit 1; }
+  return "$rc"
+}
 case "${1:-}" in
 install)
   echo "== STEP RetroArch"
+  recover
   droiddeck-root /usr/bin/apt-get update -q || { echo "== FAIL apt-get update"; exit 1; }
-  droiddeck-root /usr/bin/apt-get install -y -q retroarch retroarch-assets $cores || { echo "== FAIL apt-get install"; exit 1; }
+  install_cmd=(droiddeck-root /usr/bin/apt-get install -y -q retroarch retroarch-assets $cores)
+  "${install_cmd[@]}" || {
+    recover  # interrupted in between: recovered (10) means retry once
+    [ "$?" = 10 ] && "${install_cmd[@]}" || { echo "== FAIL apt-get install"; exit 1; }
+  }
   echo "== STEP PPSSPP"
   flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo || { echo "== FAIL flathub"; exit 1; }
   /usr/bin/python3 /usr/local/bin/droiddeck-flatpak install org.ppsspp.PPSSPP || { echo "== FAIL org.ppsspp.PPSSPP"; exit 1; }

@@ -20,10 +20,13 @@ struct wl_client;
 struct wl_event_source { int unused; };
 typedef struct AHardwareBuffer { int unused; } AHardwareBuffer;
 struct vkp_image { int unused; };
+#include "firstframe.h"
 struct dmabuf_buffer {
     int refs, n_planes, fd[4];
     struct vkp_image *img;
     void *ahb_state;
+    int release_sent;          /* MaliBridge: double-release block */
+    struct dmabuf_cpu cpu;     /* MaliBridge: CPU copy where the import is refused */
 };
 enum surface_role { ROLE_NONE, ROLE_TOPLEVEL, ROLE_SUBSURFACE };
 struct surface {

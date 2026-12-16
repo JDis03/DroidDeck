@@ -82,6 +82,7 @@ object CompositorHost {
             return false
         }
         com.droiddeck.launcher.gpu.TpUbwcHint.applyToProcess(context)
+        WaylandCompositor.nativeSetStateDir(context.filesDir.absolutePath)
         WaylandCompositor.nativeStartWithSurface(
             surface, xdgRuntimeDir, driverPath, libraryName, nativeLibDir,
             SessionPrefs.displayDriverFromAuto(context),
@@ -95,16 +96,16 @@ object CompositorHost {
     private var blackFrameInsertion = false
     private var pictureHolds = 0
 
-    private fun pace(refreshHz: Float, fpsLimit: Int) {
+    private fun pace(refreshHz: Float, fpsLimit: Int, keepLayerRate: Boolean = false) {
         WaylandCompositor.nativeSetFpsLimit(fpsLimit)
-        WaylandCompositor.nativeSetLayerFrameRate(if (fpsLimit > 0 && !blackFrameInsertion) fpsLimit.toFloat() else refreshHz)
+        WaylandCompositor.nativeSetLayerFrameRate(if (fpsLimit > 0 && !blackFrameInsertion && !keepLayerRate) fpsLimit.toFloat() else refreshHz)
         WaylandCompositor.nativeSetOutputRefreshRate(refreshHz)
         SessionState.refreshHz = refreshHz
     }
 
     @Synchronized
-    fun updatePacing(refreshHz: Float, fpsLimit: Int) {
-        if (started) pace(refreshHz, fpsLimit)
+    fun updatePacing(refreshHz: Float, fpsLimit: Int, keepLayerRate: Boolean = false) {
+        if (started) pace(refreshHz, fpsLimit, keepLayerRate)
     }
 
     @Synchronized

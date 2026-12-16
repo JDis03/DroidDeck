@@ -52,7 +52,7 @@ object DeviceInfo {
     })
 
     private fun gpu(context: Context, gpu: GpuInfo) = Section("GPU", buildList<Pair<String, String>> {
-        add("GPU", gpu.name)
+        add("GPU", gpu.displayName(context))
         add("Family", gpu.family.label(gpu.name))
         add("Model found from", when (gpu.modelSource) {
             "kernel" -> "the kernel's GPU name"
@@ -66,7 +66,7 @@ object DeviceInfo {
         add("Clock range", gpuRange())
         add("Load", read("$kgsl/gpu_busy_percentage")?.let { if (it.endsWith("%")) it else "$it %" })
         add("Temperature", read("$kgsl/temp")?.toLongOrNull()?.let { if (it > 1000) "${it / 1000} °C" else "$it °C" })
-        add("Support", gpu.supportText(SessionPrefs.vkBridge(context)))
+        add("Support", gpu.supportText(com.droiddeck.launcher.core.DeviceSupport.vkBridge(context), com.droiddeck.launcher.core.DeviceSupport.mali(), com.droiddeck.launcher.core.DeviceSupport.powervr()))
     })
 
     private fun cpu() = Section("CPU", buildList<Pair<String, String>> {
@@ -146,7 +146,6 @@ object DeviceInfo {
     })
 
     internal fun hostRoute(context: Context): String? = when {
-        com.droiddeck.launcher.session.VenusComponent.wanted(context) -> "Mali (Venus)"
         com.droiddeck.launcher.core.DeviceSupport.vkBridge(context) -> "the Mali bridge"
         else -> null
     }

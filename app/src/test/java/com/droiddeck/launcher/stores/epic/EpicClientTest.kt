@@ -1,5 +1,6 @@
 package com.droiddeck.launcher.stores.epic
 
+import com.droiddeck.launcher.R
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -231,6 +232,37 @@ class EpicClientTest {
         assertNull(EpicClientSources.launcherVersion("http://content-download-egs.distro.on.epicgames.com/Builds/EGLv2/1.0/Linux/a"))
         assertNull(EpicClientSources.launcherVersion("https://example.com/Builds/EGLv2/..%2F..%2Fetc/Linux/a"))
         assertNull(EpicClientSources.launcherVersion("https://example.com/other/path"))
+    }
+
+    // a player log 11-06: Epic answered 404 app_direct_url_not_found for the Linux launcher; the app said "The download server did not answer".
+    private val launcherUrl = EpicClientSources.LAUNCHER_URL
+
+    @Test fun epicAnswering404ForTheLauncherIsNotTheServerBeingDown() {
+        val got = EpicClientSources.interpretLauncherAnswer(launcherUrl, 404, null, "errors.com.epicgames.launcher.app_direct_url_not_found")
+        assertTrue(got is EpicClientSources.Lookup.Gone)
+        got as EpicClientSources.Lookup.Gone
+        assertEquals(404, got.status)
+        assertEquals("errors.com.epicgames.launcher.app_direct_url_not_found", got.epicError)
+        assertEquals(R.string.epic_client_not_offered, EpicClientSources.messageFor(got))
+        assertTrue(got.describe().contains("HTTP 404"))
+        assertTrue(got.describe().contains("app_direct_url_not_found"))
+        assertTrue(EpicClientSources.interpretLauncherAnswer(launcherUrl, 410, null, null) is EpicClientSources.Lookup.Gone)
+    }
+
+    @Test fun aLauncherRedirectIsStillFoundAndOtherAnswersStayUnreachable() {
+        val location = "https://content-download-egs.distro.on.epicgames.com/Builds/EGLv2/0.110.0%2Bgf2e5ba5/Linux/EpicGamesLauncher-x86_64.AppImage"
+        val found = EpicClientSources.interpretLauncherAnswer(launcherUrl, 303, location, null)
+        assertTrue(found is EpicClientSources.Lookup.Found)
+        assertEquals("0.110.0+gf2e5ba5", (found as EpicClientSources.Lookup.Found).source.version)
+        for ((status, loc) in listOf(503 to null, 200 to null, 302 to "https://example.com/other/path", 303 to null)) {
+            val got = EpicClientSources.interpretLauncherAnswer(launcherUrl, status, loc, null)
+            assertTrue("$status $loc", got is EpicClientSources.Lookup.Failed)
+            assertEquals(R.string.epic_client_unreachable, EpicClientSources.messageFor(got))
+            assertTrue(got.describe().contains("HTTP $status"))
+        }
+        val offline = EpicClientSources.Lookup.Failed("java.net.UnknownHostException")
+        assertEquals(R.string.epic_client_unreachable, EpicClientSources.messageFor(offline))
+        assertTrue(offline.describe().contains("UnknownHostException"))
     }
 
     @Test fun runtimeChecksumIsReadFromTheSumsFile() {

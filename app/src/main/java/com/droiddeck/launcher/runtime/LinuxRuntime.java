@@ -307,7 +307,7 @@ public final class LinuxRuntime {
                 bind(cmd, fake.getPath() + ":" + entry[1]);
             }
         }
-        if (unreadablePciDevice()) {
+        if (hidePciDevices(new File("/sys/bus/pci"))) {
             bind(cmd, new File(root, "etc/droiddeck/empty").getPath() + ":/sys/bus/pci/devices");
         }
         if (com.droiddeck.launcher.gpu.SystemVulkanDriver.isPowerVr()) {
@@ -343,19 +343,18 @@ public final class LinuxRuntime {
         android.util.Log.i("LinuxRuntime", "PowerVR: exposing real " + name + " through a listable directory");
     }
 
-    private static boolean unreadablePciDevice() {
-        File[] devices = new File("/sys/bus/pci/devices").listFiles();
-        if (devices == null) {
-            // The directory is there but the app may not list it (Android 13 on the AYN Thor): libpci then
-            // aborts the whole program with "Cannot open /sys/bus/pci/devices", which Chromium's GPU
-            // initialisation runs into. Not there at all (no PCI bus) is fine as it is.
-            try {
-                android.system.Os.stat("/sys/bus/pci/devices");
-                return true;
-            } catch (android.system.ErrnoException e) {
-                return e.errno == android.system.OsConstants.EACCES;
-            }
-        }
+    /**
+     * Whether the guest gets an empty /sys/bus/pci/devices. libpci (lspci, and Chromium's GPU process, which loads it
+     * to list GPUs) reads sysfs whenever it can read /sys/bus/pci, then ends the process with exit(1) when it cannot
+     * list the devices folder or read a device's vendor file. On vivo phones /sys/bus/pci is readable and its devices
+     * folder is not, so Steam's browser GPU process exited at every start ("pcilib: Cannot open
+     * /sys/bus/pci/devices") and Steam drew its menus in software. With the empty folder libpci finds no PCI
+     * devices, as on phones without a readable /sys/bus/pci, and the GPU process goes on. Upstream's same fix
+     * (unreadablePciDevice, the AYN Thor on Android 13: a devices folder the app may not list) is this case too.
+     */
+    static boolean hidePciDevices(File bus) {
+        File[] devices = new File(bus, "devices").listFiles();
+        if (devices == null) return bus.canRead();
         for (File device : devices) {
             if (!new File(device, "vendor").canRead()) return true;
         }
@@ -372,13 +371,52 @@ public final class LinuxRuntime {
         if (new File(KGSL_DEVICE).exists()) return KGSL_DEVICE;
         if (com.droiddeck.launcher.core.DeviceSupport.INSTANCE.openDriverActive(context) && new File(MALI_DEVICE).exists()) return MALI_DEVICE;
         if (!com.droiddeck.launcher.core.DeviceSupport.INSTANCE.vkBridge(context)) return null;
-        return bridgeStandIn(path -> new File(path).exists());
+        return bridgeStandIn(path -> new File(path).exists(),
+                com.droiddeck.launcher.core.DeviceSupport.POWERVR_PATH ? LinuxRuntime::drmDriverOf : node -> null);
     }
 
     static String bridgeStandIn(java.util.function.Predicate<String> exists) {
+        return bridgeStandIn(exists, node -> null);
+    }
+
+    /** A Mali keeps its kbase node. Anything else gets a DRM render node: the one whose kernel driver is a
+     *  PowerVR's when the driver names can be read, else the first one there is. */
+    static String bridgeStandIn(java.util.function.Predicate<String> exists,
+                                java.util.function.Function<String, String> driverOf) {
         if (exists.test(MALI_DEVICE)) return MALI_DEVICE;
-        for (String node : DRM_RENDER_NODES) if (exists.test(node)) return node;
-        return null;
+        String first = null;
+        for (String node : DRM_RENDER_NODES) {
+            if (!exists.test(node)) continue;
+            if (isPowerVrDriver(driverOf.apply(node))) return node;
+            if (first == null) first = node;
+        }
+        return first;
+    }
+
+    static boolean isPowerVrDriver(String driver) {
+        if (driver == null) return false;
+        String d = driver.toLowerCase(java.util.Locale.ROOT);
+        return d.contains("pvr") || d.contains("powervr");
+    }
+
+    /** The kernel driver bound to a render node, from /sys/class/drm; null where the app may not read it. */
+    static String drmDriverOf(String node) {
+        try {
+            java.nio.file.Path link = new File("/sys/class/drm/" + new File(node).getName() + "/device/driver").toPath();
+            if (!Files.isSymbolicLink(link)) return null;
+            java.nio.file.Path name = Files.readSymbolicLink(link).getFileName();
+            return name == null ? null : name.toString();
+        } catch (IOException | RuntimeException e) {
+            return null;
+        }
+    }
+
+    /** What the stand-in's uevent says its driver is. A PowerVR says so (a log or an overlay that names the driver
+     *  should not claim a Mali); the rest keep what they said before. */
+    static String standInUevent(boolean kgsl, boolean powervr) {
+        if (kgsl) return "DRIVER=kgsl-3d0\nMODALIAS=platform:kgsl-3d0\n";
+        if (powervr) return "DRIVER=pvr\nMODALIAS=platform:pvr\n";
+        return "DRIVER=mali\nMODALIAS=platform:mali\n";
     }
 
     public static String deviceNumbers(String path) {
@@ -418,7 +456,7 @@ public final class LinuxRuntime {
             Files.write(new File(drm, "dev").toPath(),
                     (major + ":" + minor + "\n").getBytes(StandardCharsets.UTF_8));
             Files.write(new File(device, "uevent").toPath(),
-                    (kgsl ? "DRIVER=kgsl-3d0\nMODALIAS=platform:kgsl-3d0\n" : "DRIVER=mali\nMODALIAS=platform:mali\n")
+                    standInUevent(kgsl, com.droiddeck.launcher.core.DeviceSupport.INSTANCE.powervr())
                             .getBytes(StandardCharsets.UTF_8));
             File subsystem = new File(device, "subsystem");
             if (!Files.isSymbolicLink(subsystem.toPath())) {
@@ -435,6 +473,19 @@ public final class LinuxRuntime {
         bind(cmd, dri.getPath() + ":/dev/dri");
         bind(cmd, standIn + ":/dev/dri/" + node);
         bindDrmClass(base, cmd, node, major + ":" + minor);
+        // Some vendors (Samsung's One UI on the Tab S10 Ultra) refuse to list /sys/class/thermal to apps.
+        // mangoapp walks it for a CPU temperature when no hwmon sensor is bound and aborts on the
+        // permission error, so Steam's Performance Overlay never shows; an empty directory reads as
+        // "no sensor" and the overlay comes up without the temperature.
+        bindEmptyThermalIfHidden(cmd, base, new File("/sys/class/thermal"));
+    }
+
+    /** Binds an empty directory over /sys/class/thermal only when the real one cannot be listed. */
+    static void bindEmptyThermalIfHidden(List<String> cmd, File base, File thermal) {
+        if (thermal.list() == null) {
+            File empty = new File(base, "empty-thermal");
+            if (empty.isDirectory() || empty.mkdirs()) bind(cmd, empty.getPath() + ":/sys/class/thermal");
+        }
     }
 
     private static void bindDrmClass(File base, List<String> cmd, String node, String devNumbers) {

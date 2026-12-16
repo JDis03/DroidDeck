@@ -44,8 +44,11 @@ object SteamIntegration {
         suggested = !SessionPrefs.sessionPrefs(context).getBoolean("steam_integration_seen", false),
     )
 
+    // MaliBridge: a targetSdk 28 build has no runtime Bluetooth permission to ask for (legacy BLUETOOTH, granted at install;
+    // test87 device round), so its row reads allowed instead of offering a request that can never be granted.
     fun bluetoothAllowed(context: Context): Boolean =
         android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.S ||
+            context.applicationInfo.targetSdkVersion < android.os.Build.VERSION_CODES.S ||
             context.checkSelfPermission(android.Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
 
     fun appInfo(context: Context) = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}"))

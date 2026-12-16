@@ -144,6 +144,7 @@ __attribute__((visibility("default"))) void *hook_android_load_sphal_library(con
         }
     }
 
+    LOGI("hook_android_load_sphal_library: no exported namespace for %s", filename);
     return nullptr;
 }
 

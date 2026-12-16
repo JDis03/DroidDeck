@@ -1,0 +1,20 @@
+NOTICE: DXVK shipped with MaliBridge
+
+MaliBridge includes a modified build of DXVK (Direct3D 8-11 to Vulkan): the ARM64X libraries dxgi.dll, d3d11.dll and
+d3d10core.dll in assets/mbdx/f7895bd. It is built from DroidDeck's DXVK 3.2 (https://github.com/doitsujin/dxvk, upstream)
+with MaliBridge's changes on top (branch mb/statecache, commit f7895bd): a shader-cache version tied to the translator's own
+sources, so the cache survives MaliBridge updates; a lazy STORAGE switch for render targets and a pipeline state cache, both
+off in the libraries themselves. MaliBridge turns the state cache on for Overwatch, with a list of its known pipelines
+(usr/local/share/malibridge/mbsc/2357570.mbsc: pipeline hashes and state, no game code); MB_DXVK_STATECACHE=0 turns it off.
+It includes dxbc-spirv (subprojects/dxbc-spirv) and SPIRV-Headers.
+
+DXVK is Copyright (c) 2017 Philip Rebohle, (c) 2019 Joshua Ashton, (c) 2019 Robin Kertels and other contributors, zlib/libpng
+licence (LICENSE in this folder). dxbc-spirv: LICENSE.dxbc-spirv. SPIRV-Headers: LICENSE.SPIRV-Headers.
+
+Where it is used: for the 64-bit DX10/11 games MaliBridge lists for it on DroidDeck-Proton with the Mali bridge, copied into
+that Proton at the game's start. Every other game keeps the DXVK of the Proton you chose. A DXVK you pick in Components
+for the game itself always wins over this one; a DXVK you pick for all games stays for every other game. DD_MB_DXVK=0 in
+droiddeck-env turns it off.
+
+Source: the complete source of this build (DXVK with MaliBridge's changes and its submodules) is published with each
+MaliBridge release that ships it.

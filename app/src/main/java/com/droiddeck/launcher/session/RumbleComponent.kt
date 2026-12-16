@@ -1,6 +1,9 @@
 package com.droiddeck.launcher.session
 
+import android.content.Context
 import android.net.LocalServerSocket
+import android.net.LocalSocket
+import android.net.LocalSocketAddress
 import android.content.SharedPreferences
 import android.os.Build
 import android.os.CombinedVibration
@@ -23,7 +26,8 @@ import java.io.File
 import kotlin.math.max
 
 class RumbleComponent : SessionPart() {
-    @Volatile private var server: LocalServerSocket? = null
+    @Volatile private var server: Listener? = null
+    @Volatile private var acceptThread: Thread? = null
     private var phone: Motors? = null
     private val playing = HashMap<Int, Motors>()
     private val effects = HashMap<Int, Effect>()
@@ -45,6 +49,25 @@ class RumbleComponent : SessionPart() {
     private var gameCheckedAt = Long.MIN_VALUE
     private var gameLastSeen = false
 
+    /** The listening side of the abstract socket; a seam so a test can model a blocking accept(). */
+    internal interface Listener {
+        fun accept(): LocalSocket
+        fun close()
+    }
+
+    internal var openListener: (String) -> Listener = { name ->
+        val s = LocalServerSocket(name)
+        object : Listener {
+            override fun accept() = s.accept()
+            override fun close() = s.close()
+        }
+    }
+
+    /** Connects and drops a client so a thread blocked in accept() returns; failures are fine. */
+    internal var wakeListener: (String) -> Unit = { name ->
+        LocalSocket().use { it.connect(LocalSocketAddress(name, LocalSocketAddress.Namespace.ABSTRACT)) }
+    }
+
     @Synchronized private fun refreshEnabled() {
         enabled = app()?.let { ControllerPrefs.rumbleEnabled(it) } == true
         if (!enabled) cancelAll()
@@ -57,7 +80,8 @@ class RumbleComponent : SessionPart() {
 
     override fun start() {
         val ctx = app() ?: return
-        val s = try { LocalServerSocket(NAME) } catch (e: Exception) { Log.w(TAG, "rumble: no listener ($e)"); return }
+        val name = socketName(ctx)
+        val s = bindWithRetry(name) ?: return
         val vibrator = if (Build.VERSION.SDK_INT >= 31) ctx.getSystemService(VibratorManager::class.java)?.defaultVibrator
             else @Suppress("DEPRECATION") ctx.getSystemService(Vibrator::class.java)
         phone = vibrator?.takeIf { it.hasVibrator() }?.let { PhoneMotors(it) }
@@ -65,9 +89,10 @@ class RumbleComponent : SessionPart() {
         preferences = ControllerPrefs.prefs(ctx).also { it.registerOnSharedPreferenceChangeListener(preferenceListener) }
         refreshEnabled()
         server = s
-        Thread({
+        acceptThread = Thread({
             while (server === s) {
                 val client = try { s.accept() } catch (e: Exception) { break }
+                if (server !== s) { try { client.close() } catch (e: Exception) {   }; break }
                 try {
                     val bytes = ByteArray(8)
                     DataInputStream(client.inputStream).readFully(bytes)
@@ -80,10 +105,44 @@ class RumbleComponent : SessionPart() {
                 }
             }
         }, "rumble").apply { isDaemon = true; start() }
-        Log.i(TAG, "rumble: listening on @$NAME")
+        Log.i(TAG, "rumble: listening on @${socketName(ctx)}")
     }
 
-    @Synchronized override fun stop() {
+    // Closing a listening fd does not wake a thread blocked in accept(), so the old listener (and its
+    // name) would live until some client connected; the next start() then failed with "Address already
+    // in use" and rumble stayed off for the whole session. stop() wakes accept() itself and waits
+    // (bounded) for the thread, so the name is free when it returns.
+    private fun bindWithRetry(name: String): Listener? {
+        var last: Exception? = null
+        for (attempt in 0 until BIND_ATTEMPTS) {
+            try { return openListener(name) } catch (e: Exception) { last = e }
+            if (attempt < BIND_ATTEMPTS - 1) try { Thread.sleep(BIND_RETRY_MS) } catch (e: InterruptedException) { break }
+        }
+        Log.w(TAG, "rumble: no listener on @$name after $BIND_ATTEMPTS tries ($last)")
+        return null
+    }
+
+    override fun stop() {
+        val s: Listener?
+        val t: Thread?
+        val name = app()?.let { socketName(it) }
+        synchronized(this) {
+            stopMotors()
+            s = server
+            server = null
+            t = acceptThread
+            acceptThread = null
+        }
+        if (s == null) return
+        if (name != null) try { wakeListener(name) } catch (e: Exception) {   }
+        try { s.close() } catch (e: Exception) {   }
+        if (t != null && t !== Thread.currentThread()) {
+            try { t.join(JOIN_MS) } catch (e: InterruptedException) { Thread.currentThread().interrupt() }
+            if (t.isAlive) Log.w(TAG, "rumble: listener thread still blocked after ${JOIN_MS} ms")
+        }
+    }
+
+    private fun stopMotors() {
         preferences?.unregisterOnSharedPreferenceChangeListener(preferenceListener)
         preferences = null
         enabled = false
@@ -94,9 +153,6 @@ class RumbleComponent : SessionPart() {
         phone = null
         controllers.clear()
         joyConPairs.clear()
-        val s = server
-        server = null
-        try { s?.close() } catch (e: Exception) {   }
     }
 
     private fun u16(b: ByteArray, at: Int): Int = (b[at].toInt() and 0xFF) or ((b[at + 1].toInt() and 0xFF) shl 8)
@@ -312,7 +368,19 @@ class RumbleComponent : SessionPart() {
     companion object {
         private const val TAG = "SessionService"
         const val NAME = "droiddeck-rumble"
+
+        /**
+         * The abstract socket the game-side preload (fakeinput_steam) sends motor commands to, passed
+         * to the guest as FAKE_EVDEV_RUMBLE_SOCKET. Abstract names are shared by every app on the
+         * device, so a side-by-side build (another applicationId) listens on its own name.
+         */
+        fun socketName(context: Context): String =
+            if (context.packageName == "com.droiddeck.launcher") NAME else "${context.packageName}.rumble"
         const val MIN_GAP_MS = 50L
+        private const val BIND_ATTEMPTS = 6
+        private const val BIND_RETRY_MS = 100L
+        private const val JOIN_MS = 500L
+        // Must match RUMBLE_HOLD_MS in fakeinput_steam.cpp.
         const val HOLD_MS = 0xFFFF
         const val HOLD_EFFECT_MS = 2000L
         const val KEEPALIVE_MS = 1500L

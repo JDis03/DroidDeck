@@ -49,7 +49,9 @@ data class GpuInfo(
 
     val support: Support
         get() = when {
-            family == Family.NOT_ADRENO -> Support.UNSUPPORTED
+            // MaliBridge build: a Mali has no Turnip and Auto installs no open driver for it, so it reads as before
+            // (UNSUPPORTED = "Runs through the Mali bridge" / "Mali bridge off" texts), whatever PanVK family it is.
+            family == Family.NOT_ADRENO || family.mali -> Support.UNSUPPORTED
             isA850 -> Support.UNTESTED
             verifiedDevice -> Support.TESTED
             family == Family.A6XX && model == 650 -> Support.TESTED
@@ -64,7 +66,7 @@ data class GpuInfo(
             Support.UNTESTED -> when {
                 family == Family.POWERVR -> if (name.contains("Xclipse", ignoreCase = true)) "Experimental: RADV or the system Xclipse driver"
                     else "System PowerVR driver: compatibility varies by device"
-                family == Family.MALI_OTHER -> "Experimental: Mali through the phone's own driver (Venus)"
+                family == Family.MALI_OTHER -> "Experimental: Mali through the phone's own driver (Mali bridge)"
                 family.mali -> "Experimental: open Mali driver (test builds)"
                 isA850 -> "Experimental Adreno 850 support: requires compatible experimental display and game drivers; not verified on this device"
                 family == Family.A7XX_LOW -> "Experimental: its drivers are test builds"
@@ -73,16 +75,20 @@ data class GpuInfo(
             Support.UNSUPPORTED -> "Not supported: no compatible graphics backend is available for this GPU"
         }
 
-    fun supportText(bridge: Boolean): String = when {
+    fun supportText(bridge: Boolean, mali: Boolean, powervr: Boolean = false): String = when {
         support != Support.UNSUPPORTED -> supportText
-        bridge -> "Runs through the Mali bridge, on the phone's own Vulkan driver"
-        else -> "Not supported with the Mali bridge off: Turnip needs an Adreno (Snapdragon) GPU"
+        bridge -> BRIDGE_SESSION_LINE
+        mali || powervr -> "Not supported with the Mali bridge off: Turnip needs an Adreno (Snapdragon) GPU"
+        else -> supportText
     }
+
+    fun supportText(bridge: Boolean): String = supportText(bridge, com.droiddeck.launcher.core.DeviceSupport.mali())
 
     fun supportText(context: Context, bridge: Boolean): String = when {
         support != Support.UNSUPPORTED -> supportText(context)
         bridge -> context.getString(R.string.gpuinfo_bridge)
-        else -> context.getString(R.string.gpuinfo_bridge_off)
+        com.droiddeck.launcher.core.DeviceSupport.mali() -> context.getString(R.string.gpuinfo_bridge_off)
+        else -> context.getString(R.string.gpuinfo_unsupported)
     }
 
     fun supportText(context: Context): String = context.getString(when (support) {
@@ -93,12 +99,22 @@ data class GpuInfo(
             family == Family.A7XX_LOW || family.mali -> R.string.gpuinfo_experimental
             else -> R.string.gpuinfo_below_tested
         }
-        Support.UNSUPPORTED -> R.string.gpuinfo_unsupported
+        Support.UNSUPPORTED -> when {
+            com.droiddeck.launcher.core.DeviceSupport.vkBridge(context) -> R.string.gpuinfo_bridge
+            com.droiddeck.launcher.core.DeviceSupport.mali() || com.droiddeck.launcher.core.DeviceSupport.powervr() ||
+                com.droiddeck.launcher.core.DeviceSupport.maleoon() -> R.string.gpuinfo_bridge_off
+            else -> R.string.gpuinfo_unsupported
+        }
     })
 
-    fun displayName(context: Context): String = if (name == UNNAMED) context.getString(R.string.gpu_this_gpu) else name
+    fun displayName(context: Context): String = when {
+        family == Family.NOT_ADRENO -> MaliGpuNames.resolve(context) ?: if (name == UNNAMED) context.getString(R.string.gpu_this_gpu) else name
+        name == UNNAMED -> context.getString(R.string.gpu_this_gpu)
+        else -> name
+    }
 
     companion object {
+        const val BRIDGE_SESSION_LINE = "Runs through the Mali bridge, on the phone's own Vulkan driver"
         private const val UNNAMED = "this GPU"
 
         fun detect(): GpuInfo {

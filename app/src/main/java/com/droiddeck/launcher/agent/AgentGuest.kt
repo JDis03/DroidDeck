@@ -171,6 +171,14 @@ object AgentGuest {
     fun focus(context: Context): JSONObject? =
         if (SessionState.running) readJson(File(dir(context), "focus.json")) else null
 
+    /** Whether the focus snapshot says the Steam client, not a game, has focus. No snapshot yet: not. */
+    fun steamClientFocused(snapshot: JSONObject?): Boolean {
+        if (snapshot == null) return false
+        val focused = snapshot.optLong("focusedApp").takeIf { snapshot.has("focusedApp") && !snapshot.isNull("focusedApp") }
+        val windows = snapshot.optJSONArray("focusableApps")?.let { apps -> List(apps.length()) { apps.optLong(it) } }.orEmpty()
+        return com.droiddeck.launcher.gpu.FrameGen.steamClientFocused(focused, windows)
+    }
+
     fun selectedSteamAppId(context: Context): Long? {
         val result = call(context, JSONObject().put("kind", "steam-selection"), 6_000)
         if (!result.optBoolean("ok") || result.isNull("appId")) return null

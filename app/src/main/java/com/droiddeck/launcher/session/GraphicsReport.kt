@@ -79,7 +79,7 @@ object GraphicsReport {
         }
         val prefs = context.getSharedPreferences("graphics_report", Context.MODE_PRIVATE)
         val previous = prefs.getString("lastDrivers", null)
-        val now = "display ${SessionPrefs.androidDriver(context).ifEmpty { "(auto)" }}, runtime ${linux.ifEmpty { "(default)" }}, bridge ${DeviceSupport.vkBridge(context)}, venus ${VenusComponent.wanted(context)}"
+        val now = "display ${SessionPrefs.androidDriver(context).ifEmpty { "(auto)" }}, runtime ${linux.ifEmpty { "(default)" }}, bridge ${DeviceSupport.vkBridge(context)}"
         appendLine("previous session's drivers: " + (previous ?: "(none recorded)") + if (previous != null && previous != now) "  << CHANGED" else "")
         prefs.edit().putString("lastDrivers", now).apply()
         DriverBundle.active(context)?.let { b ->
@@ -124,7 +124,6 @@ object GraphicsReport {
     /** Which backend this session's Vulkan goes through, as the session decides it. */
     private fun path(context: Context): String = when {
         DeviceSupport.adreno() -> "Turnip (Adreno, KGSL)"
-        VenusComponent.wanted(context) -> "Mali (Venus): Mesa Venus over vtest to the phone's own Vulkan driver, with the Mali compatibility layer"
         DeviceSupport.vkBridge(context) -> "Mali bridge (#517): the phone's own Vulkan driver through the bridge"
         DeviceSupport.openDriverActive(context) -> "open driver pair (PanVK / RADV)"
         SystemVulkanDriver.usesDefault(SessionPrefs.linuxDriver(context)) && SystemVulkanDriver.isAvailable() ->
@@ -204,11 +203,6 @@ object GraphicsReport {
                 com.droiddeck.launcher.wayland.WaylandCompositor.displayDriver().takeIf { it.isNotEmpty() }?.let {
                     appendLine("display driver (as loaded): $it")
                 }
-                appContext?.let { ctx ->
-                    if (SessionPrefs.venus(ctx)) VenusComponent.hostVulkanTooOld(ctx)?.let {
-                        appendLine("!! VENUS OFF: the phone's driver reports Vulkan $it; gamescope needs 1.2 or newer, so the session did not use Venus")
-                    }
-                }
                 if (audio.contains("AAUDIO_ERROR_DISCONNECTED")) {
                     appendLine("!! SOUND: Android refused the audio output (AAUDIO_ERROR_DISCONNECTED) - rebooting the phone usually fixes this")
                 }
@@ -234,11 +228,11 @@ object GraphicsReport {
         }.onFailure { android.util.Log.w("GraphicsReport", "could not finish $FILE", it) }
     }
 
-    /** Cuts each file in [games] to [GAME_FILE_MAX] and drops the oldest launches past [GAMES_TOTAL_MAX]. */
+    /** Cuts the middle out of each file in [games] over [GAME_FILE_MAX] (start and end are kept) and drops the oldest launches past [GAMES_TOTAL_MAX]. */
     internal fun capGames(games: File, fileMax: Long = GAME_FILE_MAX, totalMax: Long = GAMES_TOTAL_MAX) {
         if (!games.isDirectory) return
         games.walkTopDown().filter { it.isFile && it.length() > fileMax }.forEach { f ->
-            runCatching { java.io.RandomAccessFile(f, "rw").use { it.setLength(fileMax) } }
+            runCatching { cutMiddle(f, fileMax) }
         }
         val launches = games.listFiles()?.filter { it.isDirectory }?.sortedBy { it.name }.orEmpty().toMutableList()
         fun size(d: File) = d.walkTopDown().filter { it.isFile }.sumOf { it.length() }
@@ -247,6 +241,59 @@ object GraphicsReport {
             val oldest = launches.removeAt(0)
             total -= size(oldest)
             FileUtils.delete(oldest)
+        }
+    }
+
+    /**
+     * Keeps the first ~1/5 and the last ~4/5 of [f]'s [max] bytes with a one-line marker between, cut at line
+     * boundaries where there is one. Streamed (no whole-file read), written to a temp file next to [f] and renamed over it.
+     */
+    private const val NL_WINDOW = 64L * 1024
+
+    internal fun cutMiddle(f: File, max: Long) {
+        val size = f.length()
+        if (size <= max) return
+        val tmp = File(f.parentFile, f.name + ".tmp")
+        try {
+            java.io.RandomAccessFile(f, "r").use { raf ->
+                fun marker(cut: Long) = "... $cut bytes cut here (the middle of a long log) ...\n".toByteArray()
+                val budget = max - marker(size).size - 8
+                val headMax = (budget / 5).coerceAtLeast(0)
+                val tailMax = (budget - headMax).coerceAtLeast(0)
+                // head: up to headMax bytes, ending after the last newline in that window
+                var headLen = headMax
+                if (headLen > 0) { // the last newline within the head's final 64 KB (a small window: weak phones)
+                    val w = minOf(headLen, NL_WINDOW); val b = ByteArray(w.toInt()); raf.seek(headLen - w); raf.readFully(b)
+                    val nl = b.lastIndexOf('\n'.code.toByte())
+                    if (nl >= 0) headLen = headLen - w + nl + 1
+                }
+                // tail: up to tailMax bytes, starting after the first newline in that window
+                var tailStart = size - tailMax
+                if (tailMax > 0) { // the first newline within the tail's first 64 KB
+                    val w = minOf(tailMax, NL_WINDOW); val b = ByteArray(w.toInt()); raf.seek(tailStart); raf.readFully(b)
+                    val nl = b.indexOf('\n'.code.toByte())
+                    if (nl >= 0) tailStart += nl + 1
+                }
+                val m = marker(tailStart - headLen)
+                java.io.FileOutputStream(tmp).use { out ->
+                    val buf = ByteArray(64 * 1024)
+                    fun copy(from: Long, to: Long) {
+                        raf.seek(from)
+                        var left = to - from
+                        while (left > 0) {
+                            val n = raf.read(buf, 0, minOf(left, buf.size.toLong()).toInt())
+                            if (n < 0) break
+                            out.write(buf, 0, n); left -= n
+                        }
+                    }
+                    copy(0, headLen)
+                    out.write(m)
+                    copy(tailStart, size)
+                }
+            }
+            if (tmp.length() > max || !tmp.renameTo(f)) tmp.delete()
+        } finally {
+            if (tmp.exists()) tmp.delete()
         }
     }
 }

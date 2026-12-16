@@ -1027,5 +1027,174 @@ class VrFocusTest(unittest.TestCase):
             self.assertIsNone(agent.vr_scene_app(state, root))
 
 
+class SteamOverlayFocusTest(unittest.TestCase):
+    """focus.json says when gamescope draws Steam's overlay window (guide/Shift+Tab menu, quick-access
+    menu, toasts) over the game: droiddeck-cpu-placement gives Steam's web helper its priority back then."""
+
+    def win(self, **kw):
+        entry = {"window": 0x400001, "map": "viewable", "overrideRedirect": False, "class": "steamwebhelper"}
+        entry.update(kw)
+        return entry
+
+    def test_shown_only_while_gamescope_would_draw_it(self):
+        shown = agent.steam_overlay_shown
+        self.assertFalse(shown([]))
+        self.assertFalse(shown([self.win()]))  # Steam's main window, not its overlay
+        self.assertFalse(shown([self.win(overlay=1, opacity=0)]))  # hidden: Steam sets opacity 0
+        self.assertTrue(shown([self.win(overlay=1, opacity=0xFFFFFFFF)]))
+        self.assertTrue(shown([self.win(overlay=1, opacity=0x80000000)]))  # a toast fading in
+        self.assertTrue(shown([self.win(overlay=1)]))  # no opacity property: gamescope reads it as opaque
+        self.assertFalse(shown([self.win(overlay=1, opacity=0xFFFFFFFF, map="unmapped")]))
+        # mangoapp / the HUD are external overlays, not Steam's web helper
+        self.assertFalse(shown([self.win(externalOverlay=1, opacity=0xFFFFFFFF)]))
+
+    def test_overlay_property_changes_wake_the_watcher(self):
+        root, overlay, game = 0x100, 0x400001, 0x600001
+        focus_atoms, overlay_atoms = {11, 12}, {21, 22}
+
+        def ev(code, a, b):
+            return struct.pack("<BxHII", code, 0, a, b) + bytes(20)
+
+        kind = lambda e: agent.focus_event_kind(e, root, focus_atoms, {overlay}, overlay_atoms)
+        self.assertEqual(kind(ev(28, root, 11)), "focus")
+        self.assertEqual(kind(ev(28, overlay, 21)), "overlay")
+        self.assertEqual(kind(ev(28 | 0x80, overlay, 22)), "overlay")
+        self.assertIsNone(kind(ev(28, overlay, 99)))  # e.g. its title
+        self.assertIsNone(kind(ev(28, game, 21)))  # the game's own opacity is not Steam's overlay
+        self.assertIsNone(kind(ev(28, root, 21)))
+        for code in (16, 17, 18, 19):  # created, destroyed, unmapped, mapped: which windows are overlays
+            self.assertEqual(kind(ev(code, root, game)), "windows")
+        self.assertIsNone(kind(ev(22, root, game)))  # moved/resized
+
+
+class SteamDialogWaitTest(unittest.TestCase):
+    """Launch dialogs Steam waits on (console_log 'waiting for user response to SynchronizingCloud "<kind>"') that nobody
+    answered: real lines from a G720 tablet (11-28, cloudconflict, 9 min, never answered) and a player's Undertale launch (10-20: answered
+    after 8.6 min); fast answers and the non-dialog waits (ShowInterstitials, CreatingProcess, ProcessingShaderCache) are not dialogs."""
+    import datetime as _dt
+    CLOUD = [
+        '[2026-11-28 17:52:05] GameAction [AppID 1196590, ActionID 1] : LaunchApp changed task to ProcessingInstallScript with ""',
+        '[2026-11-28 17:52:06] GameAction [AppID 1196590, ActionID 1] : LaunchApp changed task to SynchronizingCloud with ""',
+        '[2026-11-28 17:52:07] GameAction [AppID 1196590, ActionID 1] : LaunchApp waiting for user response to SynchronizingCloud "cloudconflict"',
+    ]
+    UNDERTALE = [
+        '[2026-10-20 18:58:26] GameAction [AppID 391540, ActionID 10] : LaunchApp changed task to SynchronizingCloud with ""',
+        '[2026-10-20 18:58:27] GameAction [AppID 391540, ActionID 10] : LaunchApp waiting for user response to SynchronizingCloud "cloudconflict"',
+        '[2026-10-20 19:07:05] GameAction [AppID 391540, ActionID 10] : LaunchApp continues with user response "KeepRemote"',
+        '[2026-10-20 19:07:06] GameAction [AppID 391540, ActionID 10] : LaunchApp waiting for user response to ShowInterstitials ""',
+        '[2026-10-20 19:07:06] GameAction [AppID 391540, ActionID 10] : LaunchApp continues with user response "ShowInterstitials"',
+        '[2026-10-20 19:07:10] GameAction [AppID 391540, ActionID 10] : LaunchApp waiting for user response to CreatingProcess ""',
+        '[2026-10-20 19:07:10] GameAction [AppID 391540, ActionID 10] : LaunchApp changed task to Completed with ""',
+    ]
+
+    def at(self, s):
+        return self._dt.datetime.strptime(s, "%Y-%m-%d %H:%M:%S").timestamp()
+
+    def test_stuck_cloud_conflict(self):
+        w = agent.steam_dialog_waits(self.CLOUD, self.at("2026-11-28 17:52:20"))
+        self.assertEqual(w, [{"appid": "1196590", "actionId": 1, "kind": "cloudconflict", "since": self.at("2026-11-28 17:52:07")}])
+
+    def test_not_yet_5_s(self):
+        self.assertEqual(agent.steam_dialog_waits(self.CLOUD, self.at("2026-11-28 17:52:10")), [])
+
+    def test_answered_after_minutes_clears(self):
+        mid = agent.steam_dialog_waits(self.UNDERTALE[:2], self.at("2026-10-20 19:00:00"))
+        self.assertEqual([x["kind"] for x in mid], ["cloudconflict"])
+        self.assertEqual(agent.steam_dialog_waits(self.UNDERTALE, self.at("2026-10-20 19:08:00")), [])
+
+    def test_new_action_replaces(self):
+        lines = self.CLOUD + ['[2026-11-28 18:01:13] GameAction [AppID 1196590, ActionID 2] : LaunchApp changed task to SynchronizingCloud with ""']
+        self.assertEqual(agent.steam_dialog_waits(lines, self.at("2026-11-28 18:01:20")), [])
+
+    def test_other_kinds(self):
+        for kind in ("pendingcloudsessions", "syncfailed"):
+            lines = ['[2026-11-13 12:39:05] GameAction [AppID 1337520, ActionID 1] : LaunchApp waiting for user response to SynchronizingCloud "%s"' % kind]
+            self.assertEqual([x["kind"] for x in agent.steam_dialog_waits(lines, self.at("2026-11-13 12:39:30"))], [kind])
+
+    def test_watcher_publishes_and_answers(self):
+        """the watcher reads only what Steam appends after it starts, publishes steam-dialog.json, and the app's 'steam-dialog' request
+        answers only the dialog that is waiting, with an answer Steam offers"""
+        with tempfile.TemporaryDirectory() as tmp:
+            d, log = Path(tmp), Path(tmp) / "console_log.txt"
+            log.write_text(self.UNDERTALE[1] + "\n")  # an old wait from before the agent started: never shown
+            w = agent.SteamDialogWatcher(d, log)
+            w.step(self.at("2026-10-20 19:00:00"))
+            self.assertEqual(json.loads((d / "steam-dialog.json").read_text())["waits"], [])
+            with log.open("a") as f:
+                f.write("\n".join(self.CLOUD) + "\n")
+            w.step(self.at("2026-11-28 17:52:20"))
+            pub = json.loads((d / "steam-dialog.json").read_text())
+            self.assertEqual([(x["appid"], x["actionId"], x["kind"]) for x in pub["waits"]], [("1196590", 1, "cloudconflict")])
+            seen = []
+            with patch.object(agent, "cdp_eval", lambda agent_dir, expr, *a, **k: seen.append(expr) or {"value": True}):
+                bad = agent.reply(d, {"kind": "steam-dialog", "appid": "1196590", "actionId": 1, "answer": "IgnorePendingCloudSessions"})
+                self.assertFalse(bad["ok"])
+                other = agent.reply(d, {"kind": "steam-dialog", "appid": "1196590", "actionId": 2, "answer": "KeepRemote"})
+                self.assertFalse(other["ok"])  # not the waiting action
+                ok = agent.reply(d, {"kind": "steam-dialog", "appid": "1196590", "actionId": 1, "answer": "KeepRemote"})
+                self.assertTrue(ok["ok"], ok)
+            self.assertEqual(seen, ['SteamClient.Apps.ContinueGameAction(1, "KeepRemote")'])
+            with log.open("a") as f:
+                f.write('[2026-11-28 17:53:00] GameAction [AppID 1196590, ActionID 1] : LaunchApp continues with user response "KeepRemote"\n')
+            w.step(self.at("2026-11-28 17:53:01"))
+            self.assertEqual(json.loads((d / "steam-dialog.json").read_text())["waits"], [])
+
+    OSK = [  # a G720 tablet 11-28 20:39: launched while Steam's UI was still loading; the UI never got the request (no OnGameActionUserRequest)
+        '[2026-11-28 20:39:49] GameAction [AppID 2357570, ActionID 1] : LaunchApp changed task to ShowInterstitials with ""',
+        '[2026-11-28 20:39:50] GameAction [AppID 2357570, ActionID 1] : LaunchApp waiting for user response to ShowInterstitials ""',
+    ]
+
+    def test_interstitial_wait_detected(self):
+        w = agent.steam_dialog_waits(self.OSK, self.at("2026-11-28 20:40:00"))
+        self.assertEqual([(x["appid"], x["actionId"], x["kind"]) for x in w], [("2357570", 1, "interstitials")])
+
+    def test_stuck_interstitial_continued_once(self):
+        """an information notice (Steam's On-Screen Keyboard tip) nobody answered for 8 s: the agent continues it itself, once, through
+        the existing steam_clear_pending_interstitial (ContinueGameAction(..., 'ShowInterstitials')); cloud choices are never auto-answered"""
+        with tempfile.TemporaryDirectory() as tmp:
+            d, log = Path(tmp), Path(tmp) / "console_log.txt"
+            log.write_text("")
+            w = agent.SteamDialogWatcher(d, log)
+            with log.open("a") as f:
+                f.write("\n".join(self.OSK + self.CLOUD) + "\n")
+            calls = []
+            with patch.object(agent, "steam_clear_pending_interstitial", lambda agent_dir, app: calls.append(app) or True):
+                w.step(self.at("2026-11-28 20:39:55"))  # 5 s: not yet
+                self.assertEqual(calls, [])
+                w.step(self.at("2026-11-28 20:39:59"))  # 9 s
+                w.step(self.at("2026-11-28 20:40:03"))
+            self.assertEqual(calls, ["2357570"])  # once; the cloud conflict of 1196590 untouched
+
+    def test_sup1_switch_off_never_continues_the_notice(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d, log = Path(tmp), Path(tmp) / "console_log.txt"
+            log.write_text("")
+            w = agent.SteamDialogWatcher(d, log)
+            with log.open("a") as f:
+                f.write("\n".join(self.OSK) + "\n")
+            calls = []
+            with patch.dict(os.environ, {"DD_STEAM_NOTICE_FIX": "0"}), \
+                    patch.object(agent, "steam_clear_pending_interstitial", lambda agent_dir, app: calls.append(app) or True):
+                w.step(self.at("2026-11-28 20:40:03"))
+            self.assertEqual(calls, [])
+
+    def test_launch_waits_for_steam_ui(self):
+        """the in-session launch hands Steam the URL only after its UI is ready (20:39:49 the URL beat the UI by a second)"""
+        s = (SCRIPT.parents[0] / "droiddeck-session").read_text()
+        body = s[s.index("steam_launch_game() {"):]
+        body = body[:body.index('"steam://rungameid/$1"')]
+        self.assertIn("droiddeck-agent --steam-ready", body)
+
+    def test_answers(self):
+        js = agent.steam_dialog_answer_js("cloudconflict", 7, "KeepLocal")
+        self.assertIn('SteamClient.Apps.ContinueGameAction(7, "KeepLocal")', js)
+        self.assertIn('SteamClient.Apps.ContinueGameAction(7, "KeepRemote")', agent.steam_dialog_answer_js("cloudconflict", 7, "KeepRemote"))
+        self.assertIn('SteamClient.Apps.CancelGameAction(7)', agent.steam_dialog_answer_js("cloudconflict", 7, "cancel"))
+        self.assertIn('"IgnorePendingCloudSessions"', agent.steam_dialog_answer_js("pendingcloudsessions", 3, "IgnorePendingCloudSessions"))
+        self.assertIn('"IgnoreCloud"', agent.steam_dialog_answer_js("syncfailed", 3, "IgnoreCloud"))
+        self.assertIsNone(agent.steam_dialog_answer_js("pendingcloudsessions", 3, "KeepLocal"))  # never an answer Steam doesn't offer
+        self.assertIsNone(agent.steam_dialog_answer_js("cloudconflict", "7); evil(", "KeepLocal"))
+
+
 if __name__ == "__main__":
     unittest.main()

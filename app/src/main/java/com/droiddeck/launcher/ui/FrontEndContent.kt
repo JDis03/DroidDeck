@@ -289,6 +289,10 @@ private fun Content(
         }
         return
     }
+    if (selected == "library" && com.droiddeck.launcher.mblibrary.MbLibrary.ENABLED) {
+        MbLibraryPage(s, a, onSelect, modifier)
+        return
+    }
     if (selected == "games" || selected.startsWith("app:") || selected == "soundtracks" || selected.startsWith("sound:")) {
         Box(modifier) {
             LibraryPage(s, a, selected, onSelect, Modifier.fillMaxSize())

@@ -1,5 +1,8 @@
 package com.droiddeck.launcher.storage
 
+import com.droiddeck.launcher.files.guestFiles
+import com.droiddeck.launcher.files.guestNames
+import com.droiddeck.launcher.files.guestWalk
 import java.io.File
 
 object SteamStorage {
@@ -61,7 +64,7 @@ object SteamStorage {
 
     fun manifests(library: File): Listing? {
         val apps = File(library, "steamapps")
-        val names = apps.list() ?: return null
+        val names = apps.guestNames() ?: return null
         var complete = true
         val other = HashSet<Int>()
         val read = ArrayList<Manifest>()
@@ -82,7 +85,7 @@ object SteamStorage {
             }
             parseManifest(f, text)?.let(read::add)
         }
-        File(apps, "downloading").list()?.forEach { it.toIntOrNull()?.let(other::add) }
+        File(apps, "downloading").guestNames()?.forEach { it.toIntOrNull()?.let(other::add) }
         return Listing(read, other, complete)
     }
 
@@ -178,7 +181,7 @@ object SteamStorage {
 
     fun shortcuts(root: File): Map<Long, Shortcut>? = runCatching {
         val userdata = File(root, "userdata")
-        val users = if (userdata.exists()) userdata.listFiles() ?: return null else emptyArray()
+        val users = if (userdata.exists()) userdata.guestFiles() ?: return null else emptyArray()
         users.mapNotNull { File(it, "config/shortcuts.vdf").takeIf(File::isFile) }.flatMap { file ->
             val vdf = com.droiddeck.launcher.frontend.SteamAppInfo.readMap(java.nio.ByteBuffer.wrap(file.readBytes()).order(java.nio.ByteOrder.LITTLE_ENDIAN), null)
             (vdf["shortcuts"] as? Map<*, *>)?.values?.filterIsInstance<Map<*, *>>()?.mapNotNull { s ->
@@ -191,6 +194,11 @@ object SteamStorage {
         }
     }.getOrNull()
 
-    fun isStubPrefix(prefix: File): Boolean = prefix.walkTopDown().onEnter { !java.nio.file.Files.isSymbolicLink(it.toPath()) }
-        .none { it.isFile && it.name != "steam_autocloud.vdf" && !java.nio.file.Files.isSymbolicLink(it.toPath()) }
+    /** Holds nothing but links and steam_autocloud.vdf. An entry whose name is not text is unknown content: not a stub. */
+    fun isStubPrefix(prefix: File): Boolean {
+        var unnamed = false
+        val stub = com.droiddeck.launcher.files.GuestFiles.walk(prefix, enter = { !java.nio.file.Files.isSymbolicLink(it.toPath()) }, onUnnamed = { unnamed = true })
+            .none { it.isFile && it.name != "steam_autocloud.vdf" && !java.nio.file.Files.isSymbolicLink(it.toPath()) }
+        return stub && !unnamed
+    }
 }

@@ -22,6 +22,7 @@ import android.content.Intent;
 import android.content.IntentFilter;
 import android.os.BatteryManager;
 import android.os.Build;
+import android.os.PowerManager;
 import android.os.SystemClock;
 
 
@@ -493,6 +494,60 @@ public class HudMetrics {
             : String.format(Locale.ENGLISH, "%d%s", Math.round(value), unit);
     }
 
+    // =======================================================================
+    // Thermal state (Android's PowerManager thermal status; read-only)
+    // =======================================================================
+    private PowerManager thermalPm;
+    private PowerManager.OnThermalStatusChangedListener thermalListener;
+    private volatile int thermalCached = -1;
+
+    /**
+     * Starts following Android's thermal status through a PowerManager listener, so {@link #snapshot()} only
+     * reads a cached value (no binder call per sample). The HUD view calls this when it starts refreshing and
+     * {@link #stopThermal()} when it stops. Without it, snapshot() makes one plain read per call. API 29+.
+     */
+    public synchronized void startThermal() {
+        if (Build.VERSION.SDK_INT < 29 || thermalListener != null) return;
+        try {
+            PowerManager pm = (PowerManager) context.getSystemService(Context.POWER_SERVICE);
+            if (pm == null) return;
+            PowerManager.OnThermalStatusChangedListener l = status -> thermalCached = status;
+            thermalCached = pm.getCurrentThermalStatus();
+            pm.addThermalStatusListener(l);
+            thermalPm = pm;
+            thermalListener = l;
+        } catch (RuntimeException ignored) {
+            // No listener: snapshot() falls back to a plain read.
+        }
+    }
+
+    public synchronized void stopThermal() {
+        if (thermalListener == null) return;
+        try { thermalPm.removeThermalStatusListener(thermalListener); } catch (RuntimeException ignored) { }
+        thermalListener = null;
+        thermalPm = null;
+        thermalCached = -1;
+    }
+
+    /** THERMAL_STATUS_NONE (0) .. EMERGENCY (5), or null when the device has none (below API 29) or it can't be read. */
+    Integer thermalStatus() {
+        if (Build.VERSION.SDK_INT < 29) return null;
+        int v = thermalCached;
+        if (thermalListener == null) {
+            try {
+                PowerManager pm = (PowerManager) context.getSystemService(Context.POWER_SERVICE);
+                if (pm == null) return null;
+                v = pm.getCurrentThermalStatus();
+            } catch (RuntimeException e) {
+                return null;
+            }
+        }
+        return v >= 0 && v <= 5 ? v : null;
+    }
+
+    // =======================================================================
+    // Battery
+    // =======================================================================
     public static final class Battery {
         public final float watts;
         public final boolean charging;
@@ -747,21 +802,34 @@ public class HudMetrics {
         public final Integer gpuTempC;
         public final long ramUsedBytes;
         public final long ramTotalBytes;
-        public final float ramPercent;
-        public final Long vramUsedBytes;
-        public final Battery battery;
-        public final int[] perCorePercent;
-        public final int[] perCoreClockMhz;
-        public final Long swapUsedBytes;
-        public final Long swapTotalBytes;
-        public final Long netDownBps;
-        public final Long netUpBps;
+        public final float ramPercent;     // 0..100
+        public final Long vramUsedBytes;   // bytes or null
+        public final Battery battery;      // never null
+        // ---- Mega-only extras ----
+        public final int[] perCorePercent;  // per-core 0..100, -1 unknown (never null; may be empty)
+        public final int[] perCoreClockMhz; // per-core MHz, 0 unknown (never null; may be empty)
+        public final Long swapUsedBytes;    // bytes or null (no swap)
+        public final Long swapTotalBytes;   // bytes or null
+        public final Long netDownBps;       // bytes/sec down, or null (first sample / unreadable)
+        public final Long netUpBps;         // bytes/sec up, or null
+        /** Android's thermal status (PowerManager.THERMAL_STATUS_NONE 0 .. EMERGENCY 5), or null below API 29 / unreadable. */
+        public final Integer thermalStatus;
 
         Snapshot(Integer cpuPercent, Integer gpuPercent, Integer cpuClockMhz, Integer gpuClockMhz,
                  Integer cpuTempC, Integer gpuTempC, long ramUsedBytes, long ramTotalBytes,
                  float ramPercent, Long vramUsedBytes, Battery battery,
                  int[] perCorePercent, int[] perCoreClockMhz, Long swapUsedBytes, Long swapTotalBytes,
                  Long netDownBps, Long netUpBps) {
+            this(cpuPercent, gpuPercent, cpuClockMhz, gpuClockMhz, cpuTempC, gpuTempC, ramUsedBytes, ramTotalBytes,
+                 ramPercent, vramUsedBytes, battery, perCorePercent, perCoreClockMhz, swapUsedBytes, swapTotalBytes,
+                 netDownBps, netUpBps, null);
+        }
+
+        Snapshot(Integer cpuPercent, Integer gpuPercent, Integer cpuClockMhz, Integer gpuClockMhz,
+                 Integer cpuTempC, Integer gpuTempC, long ramUsedBytes, long ramTotalBytes,
+                 float ramPercent, Long vramUsedBytes, Battery battery,
+                 int[] perCorePercent, int[] perCoreClockMhz, Long swapUsedBytes, Long swapTotalBytes,
+                 Long netDownBps, Long netUpBps, Integer thermalStatus) {
             this.cpuPercent = cpuPercent;
             this.gpuPercent = gpuPercent;
             this.cpuClockMhz = cpuClockMhz;
@@ -779,6 +847,7 @@ public class HudMetrics {
             this.swapTotalBytes = swapTotalBytes;
             this.netDownBps = netDownBps;
             this.netUpBps = netUpBps;
+            this.thermalStatus = thermalStatus;
         }
 
         public String ramUsedText() { return formatBytesGb(ramUsedBytes); }
@@ -824,7 +893,7 @@ public class HudMetrics {
             usedBytes, totalBytes, ramPct, vram, battery,
             perCorePct, perCoreClk,
             swap == null ? null : swap[0], swap == null ? null : swap[1],
-            net == null ? null : net[0], net == null ? null : net[1]);
+            net == null ? null : net[0], net == null ? null : net[1], thermalStatus());
     }
 
     private Snapshot mangoSnapshot(MangoReadings m) {
@@ -843,7 +912,7 @@ public class HudMetrics {
             cpu != null ? cpu.getPerCore() : new int[0], perCoreClk,
             mem != null && mem.getSwapTotalBytes() > 0 ? mem.getSwapUsedBytes() : null,
             mem != null && mem.getSwapTotalBytes() > 0 ? mem.getSwapTotalBytes() : null,
-            net == null ? null : net[0], net == null ? null : net[1]);
+            net == null ? null : net[0], net == null ? null : net[1], thermalStatus());
     }
 
     private final java.util.Map<Integer, long[][]> lastTimeInState = new java.util.HashMap<>();

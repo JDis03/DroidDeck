@@ -1,0 +1,29 @@
+0144:trace:seh:RtlInitializeExtendedContext2 context 0000000100101050, context_flags 0x10000b, context_ex 000000000012F9E8, compaction_mask ffffffffffffffff.
+0144:warn:seh:dispatch_exception backtrace: --- Exception 0xe24c4a02.
+0144:trace:seh:dispatch_exception code=e24c4a02 (unknown) flags=1 addr=0000006FFF9F35F0
+0144:trace:seh:dispatch_exception rip=0000006fff9f35f0 rsp=000000000012fa10 rbp=000000000012fb60 eflags=00000242
+0144:trace:seh:dispatch_exception rax=000000000012fb68 rbx=0000000001050378 rcx=000000000012fa20 rdx=0000000000000001
+0144:trace:seh:dispatch_exception rsi=0000000000000000 rdi=0000000001050550  r8=0000000000000000  r9=0000000000000000
+0144:trace:seh:dispatch_exception r10=0000006fff9f35b0 r11=000000000000000f r12=0000000000000000 r13=000000000000005b
+0144:trace:seh:dispatch_exception r14=0000000000000014 r15=0000000000000000 mxcsr=00001fa0 cs=7830 ss=6f63
+0144:warn:seh:virtual_unwind backtrace: 0000006FFF9F35EC: L"kernelbase.dll" + 00000000000935EC.
+0144:warn:seh:virtual_unwind backtrace: 0000006FFFA598F0: L"kernelbase.dll" + 00000000000F98F0.
+0144:warn:seh:virtual_unwind backtrace: 0000007FED037E68: L"lua51.dll" + 0000000000047E68.
+0144:warn:seh:virtual_unwind backtrace: 0000007FED041DBF: L"lua51.dll" + 0000000000051DBF.
+0144:warn:seh:virtual_unwind backtrace: 0000007FECFFDE31: L"lua51.dll" + 000000000000DE31.
+0144:warn:seh:virtual_unwind backtrace: 0000007FED038191: L"lua51.dll" + 0000000000048191.
+0144:warn:seh:virtual_unwind backtrace: 0000007FED03ECCB: L"lua51.dll" + 000000000004ECCB.
+0144:warn:seh:virtual_unwind backtrace: 0000007FED057C5F: L"lua51.dll" + 0000000000067C5F.
+0144:warn:seh:virtual_unwind backtrace: 0000007FECFF2AB5: L"lua51.dll" + 0000000000002AB5.
+0144:trace:seh:call_seh_handlers calling handler 0000007FED037E90 (rec=000000000012FA20, frame=12fda0 context=000000000012F540, dispatch=000000000012F130)
+0144:trace:seh:RtlUnwindEx code=e24c4a02 flags=3 end_frame=000000000012FDA0 target_ip=0000007FECFF28E7
+0144:trace:seh:RtlUnwindEx rip=0000006fffefea0c rsp=000000000012e3c0 rbp=000000000012eac8 eflags=00000202
+0144:trace:seh:RtlUnwindEx rax=0000000000000000 rbx=0000006ffff90cb0 rcx=000000000012f540 rdx=0000007fecff28e7
+0144:trace:seh:RtlUnwindEx rsi=0000000001050378 rdi=0000000000000000  r8=000000000012fa20  r9=0000000000000002
+0144:trace:seh:RtlUnwindEx r10=000000000012f540 r11=000000000012f188 r12=000000000012f540 r13=000000000012fa20
+0144:trace:seh:RtlUnwindEx r14=000000000012f540 r15=000000000012fda0 mxcsr=00001fa0 cs=7830 ss=6f63
+0144:trace:seh:RtlUnwindEx calling handler 0000006FFFEFD580 (rec=000000000012FA20, frame=12ec30 context=000000000012F540, dispatch=000000000012E900)
+0144:trace:seh:RtlUnwindEx handler 0000006FFFEFD580 returned 1
+0144:trace:seh:RtlUnwindEx calling handler 0000007FED037E90 (rec=000000000012FA20, frame=12fda0 context=000000000012F540, dispatch=000000000012E900)
+0144:trace:seh:RtlUnwindEx handler 0000007FED037E90 returned 1
+0144:trace:seh:RtlRestoreContext returning to 0000007FECFF28E7 stack 000000000012FDA0

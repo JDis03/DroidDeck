@@ -36,7 +36,10 @@ volatile int g_fps_limit;
 static int64_t g_scene_due_ns;
 static atomic_int g_stream_on;
 static struct { unsigned ticks, ticks_late_2ms, commit_renders; int64_t tick_late_ns, tick_late_max_ns; } g_pace;
-static struct { unsigned ticks; } g_perf;
+static struct { unsigned ticks, held; } g_perf;
+static int frames_fired;
+static void fire_all_frames(void) { frames_fired++; }
+static int wl_display_flush_clients(void *display) { return 0; }
 static int64_t now_ns(void) { return clock_ns; }
 static void *wl_display_get_event_loop(void *display) { return display; }
 static struct wl_event_source *wl_event_loop_add_idle(void *loop, void (*func)(void *), void *data) {
@@ -254,6 +257,30 @@ int main(void) {
     clock_ns += 200000000LL;
     schedule_render();
     assert(idles_added == idles && g_fallback_armed == 1 && timers_armed == 1);
+
+    /* Steam's overlay plane up and the game's frame not in yet: the tick holds the scene for the game's
+       frame (one scene per game frame) and still sends every program its frame callback */
+    tick(t += refresh);
+    run_idle();
+    r0 = renders;
+    g_hud_surface = &g_display_storage; g_hud_fresh = 0; g_hud_last_ns = clock_ns;
+    arrive(1 * ms);
+    run_idle();
+    assert(renders == r0);
+    for (int i = 0; i < 3; i++) tick(t += refresh);
+    assert(renders == r0 && g_perf.held >= 1 && frames_fired >= 1);
+    /* the game's frame arrives: drawn */
+    g_hud_fresh = 1;
+    tick(t += refresh);
+    assert(renders == r0 + 1);
+    /* a window change at the tick draws at once even while the overlay waits */
+    g_hud_fresh = 0; g_hud_last_ns = clock_ns;
+    arrive(1 * ms);
+    window_requests = 1;
+    tick(t += refresh);
+    window_requests = 0;
+    assert(renders == r0 + 2);
+    g_hud_surface = NULL;
     g_rendered_tick_ns = g_tick_vsync_ns;
     g_tick_spare = 0; g_scene_queues = 1;
     assert(!tick_takes_scene());

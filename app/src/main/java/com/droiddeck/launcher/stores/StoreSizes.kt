@@ -1,5 +1,6 @@
 package com.droiddeck.launcher.stores
 
+import com.droiddeck.launcher.files.guestWalk
 import android.content.Context
 import android.util.Log
 import androidx.compose.runtime.mutableStateMapOf
@@ -108,7 +109,7 @@ object StoreSizes {
             CompletableFuture.supplyAsync({
                 val c = cache(app, game.sidecar.store)
                 c.get("disk:${game.sidecar.id}", version)
-                    ?: game.folder.walkTopDown().filter { it.isFile && !it.name.startsWith(".droiddeck") }
+                    ?: game.folder.guestWalk().filter { it.isFile && !it.name.startsWith(".droiddeck") }
                         .sumOf { it.length() }.also { c.put("disk:${game.sidecar.id}", version, it) }
             }, pool).thenApply { it.takeIf { bytes -> bytes > 0 } }.exceptionally { error ->
                 Log.w(TAG, "$key: disk size resolution failed", error)

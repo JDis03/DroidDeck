@@ -8,6 +8,12 @@ import unittest
 
 from test_vk_pending_completion import function
 
+# MaliBridge keeps its own gamescope pack, which has no scanout wait (upstream 0146/0147): display buffers keep the
+# host-side fence wait (ahb_swapchain.c '!ab->display'), so the display-buffer release-at-latch cases do not apply.
+_AHB = (Path(__file__).resolve().parents[2] / 'app/src/main/cpp/waylandcomp/src/ahb_swapchain.c').read_text()
+DISPLAY_KEEPS_HOST_WAIT = '!ab->display && dmabuf_fd >= 0' in _AHB
+display_case = unittest.skipIf(DISPLAY_KEEPS_HOST_WAIT, 'display buffers keep the host-side wait on this line')
+
 ROOT = Path(__file__).resolve().parents[2]
 SRC = ROOT / 'app/src/main/cpp/waylandcomp/src'
 
@@ -169,18 +175,21 @@ class ZeroCopyReleaseAtLatchTest(unittest.TestCase):
                                 capture_output=True, text=True, timeout=10)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    @display_case
     def test_display_buffer_released_at_latch_when_fence_attaches(self):
         self.scenario(1, 1, 0)
 
     def test_swapchain_buffer_released_at_latch_when_fence_attaches(self):
         self.scenario(0, 1, 0)
 
+    @display_case
     def test_display_buffer_waits_for_fence_when_kernel_cannot_attach(self):
         self.scenario(1, 0, 0)
 
     def test_swapchain_buffer_waits_for_fence_when_kernel_cannot_attach(self):
         self.scenario(0, 0, 0)
 
+    @display_case
     def test_signalled_fence_releases_without_waiting(self):
         self.scenario(1, 0, 1)
 

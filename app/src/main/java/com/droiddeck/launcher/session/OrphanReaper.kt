@@ -42,7 +42,7 @@ object OrphanReaper {
             val name = try { File(entry, "cmdline").readText().substringBefore('\u0000') } catch (e: Exception) { "?" }
             if (!matching(name)) return@forEach
             try {
-                android.os.Process.killProcess(pid)
+                com.droiddeck.launcher.core.SignalLedger.kill(pid, "leftover of an earlier session ($reason)")
                 killed++
                 Log.i(TAG, "killed leftover $pid ($name) - $reason")
             } catch (e: Exception) {

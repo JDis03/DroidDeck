@@ -284,6 +284,8 @@ internal fun GameDetail(
                 }
             }
             if (StoresMotion.heroLands) header() else Rise(1) { header() }
+            if (com.droiddeck.launcher.mblibrary.MbLibrary.ENABLED && !s.shortcutPicker && game != null && source == Library.SOURCE_STEAM && game.library != Library.ADDED)
+                Rise(2) { Box(Modifier.padding(top = 10.dp)) { MbLibraryLink(game.appId, stacked) } }
             if (tab != null) Rise(2) {
                 Column(Modifier.fillMaxWidth().padding(top = ActionGap), verticalArrangement = Arrangement.spacedBy(ActionGap)) {
                     val labels = tabs.map { t ->

@@ -340,9 +340,12 @@ class DrawerActions(
     val onRelativeMouseMode: (Int) -> Unit = {},
     val directCursor: Boolean = false,
     val onDirectCursor: (Boolean) -> Unit = {},
+    val mouseCursorKeep: Boolean = false,
+    val onMouseCursorKeep: (Boolean) -> Unit = {},
     val onTouch: (String) -> Unit,
     val onInputSettings: () -> Unit = {},
     val onInputSelection: (com.droiddeck.launcher.input.InputRole?) -> Unit = {},
+    val inputGame: String? = null, // the game with focus: the input picker keeps its choice for it
     val onGestureSettings: () -> Unit = {},
     val touchActive: String = "",
     val directHoldBehavior: String = MOUSE_BEHAVIOR_CLICK,
@@ -363,6 +366,9 @@ class DrawerActions(
     val onTextureAnisotropy: (Int?) -> Unit = {},
     val onTextureLodBias: (String?) -> Unit = {},
     val onSelectMenuMode: () -> Unit = {},
+    /** Controller as mouse and keyboard for this game; null hides the row (Steam sessions, switched off). */
+    val padKbm: Boolean? = null,
+    val onPadKbm: (Boolean) -> Unit = {},
     val onSecondScreenMode: (SecondScreenMode) -> Unit,
     val onSecondScreenDisplay: (Int) -> Unit,
     val onLaunchAndroidApp: (HomeApp.LaunchableApp, Int?) -> Unit,
@@ -390,6 +396,7 @@ class DrawerActions(
     val unfoldedControlsWithController: Boolean = false,
     val onUnfoldedControlsWithController: (Boolean) -> Unit = {},
     val onShareLogs: () -> Unit,
+    val onSendLogs: () -> Unit = {},
     val onStop: () -> Unit,
     val onStopFrom: ((androidx.compose.ui.geometry.Rect?) -> Unit)? = null,
     val onClose: () -> Unit,
@@ -711,7 +718,7 @@ private fun DrawerControllerPage(host: MenuHost, a: DrawerActions, padConnected:
     val padTag = if (padConnected) stringResource(R.string.drawer_tag_controller) else null
     val noPadTag = if (padConnected) null else stringResource(R.string.drawer_tag_no_controller)
     SettingsGroup(stringResource(R.string.drawer_section_input), key = "controller-input") {
-        InputQuickSettings(host, desktop = a.desktop, onChanged = a.onInputSelection, onEdit = a.onInputSettings, track = track)
+        InputQuickSettings(host, desktop = a.desktop, onChanged = a.onInputSelection, onEdit = a.onInputSettings, track = track, game = a.inputGame)
     }
     val c = a.controller
     val padTypes = listOf(SessionPrefs.CONTROLLER_DECK to stringResource(R.string.mode_controller_deck),
@@ -779,6 +786,10 @@ private fun DrawerControllerPage(host: MenuHost, a: DrawerActions, padConnected:
             ToggleRow(host, "direct-cursor", stringResource(R.string.input_touch_cursor),
                 stringResource(R.string.input_touch_cursor_hint), a.directCursor,
                 chipModifier = track("direct-cursor"), onChange = a.onDirectCursor)
+        if (a.steam)
+            ToggleRow(host, "mouse-cursor-keep", stringResource(R.string.drawer_mouse_cursor_keep),
+                stringResource(R.string.drawer_mouse_cursor_keep_hint), a.mouseCursorKeep,
+                chipModifier = track("mouse-cursor-keep"), onChange = a.onMouseCursorKeep)
         when (a.touchActive) {
             SessionPrefs.TOUCH_GESTURES -> ActionRow(stringResource(R.string.gesture_settings), null,
                 stringResource(R.string.ctrl_edit), a.onGestureSettings, modifier = track("gesture-settings"))
@@ -787,6 +798,11 @@ private fun DrawerControllerPage(host: MenuHost, a: DrawerActions, padConnected:
                     MOUSE_BEHAVIOR_CLICK to stringResource(R.string.gesture_right_click),
                     MOUSE_BEHAVIOR_HOLD to stringResource(R.string.gesture_hold_right)),
                 a.directHoldBehavior, chipModifier = track("long-press"), onPick = a.onDirectHoldBehavior)
+        }
+        a.padKbm?.let { on ->
+            ToggleRow(host, "pad-kbm", stringResource(R.string.drawer_pad_kbm),
+                stringResource(R.string.drawer_pad_kbm_hint), on,
+                chipModifier = track("pad-kbm"), onChange = a.onPadKbm)
         }
     }
     a.pen?.let { PenSettingsGroup(host, it, track = track, onPick = a.onPen) }
@@ -889,7 +905,16 @@ private fun DrawerPerformancePage(host: MenuHost, a: DrawerActions, track: (Stri
             SessionPrefs.FPS_LIMIT_OFF..SessionPrefs.FPS_LIMIT_MAX, step = 5,
             format = { if (it <= SessionPrefs.FPS_LIMIT_OFF) offLabel else it.toString() },
             modifier = track("fps-limit"),
-            onChange = { a.onFpsLimit(if (it <= SessionPrefs.FPS_LIMIT_OFF) 0 else it) })
+            onChange = { a.onFpsLimit(SessionPrefs.fpsLimitFromSlider(it)) })
+        if (a.direct) SettingsRow(stringResource(R.string.drawer_frame_limit_presets), null) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                SessionPrefs.FPS_LIMIT_PRESETS.forEach { fps ->
+                    SecondaryButton(stringResource(R.string.drawer_frame_limit_chip, fps), compact = true) {
+                        a.onFpsLimit(SessionPrefs.fpsLimitFromSlider(fps))
+                    }
+                }
+            }
+        }
         if (a.steam && !a.direct && a.onQam != null) SettingsRow(
             stringResource(R.string.drawer_frame_limit), stringResource(R.string.drawer_frame_limit_steam_hint),
         ) {
@@ -1062,6 +1087,21 @@ private fun DrawerSessionPage(host: MenuHost, a: DrawerActions, track: (String) 
                 progress = com.droiddeck.launcher.session.SessionLogShare.progress) {
                 host.open = null
                 a.onShareLogs()
+            }
+        }
+        // MaliBridge: Send logs to MaliBridge and the last upload's code.
+        SettingsRow(stringResource(R.string.drawer_send_logs), stringResource(R.string.logsend_row_hint)) {
+            DrawerOutlineButton(sendLogsButtonText(), modifier = track("send-logs")) {
+                host.open = null
+                a.onSendLogs()
+            }
+        }
+        val ctx = LocalContext.current
+        com.droiddeck.launcher.session.LogUpload.lastCode(ctx)?.let { code ->
+            SettingsRow(stringResource(R.string.logsend_last_code, code), null) {
+                DrawerOutlineButton(stringResource(R.string.logsend_copy), modifier = track("copy-log-code")) {
+                    com.droiddeck.launcher.session.LogUpload.copy(ctx, code)
+                }
             }
         }
     } }
@@ -1728,6 +1768,7 @@ private fun SelectedGameProfileGroup(host: MenuHost, a: DrawerActions, track: (S
                     ),
                 )
             }
+            profile.knownGames?.let { ProfileSummaryRow(stringResource(R.string.known_games_set_by), it) }
             if (profile.windowsComponentNames.isNotEmpty()) {
                 ProfileSummaryRow(
                     stringResource(R.string.wincomp_title),
@@ -1988,7 +2029,8 @@ internal fun ComponentDownloadsDrawerGroup(
                                     detail = when {
                                         stored -> stringResource(R.string.wincomp_downloaded)
                                         progress != null -> if (progress < 0) stringResource(R.string.wincomp_downloading, item.file.removeSuffix(".wcp")) else "$progress%"
-                                        else -> item.release + " · " + stringResource(R.string.common_size_mb, item.size / 1048576.0)
+                                        else -> item.release + " · " + stringResource(R.string.common_size_mb, item.size / 1048576.0) +
+                                            (if (item.release == ComponentsManager.DD_NIGHTLY) " · " + stringResource(R.string.comp_channel_nightly_untested) else "")
                                     },
                                     focusRequester = if (row == firstAvailable) firstItemFocus else null,
                                     modifier = rowModifier,

@@ -23,6 +23,11 @@ import java.util.WeakHashMap
 import com.droiddeck.launcher.BuildConfig
 import com.droiddeck.launcher.QuestXrActivity
 
+/**
+ * A faint bottom-right tag on every screen of a local developer build; stable and preview builds draw none,
+ * and neither does any MaliBridge build players get: releases and test builds alike carry a DROIDDECK_MALI_RELEASE
+ * name (BuildConfig.MALI_RELEASE). Players asked for it to go: it sat over their games (never again).
+ */
 object BuildWatermark {
     private const val TITLE_LIMIT = 80
     private val activities = WeakHashMap<Activity, Unit>()
@@ -34,8 +39,10 @@ object BuildWatermark {
         commit: String = BuildConfig.SOURCE_COMMIT,
         title: String = BuildConfig.PR_TITLE,
         branch: String = BuildConfig.BUILD_BRANCH,
+        maliStable: Boolean = BuildConfig.MALI_STABLE,
+        maliRelease: String = BuildConfig.MALI_RELEASE,
     ): List<String>? {
-        if (ci && pr <= 0) return null
+        if (pr <= 0 && (ci || maliStable || maliRelease.isNotBlank())) return null
         val hash = commit.take(7).ifEmpty { "unknown" }
         val head = if (pr > 0) "PR-$pr | $hash" else "LOCAL | $hash"
         val detail = (if (pr > 0) title else branch).trim()

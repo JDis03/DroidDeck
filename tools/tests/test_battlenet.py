@@ -155,6 +155,26 @@ class ProtonRunOptionsTest(Temp):
         self.assertEqual(env["STEAM_COMPAT_DATA_PATH"], prefix)
         self.assertEqual(STORE["battlenet"](argv[2:], env={}), [STORE["BATTLENET"], "launch", "Fen"])
 
+    def test_a_data_clear_with_only_the_proton_depot_registers_droiddeck_proton_first(self):
+        shutil.rmtree(self.root / "compatibilitytools.d")
+        depot = self.root / "steamapps/common/Proton Experimental (ARM64)"
+        (depot / "files/bin-arm64").mkdir(parents=True)
+        self.write("Steam/steamapps/common/Proton Experimental (ARM64)/proton", b"#!/bin/sh\n", 0o755)
+        setup = str(self.write("Download/Battle.net-Setup.exe", b"MZ"))
+        env = {"HOME": str(self.tmp / "home"), "XDG_DATA_HOME": str(self.tmp / "home/.local/share")}
+        with mock.patch.dict(os.environ, env), mock.patch.dict(RUN, {"BIN_DIR": str(BIN)}), \
+                contextlib.redirect_stderr(open(os.devnull, "w")):
+            status, calls = self.run_main(["--window", "--prefix", "2596113170", setup])
+        self.assertIsNone(status)
+        entry = str(self.root / "compatibilitytools.d/droiddeck-proton-arm64/droiddeck-proton")
+        self.assertEqual(calls[0][1][:2], [entry, "waitforexitandrun"])
+
+    def test_nothing_to_register_still_says_no_proton(self):
+        shutil.rmtree(self.root / "compatibilitytools.d")
+        setup = str(self.write("Download/Battle.net-Setup.exe", b"MZ"))
+        with mock.patch.dict(RUN, {"register_tools": lambda root: None}):
+            self.assertEqual(self.run_main(["--window", setup]), (69, []))
+
     def test_a_bad_prefix_or_verb_is_refused(self):
         setup = str(self.write("Download/setup.exe", b"MZ"))
         for argv in (["--prefix", "0", setup], ["--prefix", "07", setup], ["--prefix", "4294967296", setup],

@@ -52,7 +52,9 @@ object StoresState {
     internal fun publishDownloads(list: List<DownloadEntry>) {
         latestDownloads = list
         val now = android.os.SystemClock.uptimeMillis()
-        if (now - notifiedAt >= 1000) { notifiedAt = now; com.droiddeck.launcher.stores.download.StoreDownloadService.tick() }
+        // Throttled while rows run; a list with nothing running always reaches the service, so it can stop.
+        val running = list.any { it.state == com.droiddeck.launcher.stores.download.DownloadState.RUNNING }
+        if (!running || now - notifiedAt >= 1000) { notifiedAt = now; com.droiddeck.launcher.stores.download.StoreDownloadService.tick() }
         val keys = list.mapTo(HashSet()) { it.key }
         for (e in list) rows.getOrPut(e.key) { mutableStateOf(null) }.value = e
         for ((k, holder) in rows) if (k !in keys) holder.value = null
@@ -358,9 +360,9 @@ object StoresState {
         main.post { libraryListener?.invoke() }
     }
 
-    fun logLine(raw: String) {
+    fun logLine(raw: String, warn: Boolean = false) {
         val text = StoreLog.redactLine(raw)
-        Log.i(TAG, text)
+        if (warn) Log.w(TAG, text) else Log.i(TAG, text)
         val app = appContext ?: return
         StoreLogFiles.stamped(app, text)
     }

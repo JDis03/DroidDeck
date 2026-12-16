@@ -92,6 +92,15 @@ class MangoReadingsTest {
         assertNull(readings().battery())
     }
 
+    @Test fun aZeroVramTotalIsNoReading() {
+        // Mali has no KGSL total: GpuMemComponent's file then says 0, and the HUD showed "0 GB VRAM".
+        val f = File(tmp.root, MangoReadings.VRAM_FILE).apply { parentFile!!.mkdirs() }
+        f.writeText("0\n")
+        assertNull(readings().vramBytes())
+        f.writeText("1800000000\n")
+        assertEquals(1_800_000_000L, readings().vramBytes())
+    }
+
     @Test fun gpuLoadIsTheLeadingNumber() {
         val f = File(tmp.root, "perf_now").apply { writeText("  6 %\n") }
         assertEquals(6.0, MangoReadings.leadingNumber(f)!!, 0.0)

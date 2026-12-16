@@ -1,6 +1,8 @@
 package com.droiddeck.launcher.session
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Assert.assertNull
 import org.junit.Test
 
@@ -50,5 +52,59 @@ class SessionLaunchFailureTest {
             "== STEP 12:00:00 starting the Steam client", "== steam exited rc=132",
             "== droiddeck-session Fri Oct 23 12:01:00 mode=steam",
         ))
+    }
+
+    @Test fun desktopOnTheWrongRuntimeHasARuntimeHint() {
+        assertEquals(SessionLaunchFailure.DESKTOP_RUNTIME_MISMATCH, find(
+            "== droiddeck-desktop 2026-11-02 06:30:58 UTC 1280x720",
+            "kwriteconfig6: /usr/lib/libQt6Core.so.6: version `Qt_6.12' not found (required by kwriteconfig6)",
+            "startplasma-wayland: /usr/lib/libQt6Core.so.6: version `Qt_6.12' not found (required by startplasma-wayland)",
+        ))
+    }
+
+    @Test fun otherLoaderLinesAreNotBlamedOnTheRuntime() {
+        assertNull(find("foo: /usr/lib/libc.so.6: version `GLIBC_2.43' not found (required by foo)"))
+        assertNull(find("Qt_6.12 is a version string"))
+    }
+
+    @Test fun aNewerSessionStartClearsAnOldRuntimeMismatch() {
+        assertNull(find(
+            "foo: version `Qt_6.12' not found",
+            "== droiddeck-session start",
+        ))
+    }
+
+    @Test fun aSteamSessionEndedForAMissingBridgeServerSaysSo() {
+        // droiddeck-session's own lines when the Mali bridge server never opened its socket.
+        assertEquals(SessionLaunchFailure.BRIDGE_NOT_USABLE, find(
+            "== droiddeck-session Wed Nov  4 21:00:00 UTC 2026 mode=steam",
+            "== vkbridge: no server socket after 10000 ms at /data/x/server.sock (gave up at 10000 ms)",
+            "== vulkan driver: Mali bridge requested but NOT usable (icd /usr/local/share/vkbridge/droidbridge_icd.json, socket /data/x/server.sock; missing: socket)",
+            "== vulkan driver: the Steam session cannot start without the Mali bridge; ending it",
+        ))
+        // The desktop goes on without the bridge: no hint from the "NOT usable" line alone.
+        assertNull(find(
+            "== droiddeck-session Wed Nov  4 21:00:00 UTC 2026 mode=lxqt",
+            "== vulkan driver: Mali bridge requested but NOT usable (icd x, socket y; missing: socket)",
+        ))
+        assertNull(find(
+            "== vulkan driver: the Steam session cannot start without the Mali bridge; ending it",
+            "== droiddeck-session Wed Nov  4 21:01:00 UTC 2026 mode=steam",
+        ))
+    }
+    @Test fun aBridgeServerThatFoundTheDriverTooOldSaysSo() {
+        // a player log (Note 8 Mali-G71, Android 9): the server's own lines in vkbridge-server.log when the
+        // driver is older than Vulkan 1.1 (bridge olddriver_test); the session then ends for a missing bridge.
+        assertTrue(SessionLaunchFailure.bridgeDriverTooOld(sequenceOf(
+            "15:23:42.249 vkbridge-server I self-test: loader Vulkan 1.1, 1 physical device(s)",
+            "15:23:42.250 vkbridge-server E self-test: this phone's GPU driver is too old: Mali-G71, Vulkan 1.0.66, driver 0x03001000, has no vkGetPhysicalDeviceProperties2 (MaliBridge needs Vulkan 1.1); this GPU is not served",
+            "15:23:42.250 vkbridge-server E the GPU driver is too old for MaliBridge (Vulkan 1.0); nothing to serve",
+        )))
+        // the player's own test49 log: a crash, not a known old driver
+        assertFalse(SessionLaunchFailure.bridgeDriverTooOld(sequenceOf(
+            "15:23:42.249 vkbridge-server I self-test: loader Vulkan 1.1, 1 physical device(s)",
+            "vkbridge-server E crashed with signal 11 (code 1, address 0x0) in (no Vulkan call), pc 0x0 (?+0x0)",
+            "== vkbridge server exited with status 139",
+        )))
     }
 }

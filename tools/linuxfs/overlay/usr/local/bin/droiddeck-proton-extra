@@ -6,6 +6,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.request
 
@@ -58,14 +59,83 @@ def release_asset(source, tag):
     raise SystemExit("droiddeck-proton-extra: %s has no ARM64 asset" % tag)
 
 
+# MaliBridge installs only DroidDeck-Proton builds it validated on Mali when "droiddeck" is asked for without a tag (the app
+# writes its list to VALIDATED_FILE; this copy is used when the file is missing and must match steam-compatibility's
+# VALIDATED_OWN_BUILDS and the app's ProtonExtras.VALIDATED_OWN: tools/tests/test_proton_pin.py). The list is in preference
+# order: the first is the default (11-11.10, the build tested most), tried first; the next if a release vanished.
+# DD_PROTON_PIN=off: newest.
+VALIDATED_OWN_BUILDS = ("DroidDeck-Proton-11-11.10", "DroidDeck-Proton-11-11.11")
+VALIDATED_FILE = "/etc/droiddeck/proton-validated"
+
+
+def version_key(name):
+    return [int(n) for n in re.findall(r"\d+", re.sub(r"(?i)aarch64|arm64|x86_64|x86-64|amd64", " ", name))]
+
+
+def validated_tags(environ=None):
+    """The validated DroidDeck-Proton release tags in preference order (the default first), or None when the pin is off."""
+    environ = os.environ if environ is None else environ
+    if environ.get("DD_PROTON_PIN", "1").strip().lower() in ("0", "off", "false", "no"):
+        return None
+    names = None
+    try:
+        with open(environ.get("DD_PROTON_VALIDATED_FILE") or VALIDATED_FILE, encoding="utf-8", errors="replace") as f:
+            names = [line.strip() for line in f if line.strip() and not line.lstrip().startswith("#")]
+    except OSError:
+        pass
+    return list(names or VALIDATED_OWN_BUILDS)
+
+
+def pinned_asset(tags):
+    """(tag, url, sums) of the first validated release (in preference order) that is still published."""
+    for tag in tags:
+        try:
+            return release_asset("droiddeck", tag)
+        except (urllib.error.URLError, OSError, ValueError, SystemExit) as e:
+            log("%s is not available (%s)" % (tag, e))
+    raise SystemExit("droiddeck-proton-extra: none of the validated DroidDeck-Proton builds could be found")
+
+
+# curl exits a transfer cut short with these (56 recv failure, 18 partial file, 52 empty reply, 55 send failure, 28 timeout,
+# 35 TLS handshake); its --retry does not cover a connection dropped mid-transfer. A player log (vivo MT8799, ~100 KB/s):
+# 'curl: (56) Recv failure: Software caused connection abort' after 2.5 of 596.5 MB ended the install until a later session.
+# Each try resumes (-C -) what arrived; a try that adds nothing counts towards STALLED_TRIES, one that adds bytes resets it.
+TRANSIENT_CURL = (18, 28, 35, 52, 55, 56)
+STALLED_TRIES = 3
+MAX_TRIES = 40
+RETRY_WAIT_S = 5
+
+
+def _nap(seconds):
+    time.sleep(seconds)
+
+
+def _size(path):
+    try:
+        return os.path.getsize(path)
+    except OSError:
+        return 0
+
+
 def download(url, path):
     log("downloading %s" % os.path.basename(path))
-    rc = subprocess.call([
-        "curl", "-fL", "--retry", "5", "--retry-delay", "3", "--retry-connrefused",
-        "-C", "-", "-A", USER_AGENT, "-o", path, url])
-    if rc != 0:
-        raise SystemExit("droiddeck-proton-extra: download failed (curl %d)" % rc)
-    log("downloaded %.0f MB" % (os.path.getsize(path) / 1048576.0))
+    stalled = 0
+    for attempt in range(1, MAX_TRIES + 1):
+        before = _size(path)
+        rc = subprocess.call([
+            "curl", "-fL", "--retry", "5", "--retry-delay", "3", "--retry-connrefused",
+            "-C", "-", "-A", USER_AGENT, "-o", path, url])
+        if rc == 0:
+            break
+        if rc not in TRANSIENT_CURL:
+            raise SystemExit("droiddeck-proton-extra: download failed (curl %d)" % rc)
+        stalled = 0 if _size(path) > before else stalled + 1
+        if stalled >= STALLED_TRIES or attempt == MAX_TRIES:
+            raise SystemExit("droiddeck-proton-extra: download failed (curl %d, %d tries, %.1f MB kept for the next try)" % (
+                rc, attempt, _size(path) / 1048576.0))
+        log("interrupted (curl %d) at %.1f MB, resuming in %d s (try %d)" % (rc, _size(path) / 1048576.0, RETRY_WAIT_S, attempt + 1))
+        _nap(RETRY_WAIT_S)
+    log("downloaded %.0f MB" % (_size(path) / 1048576.0))
 
 
 def verify(path, sums_url):
@@ -136,7 +206,8 @@ def main():
 
     local = None
     if what in SOURCES:
-        tag, url, sums = release_asset(what, tag) if tag else pick_asset(what)
+        pinned = validated_tags() if what == "droiddeck" and not tag else None
+        tag, url, sums = release_asset(what, tag) if tag else pinned_asset(pinned) if pinned else pick_asset(what)
         if not url:
             raise SystemExit("droiddeck-proton-extra: no ARM64 build published for %s" % what)
         log("%s -> %s" % (what, tag))

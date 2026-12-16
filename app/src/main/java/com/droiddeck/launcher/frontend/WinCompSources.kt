@@ -9,7 +9,7 @@ import java.io.File
 import java.util.Locale
 
 object WinCompSources {
-    enum class Origin { STEAM, GOG, EPIC, AMAZON, STEAM_NAME, FOLDER, XBOX, UBISOFT }
+    enum class Origin { STEAM, GOG, EPIC, AMAZON, STEAM_NAME, FOLDER, XBOX, UBISOFT, EXIT }
 
     data class Finding(val component: String?, val original: String, val origin: Origin, val auto: Boolean, val args: List<String> = emptyList())
 
@@ -83,6 +83,25 @@ object WinCompSources {
         }
     }
 
+    /** The start guard's <compat>/missing-dlls.json (steam-compatibility note_missing_dlls): DLLs a start of the game [key] could not
+     *  find. Each one a component provides is an automatic finding (the app installs it before the next start, as a store's own
+     *  list would); others are listed, not picked. A missing, unreadable or other-version file finds nothing. */
+    fun missingDlls(file: File, key: String): List<Finding> = runCatching {
+        if (!file.isFile || file.length() > 1L shl 20) return emptyList()
+        val root = JSONObject(file.readText())
+        if (root.optInt("version") != 1) return emptyList()
+        val game = root.optJSONObject("games")?.optJSONObject(key) ?: return emptyList()
+        val neededBy = game.optString("needed_by")
+        val dlls = game.optJSONArray("dlls") ?: return emptyList()
+        (0 until dlls.length()).mapNotNull { dlls.optString(it).takeIf { d -> d.isNotEmpty() && d.length < 128 } }.distinct().map { dll ->
+            val component = DependencyDetector.componentForDll(dll)
+            Finding(component, dll, Origin.EXIT, component != null, listOfNotNull(dll, neededBy.takeIf { it.isNotEmpty() }))
+        }
+    }.getOrDefault(emptyList())
+
+    fun missingDllsFile(context: Context): File =
+        File(com.droiddeck.launcher.runtime.LinuxRuntime.rootDir(context), "root/.local/share/droiddeck-compat/missing-dlls.json")
+
     /** The prerequisite installers a Ubisoft manifest lists, with `$INSTALL_DIR` dropped. */
     internal fun ubisoftInstallRuns(setup: String?): List<String> {
         val runs = setup?.let { runCatching { org.json.JSONObject(it).optJSONArray("installRuns") }.getOrNull() } ?: return emptyList()
@@ -138,6 +157,7 @@ object WinCompSources {
         folder?.let { DependencyDetector.detect(it) }?.forEach { rec ->
             out += Finding(rec.componentName, rec.reason, Origin.FOLDER, false, listOf(rec.reason, rec.kind.name))
         }
+        AutoComponents.appKey(game)?.let { key -> out += missingDlls(missingDllsFile(context), key) }
         return out
     }
 }

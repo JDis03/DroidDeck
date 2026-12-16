@@ -25,6 +25,8 @@ internal class SessionSuspendController(
     private val clockControl: File? = null,
     private val mapClockControl: (File) -> Unit = {},
     private val nowNanos: () -> Long = System::nanoTime,
+    /** MaliBridge: false while the player's RAM cap is set (Performance > RAM cap, kept from 0.5.5; upstream #2853 removed it). */
+    private val readBackAllowed: () -> Boolean = { true },
     private val pagedOut: (processes: Int, unacknowledged: Int, residentKb: Long, swapKb: Long, swapBeforeKb: Long, millis: Long) -> Unit =
         { _, _, _, _, _, _ -> },
     private val pagedIn: (processes: Int, swapKb: Long, swapBeforeKb: Long, availableKb: Long, millis: Long) -> Unit =
@@ -36,6 +38,9 @@ internal class SessionSuspendController(
         val pid: Int,
         val started: Long,
         val role: Role,
+        /** A helper that is not the session's descendant (the Mali bridge's server): stopped after the
+         *  guest's threads and continued before the guest, so its clients find it running again. */
+        val outside: Boolean = false,
     )
 
     private data class ProcessInfo(
@@ -71,7 +76,7 @@ internal class SessionSuspendController(
                 for (helper in helpers) {
                     if (records.values.any { it.pid == helper && it.role == Role.HELPER_ROOT }) continue
                     readProcess(helper)?.let {
-                        records[it.pid to it.started] = ProcessRecord(it.pid, it.started, Role.HELPER_ROOT)
+                        records[it.pid to it.started] = ProcessRecord(it.pid, it.started, Role.HELPER_ROOT, outside = !descendsFrom(it, root.pid))
                     }
                 }
                 if (pageOut) pageOut(records, root.pid, helpers)
@@ -196,7 +201,10 @@ internal class SessionSuspendController(
         }
         byPid[root]?.let { records[it.pid to it.started] = ProcessRecord(it.pid, it.started, Role.SESSION_ROOT) }
         for (helper in liveHelpers) {
-            byPid[helper]?.let { records[it.pid to it.started] = ProcessRecord(it.pid, it.started, Role.HELPER_ROOT) }
+            byPid[helper]?.let {
+                val outside = records[it.pid to it.started]?.outside ?: false
+                records[it.pid to it.started] = ProcessRecord(it.pid, it.started, Role.HELPER_ROOT, outside)
+            }
         }
     }
 
@@ -332,7 +340,7 @@ internal class SessionSuspendController(
         if (targets.isEmpty() || closing) return
         val before = memoryKb(targets).second
         val (total, available) = meminfoKb()
-        if (!canTake(before, total, available)) {
+        if (!readBackAllowed() || !canTake(before, total, available)) {
             pagedIn(0, before, before, available, 0)
             return
         }
@@ -402,10 +410,21 @@ internal class SessionSuspendController(
 
     private fun stop(records: List<ProcessRecord>) {
         for (record in records.filter { it.role == Role.SESSION_ROOT }) send(record, SIGSTOP)
-        for (record in records.filter { it.role == Role.HELPER_ROOT }) send(record, SIGSTOP)
+        for (record in records.filter { it.role == Role.HELPER_ROOT && !it.outside }) send(record, SIGSTOP)
         for (record in records.filter { it.role == Role.SESSION_CHILD || it.role == Role.HELPER_CHILD }) {
             stopThreads(record)
         }
+        for (record in records.filter { it.role == Role.HELPER_ROOT && it.outside }) send(record, SIGSTOP)
+    }
+
+    private fun descendsFrom(process: ProcessInfo, root: Int): Boolean {
+        var parent = process.parent
+        repeat(64) {
+            if (parent == root) return true
+            if (parent <= 1) return false
+            parent = (try { readProcess(parent) } catch (_: Exception) { null })?.parent ?: return false
+        }
+        return false
     }
 
     private fun stopThreads(record: ProcessRecord) {
@@ -424,7 +443,7 @@ internal class SessionSuspendController(
 
     private fun restore(records: List<ProcessRecord>): Boolean {
         val ordered = records.sortedBy {
-            when (it.role) {
+            if (it.role == Role.HELPER_ROOT && it.outside) -1 else when (it.role) {
                 Role.SESSION_ROOT -> 0
                 Role.HELPER_ROOT -> 1
                 Role.SESSION_CHILD -> 2

@@ -94,11 +94,17 @@ class StoreLoginActivity : ComponentActivity() {
 
     private fun dp(value: Int): Int = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, value.toFloat(), resources.displayMetrics).toInt()
 
+    /** This window's sign-in, one line of result in the stores log (SignInLog). */
+    private var attempt: SignInAttempt? = null
+    /** Set by a Flow's finish() before it returns a problem: the reason category for the log (never shown, never account data). */
+    @Volatile internal var failureReason: String? = null
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         requestedOrientation = com.droiddeck.launcher.core.AppUiPrefs.orientation(this)
         store = Store.byId(intent.getStringExtra(EXTRA_STORE))
         clientUrl = intent.getStringExtra(EXTRA_CLIENT_URL)?.takeIf { store == Store.EPIC }
+        attempt = SignInAttempt(if (clientUrl != null) "Epic Games launcher" else store?.label ?: "unknown store")
         oauthState = savedInstanceState?.getString(KEY_STATE) ?: generateState()
         flow = newFlow(oauthState!!)
         floodColor?.let { c ->
@@ -107,7 +113,11 @@ class StoreLoginActivity : ComponentActivity() {
             window.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(c))
             @Suppress("DEPRECATION") overridePendingTransition(0, 0)
         }
-        if (flow == null) { finish(); return }
+        if (flow == null) {
+            attempt?.couldNotStart("the store engine gave no sign-in page")
+            store?.let { android.widget.Toast.makeText(this, getString(R.string.stores_engine_missing, it.label), android.widget.Toast.LENGTH_LONG).show() }
+            finish(); return
+        }
         val chrome = buildChrome()
         setContentView(chrome)
         if (flooded) {
@@ -292,12 +302,16 @@ class StoreLoginActivity : ComponentActivity() {
         }
 
         override fun onReceivedError(view: WebView?, request: WebResourceRequest?, error: WebResourceError?) {
-            if (request?.isForMainFrame == true) showError(getString(R.string.stores_login_error_network, error?.description ?: ""))
+            if (request?.isForMainFrame == true) {
+                attempt?.pageError("network ${error?.errorCode ?: 0} ${error?.description ?: ""}")
+                showError(getString(R.string.stores_login_error_network, error?.description ?: ""))
+            }
         }
 
         override fun onReceivedHttpError(view: WebView?, request: WebResourceRequest?, errorResponse: WebResourceResponse?) {
             val status = errorResponse?.statusCode ?: 0
             if (request?.isForMainFrame != true) return
+            attempt?.pageError("http $status")
             if (GogAuth.isIdentityProviderHost(request.url?.host) && (status == 403 || status == 400)) showError(getString(R.string.stores_login_error_idp_blocked))
             else showError(getString(R.string.stores_login_error_http, status))
         }
@@ -305,7 +319,10 @@ class StoreLoginActivity : ComponentActivity() {
         override fun onReceivedSslError(view: WebView?, handler: SslErrorHandler?, error: SslError?) {
             handler?.cancel()
             val url = error?.url
-            if (url == null || url == view?.url || url == mainFrameUrl) showError(getString(R.string.stores_login_error_ssl))
+            if (url == null || url == view?.url || url == mainFrameUrl) {
+                attempt?.pageError("ssl error ${error?.primaryError ?: -1}")
+                showError(getString(R.string.stores_login_error_ssl))
+            }
         }
 
         override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
@@ -373,6 +390,8 @@ class StoreLoginActivity : ComponentActivity() {
     }
 
     private fun settle(problem: String?) {
+        if (problem == null) attempt?.signedIn() else attempt?.failed(failureReason)
+        failureReason = null
         runOnUiThread {
             if (problem == null) { StoresState.refresh(this); finish(); return@runOnUiThread }
             captured.set(false)
@@ -402,6 +421,7 @@ class StoreLoginActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        if (isFinishing && !isChangingConfigurations) attempt?.closed()
         popupWebView?.let { popupWebView = null; destroyPopupView(it) }
         webViewRef?.let { it.webChromeClient = null; (it.parent as? ViewGroup)?.removeView(it); it.destroy() }
         webViewRef = null

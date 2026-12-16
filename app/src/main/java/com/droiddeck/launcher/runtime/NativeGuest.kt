@@ -1,5 +1,8 @@
 package com.droiddeck.launcher.runtime
 
+import com.droiddeck.launcher.files.guestFiles
+import com.droiddeck.launcher.files.guestNames
+import com.droiddeck.launcher.files.guestWalk
 import android.content.Context
 import com.droiddeck.launcher.session.SessionPrefs
 import java.io.File
@@ -135,12 +138,11 @@ object NativeGuest {
     fun syncLibraryDirs(root: File) {
         val conf = File(root, RUNPATH_CONF)
         val signature = (listOf("var/lib/dpkg/status", "usr/lib", "usr/local/lib", "usr/lib/aarch64-linux-gnu")
-            .joinToString(",") { File(root, it).lastModified().toString() }) + "," + conf.parentFile.list()?.size
+            .joinToString(",") { File(root, it).lastModified().toString() }) + "," + conf.parentFile.guestNames()?.size
         val stamp = File(root, "etc/droiddeck/native-runpath-signature")
         if (conf.isFile && stamp.isFile && stamp.readText() == signature) return
         val dirs = sortedSetOf<String>()
-        for (name in SCAN_DIRS) File(root, name).walkTopDown().maxDepth(6)
-            .onEnter { !Files.isSymbolicLink(it.toPath()) }
+        for (name in SCAN_DIRS) File(root, name).guestWalk(6) { !Files.isSymbolicLink(it.toPath()) }
             .filter { it.isFile && !Files.isSymbolicLink(it.toPath()) && ".so" in it.name }
             .forEach { file -> runCatching { ElfRunpath.read(file) }.getOrNull()?.let { dirs.addAll(it) } }
         val kept = dirs.filter { it.startsWith("/usr") || it.startsWith("/lib") || it.startsWith("/opt") }
@@ -263,7 +265,7 @@ object NativeGuest {
             if (colon > 0 && spec.substring(colon + 1).trimEnd('/').endsWith("/steamapps/compatdata")) File(spec.substring(0, colon)) else null
         }
         var rewritten = 0
-        for (prefix in compatdata.distinct().flatMap { it.listFiles()?.toList().orEmpty() }) {
+        for (prefix in compatdata.distinct().flatMap { it.guestFiles()?.toList().orEmpty() }) {
             val devices = File(prefix, "pfx/dosdevices").toPath()
             val links = try {
                 Files.newDirectoryStream(devices).use { it.toList() }

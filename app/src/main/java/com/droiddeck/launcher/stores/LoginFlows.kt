@@ -39,16 +39,21 @@ internal object LoginFlows {
         }
 
         override fun finish(activity: StoreLoginActivity, view: WebView, url: String): String? {
-            val fragment = Uri.parse(url).fragment ?: return activity.getString(com.droiddeck.launcher.R.string.stores_login_error_verification)
+            val fragment = Uri.parse(url).fragment ?: run {
+                activity.failureReason = "no fragment in the redirect"
+                return activity.getString(com.droiddeck.launcher.R.string.stores_login_error_verification)
+            }
             val frag = Uri.parse("x://x?$fragment")
             val returned = frag.getQueryParameter("state")
             if (returned != null && returned != state) {
                 Log.w(TAG, "gog: state mismatch; redirect rejected")
+                activity.failureReason = "state mismatch"
                 return activity.getString(com.droiddeck.launcher.R.string.stores_login_error_verification)
             }
             val access = frag.getQueryParameter("access_token")
             if (access.isNullOrEmpty()) {
                 Log.w(TAG, "gog: redirect without access_token; keys=${frag.queryParameterNames}")
+                activity.failureReason = "no access token in the redirect"
                 return activity.getString(com.droiddeck.launcher.R.string.stores_login_error_verification)
             }
             return try {
@@ -56,6 +61,7 @@ internal object LoginFlows {
                 null
             } catch (e: Exception) {
                 Log.w(TAG, "gog: saving the sign-in failed: ${e.javaClass.simpleName}")
+                activity.failureReason = "saving the sign-in failed (${e.javaClass.simpleName})"
                 activity.getString(com.droiddeck.launcher.R.string.stores_login_error_generic)
             }
         }

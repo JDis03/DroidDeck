@@ -19,7 +19,9 @@ internal fun actionLabel(action: InputAction): String {
         is InputAction.Native -> action.target?.let { stringResource(R.string.input_native_target, it.label) } ?: stringResource(R.string.input_native)
         InputAction.Disabled -> stringResource(R.string.input_disabled)
         is InputAction.Keys -> action.codes.joinToString(" + ") { pcKeyLabel(context, it) }
-        is InputAction.MouseButton -> stringResource(when (action.code) { 272 -> R.string.input_mouse_left; 273 -> R.string.input_mouse_right; else -> R.string.input_mouse_middle })
+        is InputAction.MouseButton -> stringResource(when (action.code) { 272 -> R.string.input_mouse_left; 273 -> R.string.input_mouse_right
+            com.droiddeck.launcher.input.MouseKeys.WHEEL_UP -> R.string.screen_key_wheel_up; com.droiddeck.launcher.input.MouseKeys.WHEEL_DOWN -> R.string.screen_key_wheel_down
+            else -> R.string.input_mouse_middle })
         is InputAction.Command -> commandLabel(action.command)
         is InputAction.Directions -> listOf(action.up, action.right, action.down, action.left).joinToString(" / ") { pcKeyLabel(context, it) }
         is InputAction.Pointer -> stringResource(R.string.input_pointer)
@@ -33,6 +35,7 @@ internal fun commandLabel(command: InputCommand) = stringResource(when (command)
     InputCommand.KEYBOARD -> R.string.input_command_keyboard
     InputCommand.STEAM -> R.string.input_command_steam
     InputCommand.QUICK_ACCESS -> R.string.input_command_qam
+    InputCommand.TOUCH_TOGGLE -> R.string.input_command_touch_toggle
     InputCommand.GAME_ZOOM_IN -> R.string.input_command_zoom_in
     InputCommand.GAME_ZOOM_OUT -> R.string.input_command_zoom_out
 })

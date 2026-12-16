@@ -84,6 +84,9 @@ object ProtonDefault {
         }
     }
 
+    /** Every per-game pick made in the app: a choice, or null for "use the general one". */
+    fun gameChoices(context: Context): Map<String, GameChoice?> = parseGames(read(File(dir(context), GAMES)))
+
     fun gameChoice(context: Context, scope: String): GameChoice? =
         parseGames(read(File(dir(context), GAMES)))[scope]
 
@@ -186,6 +189,17 @@ object ProtonDefault {
             Log.w(TAG, "could not write the per-game Proton request", e)
             throw e
         }
+    }
+
+    /** Removes the game's own pick, so it follows the default again exactly as before any pick (MaliBridge tab Undo). */
+    @Synchronized
+    fun forgetGame(context: Context, scope: String) {
+        require(GameEnvironment.validScope(scope))
+        val d = dir(context)
+        val choices = parseGames(read(File(d, GAMES))).toMutableMap()
+        if (!choices.containsKey(scope)) return
+        choices.remove(scope)
+        writeGames(d, choices)
     }
 
     @Synchronized

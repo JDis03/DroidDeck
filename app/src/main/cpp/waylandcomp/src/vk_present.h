@@ -79,6 +79,8 @@ int vkp_completion_unknown(void);
 int vkp_render(int scene_w, int scene_h, const struct vkp_draw *draws, int n);
 int vkp_render_plain(int scene_w, int scene_h);
 int vkp_base_black(int scene_w, int scene_h);
+/* ms since the base surface was last kept black for a display layer; -1: never */
+int vkp_base_black_age_ms(void);
 
 struct vkp_perf {
     unsigned acquires, presents, waits;
@@ -88,8 +90,17 @@ struct vkp_perf {
     unsigned base_presents;
     unsigned base_kept;
     unsigned gpu_release_waits;
+    unsigned early_waits;   /* waits the driver ended before the fence signalled (resumed) */
+    unsigned long_waits;    /* waits over 25 ms (CPR_LONG_WAIT_NS): the stall signal of the learned queue priority */
 };
 void vkp_perf_take(struct vkp_perf *out);
+/* The compositor queue's priority learned per device (comp_prio.h). The app's files dir, before the compositor starts. */
+void vkp_set_state_dir(const char *dir);
+/* A new session starts (any thread): the next stats window starts its verdict afresh. */
+void vkp_prio_new_session(void);
+/* Each 10 s stats window (compositor thread): waits over 25 ms, game frames, and game frames that never reached the
+ * screen (replaced before drawing + not drawn) in it. */
+void vkp_prio_window(unsigned long_waits, unsigned game_frames, unsigned lost_frames);
 int vkp_can_wait_sync_fd(void);
 
 struct droiddeck_color;

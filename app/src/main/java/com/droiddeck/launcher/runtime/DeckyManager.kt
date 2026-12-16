@@ -1,5 +1,6 @@
 package com.droiddeck.launcher.runtime
 
+import com.droiddeck.launcher.files.guestDeleteRecursively
 import com.droiddeck.launcher.core.Hashes
 import android.content.Context
 import android.util.Log
@@ -307,7 +308,7 @@ object DeckyManager {
         File(root, VERSION).delete()
         File(root, "root/homebrew/services/.droiddeck-decky-arch").delete()
         CEF_REMOTE_DEBUG_MARKERS.forEach { File(root, it).delete() }
-        if (wipeData) File(root, "root/homebrew").deleteRecursively()
+        if (wipeData) File(root, "root/homebrew").guestDeleteRecursively()
     }
 
     private fun validElf(file: File, machine: Int): Boolean = runCatching {

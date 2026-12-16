@@ -17,20 +17,28 @@ import com.droiddeck.launcher.R
 import com.droiddeck.launcher.input.*
 
 @Composable
-internal fun InputQuickSettings(host: MenuHost, desktop: Boolean, onChanged: (InputRole?) -> Unit = {}, onEdit: () -> Unit = {}, track: (String) -> Modifier = { Modifier }) {
+internal fun InputQuickSettings(host: MenuHost, desktop: Boolean, onChanged: (InputRole?) -> Unit = {}, onEdit: () -> Unit = {}, track: (String) -> Modifier = { Modifier },
+                                 game: String? = null) {
     val context = LocalContext.current
-    var library by remember { mutableStateOf(InputLibraries.read(context)) }
+    // in a session with a game in focus: that game's own choice, and what is picked here is kept for it (ledger 354)
+    val focusGame = if (desktop) null else game
+    var library by remember(focusGame) { mutableStateOf(InputLibraries.forGame(context, focusGame, InputLibraries.read(context))) }
     var expanded by remember { mutableStateOf(false) }
     var naming by remember { mutableStateOf(false) }
     var failure by remember { mutableStateOf<String?>(null) }
     DisposableEffect(context) {
         val preferences = context.getSharedPreferences("input-profiles", Context.MODE_PRIVATE)
-        val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, key -> if (key == "library") library = InputLibraries.read(context) }
+        val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+            if (key == "library") library = InputLibraries.forGame(context, focusGame, InputLibraries.read(context))
+        }
         preferences.registerOnSharedPreferenceChangeListener(listener)
         onDispose { preferences.unregisterOnSharedPreferenceChangeListener(listener) }
     }
     fun update(role: InputRole?, change: (InputLibrary) -> InputLibrary) {
-        runCatching { InputLibraries.update(context, change) }.onSuccess { library = it; onChanged(role) }
+        runCatching {
+            InputLibraries.update(context) { change(InputLibraries.forGame(context, focusGame, it)) }
+                .also { if (focusGame != null) InputLibraries.rememberGameSelection(context, focusGame, it.selection(false)) }
+        }.onSuccess { library = it; onChanged(role) }
             .onFailure { failure = it.message ?: context.getString(R.string.input_save_failed) }
     }
     val selection = library.selection(desktop)

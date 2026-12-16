@@ -1,0 +1,6 @@
+#!/bin/bash
+# Started as root by the session bus (droiddeck-root). Discover installs go through packagekitd, which fails
+# the same way apt-get does after a killed install, so recover dpkg first. A failed recovery is logged (ERROR)
+# and packagekitd still starts so Discover reports its own error to the player.
+/usr/local/bin/droiddeck-apt-recover
+exec /usr/libexec/packagekitd

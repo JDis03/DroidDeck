@@ -213,6 +213,13 @@ data class TouchGestureConfig(
             return if (value == MOUSE_BEHAVIOR_CLICK) MOUSE_BEHAVIOR_CLICK else MOUSE_BEHAVIOR_HOLD
         }
 
+        /**
+         * Whether a finger stays a touch while the game holds the pointer lock (Direct touch), instead of the camera
+         * swipe: the game's Relative mouse Off says yes, On says no, Auto follows the known-games table.
+         */
+        fun touchUnderLock(mode: Int, knownTouchGame: Boolean): Boolean =
+            mode == RELATIVE_MOUSE_OFF || (mode == RELATIVE_MOUSE_AUTO && knownTouchGame)
+
         fun gamescopeRelativeMouse(mode: Int, mouseAttached: Boolean, touchpad: Boolean): Int =
             if (mode == RELATIVE_MOUSE_AUTO && !mouseAttached && !touchpad) RELATIVE_MOUSE_OFF else mode
 

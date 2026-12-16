@@ -210,6 +210,7 @@
     <string name="session_end_steam_download">Klienta Steam se nepodařilo stáhnout. Vaše síť nebo VPN možná blokuje servery Steamu; zkontrolujte připojení a zkuste to znovu.</string>
     <string name="session_end_steam_setup">Klienta Steam se nepodařilo nastavit. Zkontrolujte připojení a volné místo a zkuste to znovu.</string>
     <string name="session_end_fex_missing">%1$s je sestaven pro PC x86 a běží přes FEX, který ještě není nainstalován. Jednou spusťte přihlášený Steam a nechte ho stáhnout FEX a Steam Linux Runtime, pak to spusťte znovu.</string>
+    <string name="session_end_re5_tool">Resident Evil 5 ke spuštění potřebuje DroidDeck-Proton 11-11.10. Vyberte ho pro hru ve Steamu (Vlastnosti &gt; Kompatibilita) nebo ho nainstalujte v seznamu Proton.</string>
     <string name="add_app_flatpak_hint">ID aplikace Flathub nebo její stránka na Flathub. Flatpak se nejprve nastaví, pokud ještě není.</string>
     <string name="add_app_file">Soubor</string>
     <string name="add_app_no_file">Nevybrán žádný soubor</string>
@@ -1447,6 +1448,15 @@
     <string name="load_desktop_detail">Příprava desktopu</string>
     <string name="load_opening">Otevírání</string>
     <string name="load_opening_detail">Čekání na první snímek</string>
+    <string name="ff_stalled">Ani po %1$d s žádný obraz. %2$s Pokud to tak zůstane, zrušte a klepněte na Send logs to MaliBridge.</string>
+    <string name="ff_gpu_call">%1$s uvízl v ovladači GPU zařízení (%2$s, %3$d s).</string>
+    <string name="ff_gpu_wait">%1$s čeká na GPU zařízení (%2$s, %3$d s).</string>
+    <string name="ff_gamescope">gamescope, který zobrazuje Steam na obrazovce, neběží.</string>
+    <string name="ff_xwayland">Xwayland, displej, do kterého Steam kreslí, se nespustil.</string>
+    <string name="ff_screen_refused">Snímky ze Steamu přicházejí, ale ovladač GPU zařízení je odmítá zobrazit.</string>
+    <string name="ff_steam_process">Samotný Steam se nespustil.</string>
+    <string name="ff_steam_ui">Steam běží, ale jeho rozhraní (steamwebhelper) se nespustilo.</string>
+    <string name="ff_steam_window">Steam běží, ale ještě nevykreslil své okno.</string>
     <string name="load_starting_steam">Spouštění Steamu</string>
     <string name="load_ended">Relace skončila</string>
     <string name="load_step">Krok %1$d z %2$d</string>
@@ -1493,7 +1503,8 @@
     <string name="proton_queued">Čeká z dřívějšího požadavku</string>
     <string name="proton_not_installed">Není nainstalováno</string>
     <string name="proton_update_available">Dostupná aktualizace → %1$s</string>
-    <string name="proton_remove_older">Odstranit staré verze %1$s</string>
+    <string name="proton_needed_for">Potřeba pro %1$s → %2$s</string>
+    <string name="proton_remove_older">Odstranit staré %1$s</string>
     <string name="proton_remove_older_body">Odstraní %1$s. Hry nastavené na tyto verze je nutné přepnout na jiný Proton.</string>
     <string name="proton_remove_body">Hry nastavené na tuto verzi je nutné přepnout na jiný Proton.</string>
     <string name="proton_install_now">Instalovat nyní</string>
@@ -2449,11 +2460,9 @@
     <string name="drivers_mali_bridge_auto">Žádný otevřený ovladač zatím tento Mali nepokrývá: most Mali je zapnutý.</string>
     <string name="upd_block_non_adreno_test">Tohle je testovací sestavení pro zařízení, která nemají Snapdragon: oficiální sestavení tady běží jen na Adreno, proto se přes něj neinstalují. Nová testovací sestavení jsou k dispozici na github.com/The412Banner/droiddeck-nonadreno-drivers.</string>
     <string name="session_killed_for_memory">Poslední relace skončila, protože Android ukončil DroidDeck, aby uvolnil paměť, nešlo o pád. Zavřete ostatní aplikace nebo snižte nastavení textur hry a zkuste to znovu.</string>
-    <string name="drivers_route_venus">Mali (Venus)</string>
     <string name="drivers_route_bridge">most Mali</string>
     <string name="drivers_mali_no_pair_auto">Žádný otevřený ovladač zatím tento Mali nepokrývá: použije se %1$s na vlastním ovladači telefonu.</string>
     <string name="drivers_mali_unpublished_auto">%1$s ještě nevyšel: do té doby se používá %2$s.</string>
-    <string name="drivers_mali_old_vulkan_bridge">%1$s není dostupný a ovladač tohoto telefonu hlásí Vulkan %2$s (Venus potřebuje 1.2): použije se most Mali.</string>
     <string name="drivers_mali_bridge_fallback">%1$s ještě nevyšel: do té doby je zapnutý most Mali.</string>
     <string name="cmgr_powervr_dxvk_queued">Ve frontě: %1$s (čeká na jiný ovladač běhového prostředí)</string>
     <string name="cmgr_powervr_dxvk_managed">DXVK dodává systémové běhové prostředí PowerVR. Ostatní balíčky DXVK lze uložit, ale s tímto ovladačem se nepoužijí.</string>
@@ -2699,6 +2708,9 @@
     <string name="epic_client_checking">Kontrola nejnovější verze…</string>
     <string name="epic_client_unpacking">Rozbaluje se…</string>
     <string name="epic_client_unreachable">Stahovací server neodpověděl</string>
+    <string name="epic_client_not_offered">Epic momentálně nenabízí ke stažení svůj launcher pro Linux</string>
+    <string name="epic_launch_signed_out">%1$s potřebuje vaše přihlášení k Epic. Přihlaste se k Epic Games na stránce Obchody a spusťte hru znovu.</string>
+    <string name="epic_launch_no_code">Nepodařilo se získat přihlášení k Epic pro %1$s. Zkontrolujte připojení k internetu a spusťte hru znovu.</string>
     <string name="epic_client_needs_fex">Epic Games Launcher potřebuje FEX, který stáhne Steam. Po spuštění Steamu otevřete launcher znovu.</string>
     <string name="epic_client_download_failed">Stažení se nezdařilo: %1$s</string>
     <string name="epic_client_unpack_failed">Spouštěč se nepodařilo rozbalit: %1$s</string>
@@ -3006,9 +3018,6 @@
     <string name="gog_achievements_enable_store">Zapněte achievementy GOG v nastavení obchodů</string>
     <string name="gog_achievements_unavailable">Achievementy nejsou k dispozici; zkontrolujte protokoly relace</string>
     <string name="achievement_unlocked">Achievement odemčen</string>
-    <string name="setup_gpu_venus_off">Mali (Venus): vypnuto</string>
-    <string name="setup_gpu_venus_on">Mali (Venus): zapnuto</string>
-    <string name="setup_gpu_venus_host_too_old">Ovladač na %1$s hlásí Vulkan %2$s. Mali (Venus) potřebuje Vulkan 1.2 nebo novější (na starších se gamescope nespustí), proto relace Venus přeskočí a použijí dvojici ovladačů PanVK.</string>
     <string name="touch_paste">Vložit</string>
     <string name="touch_left_stick">Levá páčka</string>
     <string name="touch_right_stick">Pravá páčka</string>
@@ -3964,10 +3973,12 @@
     <string name="integration_wifi_denied">Poloha zamítnuta · povolte ji v Informacích o aplikaci</string>
     <string name="integration_brightness_hint">Posuvník Steamu nastavuje jas obrazovky</string>
     <string name="integration_home_hint">Tlačítko Domů v relaci otevře nabídku Steam</string>
+    <string name="integration_brightness_needed">Zapněte Jas v Příprava → Integrace se Steamem</string>
     <string name="integration_shortcuts_hint">Alt+Tab, klávesa Win a tlačítko Domů zůstanou v relaci</string>
     <string name="integration_shortcuts_maybe_restricted">V Androidu zašedlé? Informace o aplikaci → ⋮ → Povolit omezená nastavení</string>
     <string name="integration_shortcuts_restricted">Blokováno Androidem · Informace o aplikaci → ⋮ → Povolit omezená nastavení</string>
-    <string name="integration_brightness_needed">Zapněte Jas v Příprava → Integrace se Steamem</string>
+    <string name="integration_shortcuts_service">Systémové klávesy DroidDeck</string>
+    <string name="integration_shortcuts_service_description">Ponechá Alt+Tab, klávesu Win a tlačítko Domů v aktivní relaci DroidDeck místo Androidu.</string>
     <string name="setup_gpu_bridge_off">Most Mali: vypnuto</string>
     <string name="setup_gpu_bridge_unusable">%1$s nemůže použít most Mali (potřebuje GPU Mali bez trasy přes systémový ovladač), takže tento přepínač tady nemá žádný účinek.</string>
     <string name="setup_gpu_bridge_on">Most Mali: zapnuto</string>
@@ -4082,6 +4093,7 @@
     <string name="gog_repair_action">Opravit soubory</string>
     <string name="gog_refresh_action">Obnovit instalaci</string>
     <string name="gog_select_patch">Vybrat</string>
+    <string name="rail_library">MaliBridge</string>
     <string name="stores_gamejolt_not_owned">Není ve vaší knihovně Game Jolt</string>
     <string name="stores_gamejolt_no_build">Pro tuto hru není ke stažení verze pro Windows</string>
     <string name="stores_gamejolt_no_exe">Ve stahování nebyla nalezena hra pro Windows</string>
@@ -4132,6 +4144,8 @@
     <string name="input_layout_import_failed">Toto rozložení nelze importovat</string>
     <string name="epic_third_party_managed">Instaluje se přes %1$s</string>
     <string name="theme_white_red">Šarlatový sníh</string>
+    <string name="game_start_cue">Hra se stále spouští. Některým hrám trvá minutu, než ukážou první obraz.</string>
+    
     <string name="theme_white_red_detail">Bílé povrchy s červenými akcenty.</string>
     <string name="rail_soundtracks">Soundtracky</string>
     <string name="rail_music">Hudba</string>
@@ -4231,6 +4245,18 @@
     <string name="theme_custom_warning">Varování</string>
     <string name="hud_only_during_game">Zobrazovat HUD pouze během hry</string>
     <string name="hud_only_during_game_hint">Skrýt HUD, když nejsou detekovány snímky hry.</string>
+    <!-- restored from MaliBridge side (upstream #2853 removed the manual memory controls; PerformanceDialog still uses them) -->
+    <string name="perf_memory">Paměť</string>
+    <string name="perf_cap_auto">Výchozí ovladače</string>
+    <string name="perf_zram_client">Komprimovat Steam během hry</string>
+    <string name="perf_zram_client_hint">20 s po spuštění hry se klient Steam zkomprimuje do zRAM, aby hře zbylo více paměti, a po zavření hry se načte zpět. Vypněte, pokud se relace krátce po spuštění her zavírá. Limit RAM výše stále komprimuje Steam, když ho relace překročí.</string>
+    <string name="perf_ram_cap">Limit RAM</string>
+    <string name="perf_ram_cap_hint">Platí, když běží klient Steam, v režimu Steam nebo z Plochy. Když relace použije víc, zkomprimuje se do zRAM Steam a poté další podporované procesy relace. Měkký limit: nic se nezavře, ale hry mohou trhat, než se stránky načtou zpět.</string>
+    <string name="perf_ram_cap_unavailable">Vyžaduje swap zRAM, který toto zařízení nemá.</string>
+    <string name="perf_vram_cap">Limit VRAM</string>
+    <string name="perf_vram_cap_hint">Hlásí hrám s Direct3D 9 až 12 tento rozpočet videopaměti, aby snížily její využití. Hry jej mohou překročit; nepřidává stránkování GPU ani nezaručuje ochranu před pády kvůli nedostatku paměti. Platí od příští relace.</string>
+    <string name="perf_gpuclock_hint">Jen Adreno. Méně zadrhávání, více spotřeby baterie a tepla.</string>
+    <string name="drawer_second_screen_mode">Režim</string>
     <string name="steam_store_close_steam">Nejprve zavřete Steam</string>
     <string name="steam_store_session_wait">Nejprve pozastavte stahování ze Steamu</string>
     <string name="steam_store_linux_build">Tato hra instaluje svou verzi pro Linux. Nainstalujte ji ze Steamu.</string>

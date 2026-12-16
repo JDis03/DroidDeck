@@ -641,7 +641,15 @@ class InputSurfaceView(
         }
 
         override fun onDraw(canvas: Canvas) {
-            if (hideWhenIdle && !touching) return
+            if (hideWhenIdle && !touching) {
+                // MaliBridge (ledger 52): an idle adaptive stick is only a thin ring, so players can find where to touch.
+                if (!idleRing(hideWhenIdle, touching)) return
+                ring.strokeWidth = 1.5f * density
+                ring.color = idleRingColor(tint)
+                val radius = if (classic(element)) min(width, height) / 2f - 0.75f * density else reach()
+                canvas.drawCircle(centreX(), height / 2f, radius, ring)
+                return
+            }
             val cx = if (touching) originX else centreX()
             val cy = if (touching) originY else height / 2f
             val kit = artwork
@@ -842,6 +850,11 @@ class InputSurfaceView(
         private val KNOB = Color.rgb(0x2A, 0x2D, 0x33)
 
         private fun adaptive(element: InputSurfaceElement) = element.kind == InputElementKind.STICK && element.floating && element.hideWhenIdle
+
+        /** Ledger 52: an idle stick that hides when idle still draws a faint ring; a held one draws itself as usual. */
+        internal fun idleRing(hideWhenIdle: Boolean, touching: Boolean) = hideWhenIdle && !touching
+
+        internal fun idleRingColor(tint: Int?) = light(tint ?: TEXT, 90, 0.25f)
 
         private fun classic(element: InputSurfaceElement) = (element.id == "legacy:${element.control.id}" || element.id == "builtin:keyboard") &&
             (element.buttonShape == InputButtonShape.CIRCLE || element.buttonShape == InputButtonShape.PILL)

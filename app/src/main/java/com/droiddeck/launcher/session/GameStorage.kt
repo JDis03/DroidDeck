@@ -1,5 +1,6 @@
 package com.droiddeck.launcher.session
 
+import com.droiddeck.launcher.files.guestFiles
 import android.content.Context
 import android.os.Environment
 import android.os.StatFs
@@ -123,7 +124,7 @@ object GameStorage {
     }
 
     internal fun hasInstalledGames(root: File): Boolean =
-        File(root, "steamapps").listFiles { f -> f.isFile && f.name.startsWith("appmanifest_") && f.name.endsWith(".acf") }?.isNotEmpty() == true
+        File(root, "steamapps").guestFiles { f -> f.isFile && f.name.startsWith("appmanifest_") && f.name.endsWith(".acf") }?.isNotEmpty() == true
 
     fun labelFor(context: Context, path: String): String =
         options(context).firstOrNull { it.path == path }?.name

@@ -1,5 +1,7 @@
 package com.droiddeck.launcher.session
 
+import com.droiddeck.launcher.files.guestFiles
+import com.droiddeck.launcher.files.guestWalk
 import android.content.Context
 import android.os.Environment
 import android.util.Log
@@ -57,7 +59,7 @@ object BootMovieReport {
         fun line(text: String = "") { out.append(text).append('\n') }
         fun listing(title: String, folder: File) {
             line("-- $title: ${folder.path}")
-            val files = folder.listFiles()?.sortedBy { it.name.lowercase() }
+            val files = folder.guestFiles()?.sortedBy { it.name.lowercase() }
             if (files == null) line("   (missing)") else if (files.isEmpty()) line("   (empty)")
             else files.forEach { line("   " + describe(it)) }
         }
@@ -104,7 +106,7 @@ object BootMovieReport {
             for (top in listOf("config", "userdata", "appcache", "steamui")) {
                 val base = File(root, top)
                 if (!base.isDirectory) continue
-                for (file in base.walkTopDown().maxDepth(8).onEnter { it.name !in SKIPPED }) {
+                for (file in base.guestWalk(8) { it.name !in SKIPPED }) {
                     if (!file.isFile || !file.name.endsWith(".webm", ignoreCase = true)) continue
                     if (shown++ >= 300) break
                     line("   " + describe(file))
@@ -135,7 +137,7 @@ object BootMovieReport {
             for (top in listOf("config", "userdata", "appcache", "steamui")) {
                 val base = File(root, top)
                 if (!base.isDirectory) continue
-                for (file in base.walkTopDown().maxDepth(8).onEnter { it.name !in SKIPPED }) {
+                for (file in base.guestWalk(8) { it.name !in SKIPPED }) {
                     if (!file.isFile || file.length() > (2L shl 20) || file.extension.lowercase() in BINARY) continue
                     if (++scanned > 20_000 || System.currentTimeMillis() > deadline || hits >= MAX_HITS) break@outer
                     val text = runCatching { String(file.readBytes(), Charsets.ISO_8859_1) }.getOrNull() ?: continue

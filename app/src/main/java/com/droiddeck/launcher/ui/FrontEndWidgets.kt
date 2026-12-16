@@ -95,10 +95,10 @@ internal fun Eyebrow(t: String) {
 @Composable internal fun Lede(t: String) = Text(t, fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(bottom = 12.dp))
 
 @Composable
-internal fun SectionTitle(t: String, detail: String?) {
+internal fun SectionTitle(t: String, detail: String?, fontSize: androidx.compose.ui.unit.TextUnit = 12.sp, top: androidx.compose.ui.unit.Dp = 16.dp, bottom: androidx.compose.ui.unit.Dp = 8.dp) {
     val colors = MaterialTheme.colorScheme
-    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth().padding(top = 16.dp, bottom = 8.dp)) {
-        Text(headingUppercase(t), fontSize = 12.sp, fontWeight = FontWeight.SemiBold, letterSpacing = 1.5.sp, color = colors.onSurfaceVariant)
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth().padding(top = top, bottom = bottom)) {
+        Text(headingUppercase(t), fontSize = fontSize, fontWeight = FontWeight.SemiBold, letterSpacing = 1.5.sp, color = colors.onSurfaceVariant)
         if (detail != null) Text(detail, fontSize = 12.sp, color = colors.onBackground)
         Box(modifier = Modifier.weight(1f).height(1.dp).background(LocalPalette.current.line))
     }
@@ -295,7 +295,7 @@ internal fun ProgressLabel(label: @Composable (Modifier) -> Unit, progress: Floa
 }
 
 @Composable
-internal fun SecondaryButton(text: String, enabled: Boolean = true, compact: Boolean = false, modifier: Modifier = Modifier, progress: Float? = null, onClick: () -> Unit) {
+internal fun SecondaryButton(text: String, enabled: Boolean = true, compact: Boolean = false, modifier: Modifier = Modifier, progress: Float? = null, icon: ImageVector? = null, iconTint: Color? = null, onClick: () -> Unit) {
     val colors = MaterialTheme.colorScheme
     val pill = LocalPillButtons.current
     val shape = if (pill) CircleShape else Shape12
@@ -313,7 +313,13 @@ internal fun SecondaryButton(text: String, enabled: Boolean = true, compact: Boo
             .controllerConfirm(enabled = enabled, onClick = onClick)
             .padding(horizontal = if (pill) 16.dp else if (compact) 10.dp else 16.dp, vertical = if (pill) 8.dp else if (compact) 7.dp else 11.dp),
     ) {
-        ProgressLabel({ m -> Text(text, fontSize = if (compact || pill) 13.sp else 15.sp, fontWeight = FontWeight.SemiBold, letterSpacing = 0.5.sp, color = colors.onBackground, maxLines = 1, modifier = m) },
+        ProgressLabel({ m ->
+            val line: @Composable (Modifier) -> Unit = { lm -> Text(text, fontSize = if (compact || pill) 13.sp else 15.sp, fontWeight = FontWeight.SemiBold, letterSpacing = 0.5.sp, color = colors.onBackground, maxLines = 1, modifier = lm) }
+            if (icon == null) line(m) else Row(m, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                androidx.compose.material3.Icon(icon, null, tint = iconTint ?: colors.onBackground, modifier = Modifier.size(17.dp))
+                line(Modifier)
+            }
+        },
             progress, fontSize = if (compact || pill) 13.sp else 15.sp)
     }
 }

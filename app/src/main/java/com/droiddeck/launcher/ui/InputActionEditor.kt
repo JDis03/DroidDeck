@@ -89,7 +89,7 @@ internal fun InputActionEditor(
                     when (val action = draft) {
                         is InputAction.Keys -> ActionRow(stringResource(R.string.input_keys), actionLabel(action), stringResource(R.string.ctrl_edit), { keys = true })
                         is InputAction.MouseButton -> ChoiceRow(host, "mouse-button", stringResource(R.string.input_mouse_click), null,
-                            (272..274).map { it to actionLabel(InputAction.MouseButton(it)) }, action.code) { draft = InputAction.MouseButton(it) }
+                            ((272..274) + com.droiddeck.launcher.input.MouseKeys.WHEELS).map { it to actionLabel(InputAction.MouseButton(it)) }, action.code) { draft = InputAction.MouseButton(it) }
                         is InputAction.Command -> ChoiceRow(host, "command", stringResource(R.string.input_command), null,
                             InputCommand.entries.map { it to commandLabel(it) }, action.command) { draft = InputAction.Command(it) }
                         is InputAction.Pointer -> {

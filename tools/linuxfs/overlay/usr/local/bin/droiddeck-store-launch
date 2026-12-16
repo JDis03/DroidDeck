@@ -1,4 +1,35 @@
 #!/usr/bin/python3
+r"""Before Proton starts a store game, asks the app for what that store needs at launch.
+
+Run by droiddeck-proton / droiddeck-proton-wrap (steam-compatibility) for every real game launch,
+whoever started it: the Games tab, a pinned shortcut, or the Steam client's own Play button. It
+looks for the store launcher DroidDeck wrote (.droiddeck-launch.bat) among the arguments; beside it
+.droiddeck-store.json says which store and game it is.
+
+For an Epic game, once the Epic Games Launcher is installed (droiddeck-epic), the game is started
+through it: the hidden launcher signs the game in and hands its arguments back in
+.droiddeck-epic-args. Without the launcher, or when it cannot, the game needs a fresh exchange code
+to sign in, which only the app can mint. The request goes through files under $DD_LAUNCH_DIR/stores (the session root, the same path on both
+sides):
+
+    req/<id>.json    {"op": "epic-code", "store": "epic", "id": "<app name>"}   (tmp + rename)
+    resp/<id>.json   {"ok": true, "code": true|false, "reason": "..."}
+
+The app writes .droiddeck-epic-code into the game's folder itself - the code never passes through
+here - and the launcher .bat reads and deletes it. A game whose catalog asks for Epic's ownership token
+also gets .droiddeck-epic-ovt from the app (the .bat passes -epicovt with it); it is removed when the game has exited. No answer
+within EPIC_CODE_TIMEOUT seconds: the game starts with its offline identity. A code file older than STALE_SECONDS is removed first, so a code left by
+an earlier launch is never used.
+
+The game's prefix gets Wine's browser set to droiddeck-open-url, which hands web addresses to
+Android: an EOS sign-in step that falls back to a browser (a consent Epic asks for once per product)
+is finished there. An EOS overlay pointer (HKCU\Software\Epic Games\EOS "OverlayPath") an earlier
+build wrote is removed - with it the game exited while loading.
+
+Battle.net.exe in Battle.net's prefix is handed to droiddeck-battlenet, which runs the whole launch.
+
+    droiddeck-store-launch <the arguments Steam gave the compat tool>
+"""
 
 import base64
 import binascii
@@ -22,11 +53,15 @@ LAUNCHER = ".droiddeck-launch.bat"
 SIDECAR = ".droiddeck-store.json"
 EPIC_CODE = ".droiddeck-epic-code"
 EPIC_ARGS = ".droiddeck-epic-args"
+EPIC_OVT = ".droiddeck-epic-ovt"
 EPIC_CLIENT = "/usr/local/bin/droiddeck-epic"
 EPIC_CLIENT_CURRENT = ".local/share/droiddeck-epic/current.json"
 EPIC_HANDLED = "DROIDDECK_EPIC_HANDLED"
 CLIENT_TIMEOUT = 150.0
 TIMEOUT = 5.0
+# The exchange code can need a token refresh plus the exchange itself: two HTTPS round trips, over 5 s on a slow phone
+# network (a player log: 0.26-1.5 s per round trip), and a game started without it shows only Epic's own "use the Epic launcher" dialog.
+EPIC_CODE_TIMEOUT = 30.0
 STALE_SECONDS = 300
 SERVER_WAIT = 8.0
 BROWSER = "/usr/local/bin/droiddeck-open-url"
@@ -229,7 +264,7 @@ def server_socket(pfx):
         st = os.stat(pfx)
     except OSError:
         return None
-    base = os.environ.get("DD_WINE_SERVER_BASE") or "/tmp/.wine-%d" % os.getuid()
+    base = os.environ.get("DD_WINE_SERVER_BASE") or os.environ.get("BL_WINE_SERVER_BASE") or "/tmp/.wine-%d" % os.getuid()
     return Path(base) / ("server-%x-%x" % (st.st_dev, st.st_ino)) / "socket"
 
 
@@ -323,7 +358,12 @@ def cloud_on(sidecar):
 
 def exited(argv, code=0):
     found = find_store_game(argv)
-    launch_dir = os.environ.get("DD_LAUNCH_DIR", "")
+    launch_dir = os.environ.get("DD_LAUNCH_DIR") or os.environ.get("BL_LAUNCH_DIR", "")
+    if found is not None and str(found[1].get("store")) == "epic":
+        try:
+            (found[0] / EPIC_OVT).unlink()
+        except OSError:
+            pass
     compat_data = os.environ.get("STEAM_COMPAT_DATA_PATH", "").rstrip("/")
     if found is None and launch_dir and compat_data and steam_ea_link(argv):
         try:
@@ -960,7 +1000,7 @@ def prepare_gog(sidecar, compat_data, launch_dir):
     if not isinstance(answer, dict) or not answer.get("ready"):
         log("gog achievements: " + (str(answer.get("reason", "unavailable")) if isinstance(answer, dict) else "timeout"))
         return False
-    state = provision_galaxy(compat_data, os.environ.get("DD_STORE_PROTON", ""))
+    state = provision_galaxy(compat_data, (os.environ.get("DD_STORE_PROTON") or os.environ.get("BL_STORE_PROTON", "")))
     log("gog achievements prefix: " + state)
     return state == "ready"
 
@@ -1564,7 +1604,7 @@ def write_licenses(compat_data, licenses):
 
 def prepare_ea(folder, sidecar, compat_data, launch_dir, steam=None):
     game = str(sidecar.get("id"))
-    proton = os.environ.get("DD_STORE_PROTON", "")
+    proton = (os.environ.get("DD_STORE_PROTON") or os.environ.get("BL_STORE_PROTON", ""))
     made = create_prefix(compat_data, proton)
     ready = made in ("present", "created") or (compat_data and (Path(compat_data) / "pfx/user.reg").is_file())
     stub = install_origin_stub(compat_data) if ready else "no-prefix"
@@ -1867,22 +1907,22 @@ def main(argv):
                 return RAN_FAILED
     compat_data = os.environ.get("STEAM_COMPAT_DATA_PATH", "").rstrip("/")
     prefix_id = os.path.basename(compat_data) if compat_data else ""
-    launch_dir = os.environ.get("DD_LAUNCH_DIR", "")
+    launch_dir = os.environ.get("DD_LAUNCH_DIR") or os.environ.get("BL_LAUNCH_DIR", "")
     if launch_dir and cloud_on(sidecar) and store != "ea":
-        made = create_prefix(compat_data, os.environ.get("DD_STORE_PROTON", ""))
+        made = create_prefix(compat_data, (os.environ.get("DD_STORE_PROTON") or os.environ.get("BL_STORE_PROTON", "")))
         if made != "present":
             log("cloud %s %s prefix=%s" % (store, game, made))
     if store == "gog":
         prepare_gog(sidecar, compat_data, launch_dir)
-        log("gog registry: " + apply_gog_registry(folder, compat_data, os.environ.get("DD_STORE_PROTON", "")))
-        log("gog support data: " + gog_support_data(folder, compat_data, os.environ.get("DD_STORE_PROTON", "")))
+        log("gog registry: " + apply_gog_registry(folder, compat_data, (os.environ.get("DD_STORE_PROTON") or os.environ.get("BL_STORE_PROTON", ""))))
+        log("gog support data: " + gog_support_data(folder, compat_data, (os.environ.get("DD_STORE_PROTON") or os.environ.get("BL_STORE_PROTON", ""))))
     if store == "rockstar":
         if game not in ROCKSTAR_TITLES and not rockstar_sdk(folder, sidecar):
             if compat_data:
                 (Path(compat_data) / "pfx" / ROCKSTAR_FOLDER / "launch.json").unlink(missing_ok=True)
             return STORE_GAME
         try:
-            state = prepare_rockstar(folder, sidecar, compat_data, launch_dir, os.environ.get("DD_STORE_PROTON", ""))
+            state = prepare_rockstar(folder, sidecar, compat_data, launch_dir, (os.environ.get("DD_STORE_PROTON") or os.environ.get("BL_STORE_PROTON", "")))
         except (OSError, ValueError, subprocess.TimeoutExpired):
             state = "preparation-failed"
         log("rockstar %s: %s" % (game, state))
@@ -1891,19 +1931,20 @@ def main(argv):
         return STORE_GAME if state == "ready" else RAN_FAILED
     if store == "ubisoft":
         try:
-            log("ubisoft %s: %s" % (game, prepare_ubisoft(folder, sidecar, compat_data, launch_dir, os.environ.get("DD_STORE_PROTON", ""))))
+            log("ubisoft %s: %s" % (game, prepare_ubisoft(folder, sidecar, compat_data, launch_dir, (os.environ.get("DD_STORE_PROTON") or os.environ.get("BL_STORE_PROTON", "")))))
         except OSError as e:
             try:
                 (folder / UBISOFT_LAUNCH).unlink()
             except OSError:
                 pass
             log("ubisoft %s: not prepared (%s), starting directly" % (game, e))
+    token = False
     if store == "epic":
         try:
             if launch_dir and not EPIC_PARENT.is_file() and wants_epic_parent(folder, epic_parent_switch(sidecar)):
                 got = fetch_service(EPIC_PARENT, "epic", launch_dir, timeout=EPIC_SERVICE_WAIT)
                 log("epic parent stand-in: " + ("staged" if got else "unavailable"))
-            sdk = epic_rockstar_sdk(folder, sidecar, compat_data, os.environ.get("DD_STORE_PROTON", ""))
+            sdk = epic_rockstar_sdk(folder, sidecar, compat_data, (os.environ.get("DD_STORE_PROTON") or os.environ.get("BL_STORE_PROTON", "")))
         except (OSError, ValueError, subprocess.TimeoutExpired) as error:
             sdk = "failed (%s)" % type(error).__name__
         if sdk:
@@ -1911,10 +1952,11 @@ def main(argv):
         handled = os.environ.get(EPIC_HANDLED) == "1" and (folder / EPIC_ARGS).is_file()
         if not handled:
             drop_stale(folder)
-            try:
-                (folder / EPIC_ARGS).unlink()
-            except OSError:
-                pass
+            for name in (EPIC_ARGS, EPIC_OVT):
+                try:
+                    (folder / name).unlink()
+                except OSError:
+                    pass
         choice = options(sidecar)
         client = None
         if handled:
@@ -1937,19 +1979,22 @@ def main(argv):
         elif not launch_dir:
             log("epic launch id=%s code=no reason=no-channel" % game)
         else:
-            answer = ask(Path(launch_dir) / "stores", {"op": "epic-code", "store": store, "id": game, "prefix": prefix_id})
+            answer = ask(Path(launch_dir) / "stores", {"op": "epic-code", "store": store, "id": game, "prefix": prefix_id},
+                         timeout=EPIC_CODE_TIMEOUT)
             if answer is None:
-                log("epic launch id=%s code=no reason=timeout" % game)
+                log("epic launch id=%s code=no reason=timeout wait=%ds" % (game, int(EPIC_CODE_TIMEOUT)))
             else:
                 got = bool(answer.get("code"))
-                log("epic launch id=%s code=%s reason=%s" % (game, "yes" if got else "no", answer.get("reason", "")))
+                token = answer.get("ovt") is True and (folder / EPIC_OVT).is_file()
+                log("epic launch id=%s code=%s reason=%s ovt=%s" % (game, "yes" if got else "no", answer.get("reason", ""),
+                                                                  "yes" if token else "no"))
         log("epic prefix=%s %s" % (prefix_id or "?", provision_prefix(compat_data)))
     if store == "ea":
         prepare_ea(folder, sidecar, compat_data, launch_dir)
     if not cloud_on(sidecar):
         if store in CLOUD_STORES:
             log("cloud %s %s down result=skipped reason=off" % (store, game))
-        return STORE_GAME if store == "ea" else 0
+        return STORE_GAME if token or store == "ea" else 0
     if launch_dir:
         try:
             answer = ask(Path(launch_dir) / "stores", {"op": "cloud-down", "store": store, "id": game}, timeout=CLOUD_TIMEOUT, claim=True)

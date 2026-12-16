@@ -1,0 +1,13 @@
+winedmo.dll and winedmo.so in tools/linuxfs/overlay/usr/local/lib/droiddeck-fex/re5/ are built from Wine's winedmo
+as shipped in DroidDeck-Proton 11-11.10 (proton-wine https://github.com/The412Banner/proton-wine, branch banner-proton/11.11,
+commit bab12909e99bdab9fc4820d12cd0ce1f23c6cd77), Copyright (c) the Wine project authors, GNU LGPL 2.1 or later
+(see LICENSE in this folder), plus 0001-winedmo-re5-movie-seeks.patch and 0002-winedmo-re5-read-after-seek.patch in this folder.
+The patch fixes seeking in Windows Media files read through IWMSyncReader (SetRange): the seek's own reads get data,
+stream and decoder timestamps keep their clip origin after a seek, and samples before the requested start are not
+delivered. 0002 (winedmo.dll only): the demux thread checks again, under the demuxer lock, that no seek is resetting the
+reader before it reads, so a read right after a seek cannot end the stream early. droiddeck-game-env uses these two files for Resident Evil 5 (21690) only.
+Built with the DroidDeck-Proton SDK image (registry.gitlab.steamos.cloud/proton/steamrt4/sdk/arm64-llvm:4.0.20260714.251823-0),
+same configure flags as DroidDeck-Proton 11-11.10; winedmo.so links FFmpeg 8.1 (libavformat 62.12, shipped with that Proton).
+Unpatched rebuilds with the same recipe are byte-identical to the shipped files (winedmo.dll 8534c183..., winedmo.so 230951f6...).
+sha256 winedmo.dll 2e6fcff8993a3de1d4d8808780f6e2942a1071b51e28c9e8a0b24394db39d7fa
+sha256 winedmo.so  52d07b51f232d0cc6060a8351b09976dcaef6c1d3d53cbd7edcb1c5730a16dcd

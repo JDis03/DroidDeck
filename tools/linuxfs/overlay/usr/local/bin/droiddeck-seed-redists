@@ -24,7 +24,7 @@ read_scripts() { xargs -0 -r awk -v want="${1:-redists}" '
       proc[depth] = 1
       program = tolower(part[4])
       sub(/.*[\\\/]/, "", program)
-      if (program ~ /vulkan|uplay|ubisoft|eaapp/) vulkan[depth] = 1
+      if (program ~ /vulkan|uplay|ubisoft|eaapp|eadesktop|originthinsetup/) vulkan[depth] = 1
       next
     }
     if (n == 3) pending = part[2]
@@ -34,6 +34,8 @@ pairs=$(find "$redist" -name installscript.vdf -print0 2>/dev/null | sort -z | r
 [ -n "$pairs" ] || pairs=$(sed 's/^\([^ ]*\) /HKEY_LOCAL_MACHINE\\\\Software\\\\Valve\\\\Steam\\\\Apps\\\\CommonRedist\\\\\1\t/' <<'KNOWN'
 DirectX\\Jun2010 dxsetup
 .NET\\4.8 4.8
+vcredist\\2005 x86
+vcredist\\2005 x64
 vcredist\\2008 x86 SP1
 vcredist\\2008 x64 SP1
 vcredist\\2010 x86
@@ -58,7 +60,8 @@ $library"; done
 libraries=$(printf '%s\n%s\n' "$libraries" "$(sed -n 's/^[[:space:]]*"path"[[:space:]]*"\(.*\)"[[:space:]]*$/\1/p' "$steam_root/steamapps/libraryfolders.vdf" 2>/dev/null)" | awk 'NF && !seen[$0]++')
 games=$(while IFS= read -r library; do
   library="$library" awk '
-    function flush() { if (dir != "") printf "%s|%s|%s|%s\t%s/steamapps/common/%s\n", file, build, updated, size, ENVIRON["library"], dir }
+    # ours (74232a74a): an installdir that is empty, a path or the shared redistributables folder is not a game
+    function flush() { if (dir != "" && dir != "." && dir != ".." && index(dir, "/") == 0 && tolower(dir) != "steamworks shared") printf "%s|%s|%s|%s\t%s/steamapps/common/%s\n", file, build, updated, size, ENVIRON["library"], dir }
     FNR == 1 { flush(); file = FILENAME; dir = build = updated = size = "" }
     {
       n = split($0, part, "\"")
@@ -76,7 +79,13 @@ games=$(while IFS= read -r library; do
   ' "$library"/steamapps/appmanifest_*.acf 2>/dev/null
 done <<<"$libraries")
 legacy=
-[ -s "$cache" ] && ! grep -q $'\t' "$cache" && legacy=$(tail -n +2 "$cache"; echo .)
+if [ "$(head -n 1 "$cache" 2>/dev/null)" = "droiddeck-game-scripts 2" ]; then
+  # ours (74232a74a) wrote "droiddeck-game-scripts 2" and then "<game dir>\t<stamp>\t<script>" lines: its scripts are
+  # taken over like the older list's, so a phone coming from that build does not walk its libraries again
+  legacy=$(tail -n +2 "$cache" | cut -s -f3 | sed '/^$/d'; echo .)
+elif [ -s "$cache" ] && ! grep -q $'\t' "$cache"; then
+  legacy=$(tail -n +2 "$cache"; echo .)
+fi
 declare -A scanned=() current=()
 read_scanned() {
   scanned=()
@@ -144,6 +153,11 @@ vcrt() {
     done
   done
 }
+
+declare -A game_step=()
+while IFS= read -r line; do
+  [[ $line == *$'\t'* ]] && game_step[$line]=1
+done <<<"$game_pairs"
 
 want=()
 declare -A wanted=()
@@ -244,18 +258,23 @@ present() { awk -F'\t' -v hive="$hive" '
   }
 ' - "$1"; }
 
+registries=("$steam_root"/steamapps/common/Proton*/files/share/default_pfx*/system.reg
+            /mnt/droiddeck-sd/steamapps/common/Proton*/files/share/default_pfx*/system.reg
+            /mnt/droiddeck-lib/*/steamapps/common/Proton*/files/share/default_pfx*/system.reg
+            /mnt/droiddeck-lib/*/x86-64/steamapps/common/Proton*/files/share/default_pfx*/system.reg
+            /root/Games/*/steamapps/common/Proton*/files/share/default_pfx*/system.reg
+            "$steam_root"/compatibilitytools.d/*/files/share/default_pfx*/system.reg)
+if [ -n "${DROIDDECK_SEED_PREFIX:-}" ]; then
+  registries+=("${DROIDDECK_SEED_PREFIX%/}/pfx/system.reg")
+else
+  registries+=("$steam_root"/steamapps/compatdata/*/pfx/system.reg
+               /mnt/droiddeck-sd/steamapps/compatdata/*/pfx/system.reg
+               /mnt/droiddeck-lib/*/steamapps/compatdata/*/pfx/system.reg
+               /mnt/droiddeck-lib/*/x86-64/steamapps/compatdata/*/pfx/system.reg
+               /root/Games/*/steamapps/compatdata/*/pfx/system.reg)
+fi
 regs=()
-for reg in "$steam_root"/steamapps/common/Proton*/files/share/default_pfx*/system.reg \
-           /mnt/droiddeck-sd/steamapps/common/Proton*/files/share/default_pfx*/system.reg \
-           /mnt/droiddeck-lib/*/steamapps/common/Proton*/files/share/default_pfx*/system.reg \
-           /mnt/droiddeck-lib/*/x86-64/steamapps/common/Proton*/files/share/default_pfx*/system.reg \
-           /root/Games/*/steamapps/common/Proton*/files/share/default_pfx*/system.reg \
-           "$steam_root"/compatibilitytools.d/*/files/share/default_pfx*/system.reg \
-           "$steam_root"/steamapps/compatdata/*/pfx/system.reg \
-           /mnt/droiddeck-sd/steamapps/compatdata/*/pfx/system.reg \
-           /mnt/droiddeck-lib/*/steamapps/compatdata/*/pfx/system.reg \
-           /mnt/droiddeck-lib/*/x86-64/steamapps/compatdata/*/pfx/system.reg \
-           /root/Games/*/steamapps/compatdata/*/pfx/system.reg; do
+for reg in "${registries[@]}"; do
   [ -f "$reg" ] && regs+=("$reg")
 done
 declare -A regid=()
@@ -331,7 +350,16 @@ for system in "${regs[@]}"; do
     if printf '%s\n' "$(block_for "${missing[@]}")" >>"$reg"; then
       printf '%s\n' "${other[@]}" "${!had[@]}" "${missing[@]}" >"$seeded"
       id=
-      echo "== seeded redist markers into $reg"
+      steps=()
+      for line in "${missing[@]}"; do [ -n "${game_step[$line]:-}" ] && steps+=("${line#*$'\t'}"); done
+      if [ ${#steps[@]} -gt 0 ]; then
+        listed=$(printf '%s\n' "${steps[@]}" | sort -u | head -n 8 | paste -sd, - | sed 's/,/, /g')
+        more=$(( $(printf '%s\n' "${steps[@]}" | sort -u | wc -l) - 8 ))
+        [ $more -gt 0 ] && listed="$listed and $more more"
+        echo "== seeded redist markers into $reg (games' own install steps: $listed)"
+      else
+        echo "== seeded redist markers into $reg"
+      fi
     fi
     touch -r "$dated" "$reg"
     rm -f "$dated"

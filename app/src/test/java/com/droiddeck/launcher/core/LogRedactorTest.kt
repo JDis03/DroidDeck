@@ -400,4 +400,38 @@ class LogRedactorTest {
             root.deleteRecursively()
         }
     }
+
+    // a player log (RE3 on D3D11): DXVK printed the interface the game asked its device for as
+    // 'warn:  <redacted:guid>' (session.log:1302), so the one line that could say what the game wanted was gone.
+    // A COM interface ID names a type and is the same on every PC; a per-machine/per-user/per-file ID is not.
+    @Test fun comInterfaceIdsInGraphicsAndComLinesAreKept() {
+        val iid = "6543dbb6-1b48-42f5-ab82-e97ec74326f6"
+        assertEquals("warn:  $iid", LogRedactor.redact("warn:  $iid"))
+        assertEquals("  warn:  $iid", LogRedactor.redact("  warn:  $iid"))
+        val wine = "216145.470:01c8:01cc:fixme:combase:RoGetActivationFactory (L\"Windows.Foundation.Collections.PropertySet\", " +
+            "{00000035-0000-0000-c000-000000000046}, 000000001F22F5A8): semi-stub"
+        assertEquals(wine, LogRedactor.redact(wine))
+        val d3d = "0158:fixme:d3d11:d3d11_device_QueryInterface {85611e73-70a9-490e-9614-a9e302777904} not implemented, returning E_NOINTERFACE."
+        assertEquals(d3d, LogRedactor.redact(d3d))
+        val vkd3d = "01c8:warn:d3d12_device_QueryInterface: {85611e73-70a9-490e-9614-a9e302777904} not implemented, returning E_NOINTERFACE."
+        assertEquals(vkd3d, LogRedactor.redact(vkd3d))
+    }
+
+    @Test fun realIdentifiersThatLookLikeGuidsAreStillRedacted() {
+        val id = "3f2c9a10-77b1-4c3e-9d1a-0b5e6f7a8c9d"
+        for (line in listOf(
+            "== vulkaninfo: \tdeviceUUID         = $id",
+            "boot_id=$id",
+            "[2026-10-27 20:17:16] [AppID 105600] Need to download file players/Player3/$id.map",
+            "Known activities: QList(\"$id\")",
+            "info:  Device UUID: $id",                                   // DXVK-style prefix, but not a bare interface line
+            "warn:  $id $id",
+            "0158:fixme:mountmgr:query_volume \\\\?\\Volume{$id}",               // not a COM channel
+            "0158:fixme:dinput:dinput_device_init instance {$id}",       // device instance IDs are per device
+            "0158:fixme:combase:CoGetObject L\"C:\\users\\steamuser\\Temp\\$id.tmp\"", // bare ID in a COM line
+        )) {
+            val out = LogRedactor.redact(line)
+            assertFalse("kept an ID in: $line -> $out", out.contains(id))
+        }
+    }
 }

@@ -15,7 +15,16 @@ window=0
 if [ "$backend" = wayland ] && [ "${DD_DESKTOP_GPU_WINDOW:-1}" != 0 ] && [ -n "${WAYLAND_DISPLAY:-}" ] && [ "$WAYLAND_DISPLAY" != wayland-0 ]; then
   window=1
   parent=$WAYLAND_DISPLAY
-  args=(--backend sdl --expose-wayland --follow-game-window-mode -W "$width" -H "$height" -w "$width" -h "$height")
+  args=(--backend sdl --expose-wayland -W "$width" -H "$height" -w "$width" -h "$height")
+  # --follow-game-window-mode (gamescope patch 0132) only when the installed gamescope knows it: the pinned pack predates it, and
+  # gamescope stops at an option it does not know ('unrecognized option', exit 1) before the game runs, so every game started from
+  # the desktop closed at once (5 player logs, public v0.5.6). Without it the game's window keeps the desktop size.
+  gs=$(command -v gamescope 2>/dev/null)
+  if [ -n "$gs" ] && grep -aq -- follow-game-window-mode "$gs" 2>/dev/null; then
+    args+=(--follow-game-window-mode)
+  else
+    echo "== droiddeck-gpu: this gamescope has no --follow-game-window-mode; the game's window does not follow its window mode"
+  fi
 else
   args=(--backend "$backend" --expose-wayland -f -W "$width" -H "$height" -w "$width" -h "$height")
 fi

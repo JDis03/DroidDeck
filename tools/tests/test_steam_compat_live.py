@@ -749,6 +749,8 @@ class ReconcileTest(unittest.TestCase):
         self.assertIn(entry % ("10", COMPAT["FEX_TOOL"]), " ".join(config.read_text().split()))
         self.assertEqual(self.games(), {})
 
+    @unittest.skip("MaliBridge keeps its own Proton default model (DD_COMPAT_RESPECT picks, v0.5.5.2): upstream 0.7.x hidden/written default, owned-shortcut pinning and Valve-depot rebuilt picks (#2266/#2284/#2392) are not taken")
+
     def test_our_default_the_client_does_not_list_survives_to_the_next_start(self):
         build = "DroidDeck-Proton 11-11.4"
         (self.steam / "compatibilitytools.d" / build).mkdir(parents=True)
@@ -768,6 +770,8 @@ class ReconcileTest(unittest.TestCase):
                                                  directory=str(self.state), settle=True)
         self.assertEqual(default, build)
         self.assertEqual(COMPAT["read_config_mapping"](str(config)), {"0": build, "10": build, "11": build})
+
+    @unittest.skip("MaliBridge keeps its own Proton default model (DD_COMPAT_RESPECT picks, v0.5.5.2): upstream 0.7.x hidden/written default, owned-shortcut pinning and Valve-depot rebuilt picks (#2266/#2284/#2392) are not taken")
 
     def test_proton_experimental_picked_for_a_game_in_steam_is_kept_and_mirrored(self):
         build = "DroidDeck-Proton 11-12.3"
@@ -890,6 +894,19 @@ class ToolDownloadTest(unittest.TestCase):
         self.now[0] += 60
         self.helper.ensure_tools()
         self.assertEqual(len(page.calls), 4)
+
+    def test_nothing_is_asked_in_offline_mode(self):
+        self.manifest("4427310", "6")
+        self.helper.page = page = ToolPage()
+        with mock.patch.dict(os.environ, {"DD_STEAM_OFFLINE": "1"}):
+            self.helper.ensure_tools()
+            self.now[0] += 600
+            self.helper.ensure_tools()
+        self.assertEqual(page.calls, [])
+        self.assertEqual(self.requested, [])
+        with mock.patch.dict(os.environ, {"DD_STEAM_OFFLINE": "0"}):
+            self.helper.ensure_tools()
+        self.assertEqual(page.calls, ["update(4427310)", "install(3127680)", "install(1628350)", "install(4183110)"])
 
     def test_an_install_falls_back_to_the_steam_url(self):
         for app in ("4427310", "1628350", "4183110"):

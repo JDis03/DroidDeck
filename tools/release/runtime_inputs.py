@@ -2,6 +2,7 @@ import hashlib
 import gzip
 import importlib.util
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -98,7 +99,7 @@ def required():
     paths += [f'assets/graphics_driver/adrenotools-{name}.tzst'
               for name in ['turnip26.3.0-a6xx', 'turnip26.3.0-quest2']]
     paths += ['assets/linuxfs/' + name for name in ['libfakeinput.so', 'libddsession.so',
-             'libddfastpath.so', 'libddnatv-hook.so', 'libssbs.so', 'usr/local/bin/droiddeck-clipboard',
+             'libddfastpath.so', 'libddnatv-hook.so', 'libssbs.so', 'usr/local/bin/droiddeck-clipboard', 'usr/local/bin/droiddeck-sehfilter',
              'usr/local/bin/gamescope', 'usr/local/lib/droiddeck/uruntime', 'usr/local/lib/droiddeck/dwarfsextract',
              'usr/local/lib/droiddeck-pipewire.tzst']]
     for arch in ['x86_64', 'i386']:
@@ -117,7 +118,8 @@ def required():
                'layer/VK_LAYER_DROIDDECK_vr.json', 'layer/VK_LAYER_DROIDDECK_vr_implicit.json',
                'layer/libdroiddeck_vr_scheduling.so']]
     paths += ['assets/linuxfs/usr/local/lib/droiddeck-gpuload/' + name for name in
-              ['libVkLayer_droiddeck_gpuload.so', 'VK_LAYER_DROIDDECK_gpu_load.json']]
+              ['libVkLayer_droiddeck_gpuload.so', 'VK_LAYER_DROIDDECK_gpu_load.json',
+               'libVkLayer_droiddeck_vramcap.so', 'VK_LAYER_DROIDDECK_vram_cap.json']]
     for side in ['left', 'right']:
         paths += [f'assets/linuxfs/usr/local/lib/droiddeck-vr/droiddeck/resources/rendermodels/droiddeck_hand_{side}/{name}'
                   for name in [f'droiddeck_hand_{side}.json', 'hand.mtl', 'hand.png', 'hand_open.obj', 'hand_fist.obj',
@@ -126,7 +128,8 @@ def required():
               ['mangoapp', 'libfmt.so.10', 'libspdlog.so.1.13', 'libglfw.so.3', 'libtraceevent.so.1', 'libtracefs.so.1']]
     paths += ['assets/linuxfs/usr/local/lib/droiddeck-comet/' + name for name in
               ['comet', 'GalaxyCommunication.exe', 'update-permissions.exe', 'LICENSE', 'version']]
-    paths += ['assets/linuxfs/usr/local/lib/droiddeck-xbox/' + name for name in
+    if os.environ.get('DROIDDECK_SKIP_PACKS') != '1':  # the Xbox backend is left out of such builds
+      paths += ['assets/linuxfs/usr/local/lib/droiddeck-xbox/' + name for name in
               ['xodus-cli', 'xodus-service', 'version', 'backend.lock.json', 'runtime.lock.json', 'LICENSE.xodus', 'LICENSE.nexus', 'LICENSE.LGPL-2.1', 'LICENSE.nghttp2',
                'windows/xgameruntime.dll', 'windows/winhttp.dll', 'windows/windows.web.dll', 'windows/twinapi.appcore.dll', 'windows/libnghttp2.dll',
                'compat/PlayFabGameSave.dll', 'LICENSE.runtime-compat']]
@@ -239,10 +242,15 @@ def pack_digests(root, name):
     return digests
 
 
+# MaliBridge: its own FEX DLLs (the RE5 fix, usr/local/lib/droiddeck-fex/) ship inside the APK as in every MaliBridge build
+# before the DroidDeck merge; every other Windows executable still belongs in an add-on pack.
+MB_APK_WINDOWS_PREFIXES = ('assets/linuxfs/usr/local/lib/droiddeck-fex/',)
+
+
 def windows_binaries(package):
     found = []
     for info in package.infolist():
-        if info.is_dir():
+        if info.is_dir() or info.filename.startswith(MB_APK_WINDOWS_PREFIXES):
             continue
         with package.open(info) as entry:
             if entry.read(2) == b'MZ':
@@ -252,10 +260,11 @@ def windows_binaries(package):
 
 def check_apk(apk, root=ROOT):
     data = verify(root)
-    packs = {name: pack_digests(root, name) for name in PACK_NAMES
-             if name not in ('ubisoft', 'rockstar', 'dirt', 'epic') or (root / PACKS / (name + '.tar.zst')).is_file()}
+    skip = os.environ.get('DROIDDECK_SKIP_PACKS') == '1'  # packs not built: only check the APK leaves their files out
+    packs = {} if skip else {name: pack_digests(root, name) for name in PACK_NAMES
+                             if name not in ('ubisoft', 'rockstar', 'dirt', 'epic') or (root / PACKS / (name + '.tar.zst')).is_file()}
     for name, rel in PROOT_LOADER.items():
-        if packs['proot'].get(rel) != data['outputs'][name]['sha256']:
+        if not skip and packs['proot'].get(rel) != data['outputs'][name]['sha256']:
             raise ValueError('Add-on pack proot is missing or has a stale ' + rel)
     with ZipFile(apk) as package:
         names = set(package.namelist())
@@ -266,21 +275,21 @@ def check_apk(apk, root=ROOT):
         for library in PACKED_LIBRARIES:
             if library in names:
                 raise ValueError('APK still carries ' + library + ', which the tracking pack provides')
-            if library.rsplit('/', 1)[1] not in packs['tracking']:
+            if not skip and library.rsplit('/', 1)[1] not in packs['tracking']:
                 raise ValueError('Tracking pack missing ' + library)
         for name, output in data['outputs'].items():
             if name in PACKED_FILES:
                 pack, rel = PACKED_FILES[name]
                 if name in names:
                     raise ValueError('APK still carries ' + name + ', which the ' + pack + ' pack provides')
-                if packs[pack].get(rel) != output['sha256']:
+                if not skip and packs[pack].get(rel) != output['sha256']:
                     raise ValueError('Add-on pack ' + pack + ' is missing or has a stale ' + name)
                 continue
             prefix = next((p for p in PACKED if name.startswith(p)), None)
             if prefix:
                 if name in names:
                     raise ValueError('APK still carries ' + name + ', which the ' + PACKED[prefix] + ' pack provides')
-                if packs.get(PACKED[prefix], {}).get(name[len(prefix):]) != output['sha256']:
+                if not skip and packs.get(PACKED[prefix], {}).get(name[len(prefix):]) != output['sha256']:
                     raise ValueError('Add-on pack ' + PACKED[prefix] + ' is missing or has a stale ' + name)
                 continue
             try:

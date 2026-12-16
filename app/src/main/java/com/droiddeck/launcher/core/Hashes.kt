@@ -10,6 +10,10 @@ object Hashes {
     fun sha256(file: File): String = hex(file, "SHA-256")
 
     @JvmStatic
+    fun sha256(bytes: ByteArray): String =
+        MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it.toInt() and 0xff) }
+
+    @JvmStatic
     fun sha512(file: File): String = hex(file, "SHA-512")
 
     @JvmStatic

@@ -9,7 +9,6 @@ import android.os.Message
 import android.os.Messenger
 import android.util.Log
 import android.view.Surface
-import com.droiddeck.launcher.core.FileUtils
 import java.io.File
 
 /**
@@ -67,7 +66,7 @@ class BottomDesktopCompositorService : Service() {
         val width = data.getInt(KEY_WIDTH)
         val height = data.getInt(KEY_HEIGHT)
         if (!CompositorHost.isStarted) {
-            FileUtils.copyAsset(this, "wayland/keymap.xkb", File(runtimeDir, "keymap.xkb"))
+            com.droiddeck.launcher.input.GuestLayout.refresh(this, runtimeDir)
             data.getString(KEY_LOG)?.let { path ->
                 WaylandCompositor.setSessionLogFile(File(path))
                 runCatching { android.system.Os.setenv("DD_WAYLAND_LOG", path, true) }

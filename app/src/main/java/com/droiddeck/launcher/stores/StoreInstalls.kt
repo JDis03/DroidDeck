@@ -1,5 +1,6 @@
 package com.droiddeck.launcher.stores
 
+import com.droiddeck.launcher.files.guestWalk
 import com.droiddeck.launcher.session.SessionPrefs
 import android.content.Context
 import android.util.Log
@@ -74,7 +75,8 @@ object StoreInstalls {
     fun uninstall(context: Context, game: InstalledStoreGame, progress: (Float) -> Unit = {}, removed: () -> Unit = {}) {
         val app = context.applicationContext
         val appId = SessionPrefs.addedGameStoredAppId(app, game.folder.path)
-        val files = game.folder.walkBottomUp().onEnter { !Files.isSymbolicLink(it.toPath()) }.toList()
+        // top-down reversed: every entry before the folder that holds it, as walkBottomUp gave; names that are not text go in deleteTree
+        val files = game.folder.guestWalk { !Files.isSymbolicLink(it.toPath()) }.toList().asReversed()
         val step = (files.size / 100).coerceAtLeast(1)
         files.forEachIndexed { i, f ->
             f.delete()
@@ -158,7 +160,6 @@ object StoreInstalls {
             dir.delete()
             return
         }
-        dir.listFiles()?.forEach { if (it.isDirectory) deleteTree(it) else it.delete() }
-        dir.delete()
+        com.droiddeck.launcher.files.FileOps.delete(dir)
     }
 }

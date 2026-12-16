@@ -4,12 +4,27 @@ import android.util.Log
 import com.droiddeck.launcher.core.SessionPart
 import java.io.File
 
-class GpuMemComponent(private val file: File, private val root: File) : SessionPart() {
+class GpuMemComponent(
+    private val file: File,
+    private val root: File,
+    private val kgslRoot: String = "/sys/class/kgsl/kgsl",
+    private val procRoot: String = "/proc",
+) : SessionPart() {
     @Volatile private var running = false
     private var thread: Thread? = null
     private var source = ""
+    // No KGSL (Mali, Xclipse, ...): nothing to sample. Reading every pid's /proc/<pid>/maps holds the game's
+    // mmap lock and stalled it ~120 ms every 5 s while an overlay was shown (always 0 MiB there), so decide once.
+    private val kgslPresent = File(kgslRoot).let { it.isDirectory && it.canRead() }
+    // The maps walk is the expensive source: once a pass sums 0 it never runs again.
+    private var mapsUseless = false
 
     fun prepare(): Boolean {
+        if (!kgslPresent) {
+            Log.i(TAG, "hud: gpu memory not available on this GPU (no KGSL)")
+            write(0L) // the HUD treats 0 as no reading; no sampling loop
+            return true
+        }
         val bytes = sample() ?: return false
         write(bytes)
         Log.i(TAG, "hud: gpu memory from $source (${bytes / (1024 * 1024)} MiB now)")
@@ -17,6 +32,7 @@ class GpuMemComponent(private val file: File, private val root: File) : SessionP
     }
 
     override fun start() {
+        if (!kgslPresent) return
         running = true
         thread = Thread({
             while (running) {
@@ -35,33 +51,45 @@ class GpuMemComponent(private val file: File, private val root: File) : SessionP
     }
 
     private fun sample(): Long? {
-        readLong("$KGSL_ROOT/page_alloc")?.let { source = "$KGSL_ROOT/page_alloc"; return it }
+        readLong("$kgslRoot/page_alloc")?.let { source = "$kgslRoot/page_alloc"; return it }
         val pids = sessionPids()
         var perProcess = 0L
         var anyProcess = false
         for (pid in pids) {
-            val mapped = readLong("$KGSL_ROOT/proc/$pid/gpumem_mapped") ?: continue
-            perProcess += mapped + (readLong("$KGSL_ROOT/proc/$pid/gpumem_unmapped") ?: 0L)
+            val mapped = readLong("$kgslRoot/proc/$pid/gpumem_mapped") ?: continue
+            perProcess += mapped + (readLong("$kgslRoot/proc/$pid/gpumem_unmapped") ?: 0L)
             anyProcess = true
         }
-        if (anyProcess) { source = "$KGSL_ROOT/proc/<pid>/gpumem_*"; return perProcess }
+        if (anyProcess) { source = "$kgslRoot/proc/<pid>/gpumem_*"; return perProcess }
+        if (mapsUseless) return null
         var mappedKb = 0L
         var anyMap = false
         for (pid in pids) {
+            if (isGame(pid)) continue
             val kb = kgslMappedKb(pid) ?: continue
             mappedKb += kb
             anyMap = true
         }
-        if (anyMap) { source = "/proc/<pid>/maps (KGSL mappings)"; return mappedKb * 1024 }
+        if (anyMap) {
+            source = "/proc/<pid>/maps (KGSL mappings)"
+            if (mappedKb == 0L) mapsUseless = true
+            return mappedKb * 1024
+        }
         return null
     }
 
     private fun sessionPids(): List<String> =
-        File("/proc").list()?.filter { it.isNotEmpty() && it.all(Char::isDigit) }.orEmpty()
+        File(procRoot).list()?.filter { it.isNotEmpty() && it.all(Char::isDigit) }.orEmpty()
+
+    /** The game (Wine .exe) is never walked: reading its maps takes its mmap lock. */
+    private fun isGame(pid: String): Boolean = runCatching {
+        File("$procRoot/$pid/comm").readText().trim().endsWith(".exe") ||
+            File("$procRoot/$pid/cmdline").readText().contains(".exe")
+    }.getOrDefault(false)
 
     private fun kgslMappedKb(pid: String): Long? = runCatching {
         var bytes = 0L
-        File("/proc/$pid/maps").forEachLine { line ->
+        File("$procRoot/$pid/maps").forEachLine { line ->
             if (line.endsWith("kgsl-3d0") || line.contains("/dev/dri/renderD")) {
                 val dash = line.indexOf('-')
                 val space = line.indexOf(' ')
@@ -85,7 +113,6 @@ class GpuMemComponent(private val file: File, private val root: File) : SessionP
 
     companion object {
         private const val TAG = "SessionService"
-        private const val KGSL_ROOT = "/sys/class/kgsl/kgsl"
         private const val PERIOD_MS = 5_000L
 
         private fun readLong(path: String): Long? =

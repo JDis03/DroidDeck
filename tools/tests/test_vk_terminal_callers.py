@@ -4,6 +4,7 @@ Uses Vulkan-Headers from the Android NDK (as installed by APK CI), or the host
 Vulkan development package. Only Android platform declarations and the external
 effect/frame-generation modules are mocked; vk_present.c is compiled unmodified.
 """
+import re
 import os
 from pathlib import Path
 import shutil
@@ -79,18 +80,25 @@ int __android_log_print(int, const char *, const char *, ...);
 ''')
         (tmp / 'wayland-server.h').write_text('#pragma once\nstruct wl_display; struct wl_resource; struct wl_client;\n')
         compositor = (SOURCE.parent / 'compositor.c').read_text()
-        # send_buffer_release is a macro over send_buffer_release_at (with buffer tracing).
-        callers = ('static void buf_trace_release(struct wl_resource *b, int line) { (void)b; (void)line; }\n'
-                   + '#define send_buffer_release(b) send_buffer_release_at((b), __LINE__)\n'
-                   + '\n'.join(function(compositor, n) for n in ('buffer_release_blocked', 'send_buffer_release_at', 'take_shm', 'take_pixel')))
+        # MaliBridge merge: every release goes through our send_release (per-site accounting), whose one gate is upstream's
+        # buffer_release_blocked; here it is reduced to that gate plus the release (the accounting is tested elsewhere).
+        takers = '\n'.join(function(compositor, n) for n in ('take_shm', 'take_pixel'))
+        sites = sorted(set(re.findall(r'\bBREL_[A-Z_]+\b', takers)))
+        callers = ('/* MaliBridge merge: vk_present.c calls our content check and bridge pages (other files). */\nint bridge_pages_lookup(int fd, struct bridge_pages *out) { (void)fd; (void)out; return 0; }\nuint32_t bridge_pages_content_format(int fd) { (void)fd; return 0; }\nint bridge_pages_named_rgba8(int fd) { (void)fd; return 0; }\nvoid cs_feed(const uint32_t *bgra, int n, int src_w, int src_h, char *out, size_t len) { (void)bgra; (void)n; (void)src_w; (void)src_h; if (len) out[0] = 0; }\nvoid cs_reset(void) {}\nint cs_want(void) { return 0; }\nvoid bw_reset(void) {}\nvoid bw_present(void) {}\nint bw_want(uint64_t now_ms) { (void)now_ms; return 0; }\nvoid bw_feed(const uint32_t *bgra, int n, uint64_t now_ms, char *out, size_t len) { (void)bgra; (void)n; (void)now_ms; if (len) out[0] = 0; }\n#include "firstframe.h"\nvoid ff_add(enum ff_counter c) { (void)c; }\n'
+                   + ''.join(f'#define {name} {i + 1}\n' for i, name in enumerate(sites))
+                   + function(compositor, 'buffer_release_blocked') + '\n'
+                   + 'static void send_release(struct surface *s, struct wl_resource *buffer, int site, int still_shown) {\n'
+                   + '    (void)s; (void)site; (void)still_shown; if (buffer_release_blocked(buffer)) return; wl_buffer_send_release(buffer);\n}\n'
+                   + '#define send_buffer_release(b) send_release(NULL, (b), 0, 0)\n'
+                   + takers)
         harness = (Path(__file__).with_name('vk_terminal_callers_test.c')).read_text()
         probe = tmp / 'probe.c'
         probe.write_text(harness.replace('/* COMPOSITOR_CALLERS */', callers))
         cls.binary = tmp / 'probe'
         built = subprocess.run([cc, '-std=c11', '-Wall', '-Wextra', '-Werror',
                                 '-Wno-unused-parameter', '-Wno-missing-field-initializers', '-UNDEBUG',
-                                '-I', str(tmp), '-idirafter', str(headers), '-I', str(SOURCE.parent),
-                                str(probe), '-pthread', '-lm', '-o', str(cls.binary)],
+                                '-I', str(tmp), '-idirafter', str(headers), '-I', str(SOURCE.parent), '-I', str(SOURCE.parent.parent.parent / 'shaders'),
+                                str(probe), str(SOURCE.parent / 'comp_prio.c'), '-pthread', '-lm', '-o', str(cls.binary)],
                                capture_output=True, text=True)
         if built.returncode:
             raise AssertionError(built.stdout + built.stderr)

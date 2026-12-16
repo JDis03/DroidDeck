@@ -307,6 +307,30 @@ int main(int argc, char **argv)
     return ioctl(fd, HIDIOCSFEATURE(sizeof(report)), report) < 0;
 }
 """
+BLOCKING_READER = r"""
+#include <fcntl.h>
+#include <linux/input.h>
+#include <stdio.h>
+#include <unistd.h>
+
+int main(void)
+{
+    struct input_event events[64];
+    int fd = open("/dev/input/event0", O_RDONLY | O_NONBLOCK);
+    if (fd < 0)
+        return 1;
+    while (read(fd, events, sizeof(events)) > 0)
+        ;
+    if (fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) & ~O_NONBLOCK))
+        return 2;
+    puts("ready");
+    fflush(stdout);
+    ssize_t got = read(fd, events, sizeof(events));
+    for (ssize_t i = 0; i < got / (ssize_t)sizeof(events[0]); i++)
+        printf("%u %u %d\n", events[i].type, events[i].code, events[i].value);
+    return got > 0 ? 0 : 3;
+}
+"""
 OVERLAY_READ = r"""
 #include <sys/uio.h>
 #include <unistd.h>
@@ -418,6 +442,65 @@ class FakeinputRingTest(unittest.TestCase):
     def test_a_32_bit_guest_reads_the_same_events_with_readv(self):
         self.assertEqual(self.read_through("-m32", vectors=1),
                          "1700000000.250000 1 304 1\n1700000001.250000 3 1 -32768\n1700000002.250000 0 0 0\n")
+
+    def test_an_idle_blocking_read_sleeps_on_the_wake_word_and_wakes_on_a_publish(self):
+        import ctypes
+        library, reader = self.build("-m64", BLOCKING_READER, "blocking-reader")
+        hooks, path = self.ring(virtual=False)
+        path.write_bytes(path.read_bytes() + bytes(DECK_IMU))
+        env = dict(os.environ, LD_PRELOAD=str(library), FAKE_EVDEV_DIR=str(hooks), FAKE_EVDEV_MEMFD_PATHS="0=" + str(path))
+        process = subprocess.Popen([str(reader)], stdout=subprocess.PIPE, env=env, text=True)
+        self.addCleanup(process.kill)
+        self.assertEqual(process.stdout.readline(), "ready\n")
+        time.sleep(0.2)
+        # x86-64: 202 = futex (waiting on the wake word), 35/230 = nanosleep/clock_nanosleep (the old 1-2 ms poll)
+        calls = set()
+        for _ in range(20):
+            calls.add(Path("/proc/%d/syscall" % process.pid).read_text().split()[0])
+            time.sleep(0.01)
+        self.assertEqual(calls, {"202"})
+        libc = ctypes.CDLL(None, use_errno=True)
+        with open(path, "r+b") as handle:
+            mapping = mmap.mmap(handle.fileno(), 0)
+            self.addCleanup(mapping.close)
+            for i, (kind, code, value) in enumerate(((1, 304, 1), (0, 0, 0))):
+                struct.pack_into("<qqHHi", mapping, HEADER + (5 + i) * EVENT, 1700000000, 0, kind, code, value)
+            struct.pack_into("<Q", mapping, 16, 7)
+            word = RING_SIZE + 60
+            struct.pack_into("<I", mapping, word, struct.unpack_from("<I", mapping, word)[0] + 1)
+            address = ctypes.addressof(ctypes.c_char.from_buffer(mapping, word))
+            started = time.monotonic()
+            libc.syscall(202, ctypes.c_void_p(address), 1, 0x7FFFFFFF, None, None, 0)  # FUTEX_WAKE (shared)
+            del address
+            output, _ = process.communicate(timeout=10)
+            woke_ms = (time.monotonic() - started) * 1000
+        self.assertEqual(process.returncode, 0)
+        self.assertEqual(output, "1 304 1\n0 0 0\n")
+        self.assertLess(woke_ms, 1000)
+
+    def test_an_idle_blocking_read_polls_as_before_with_the_wake_off(self):
+        library, reader = self.build("-m64", BLOCKING_READER, "blocking-reader")
+        hooks, path = self.ring(virtual=False)
+        path.write_bytes(path.read_bytes() + bytes(DECK_IMU))
+        env = dict(os.environ, LD_PRELOAD=str(library), FAKE_EVDEV_DIR=str(hooks), FAKE_EVDEV_MEMFD_PATHS="0=" + str(path),
+                   FAKE_EVDEV_READ_WAKE="0")
+        process = subprocess.Popen([str(reader)], stdout=subprocess.PIPE, env=env, text=True)
+        self.addCleanup(process.kill)
+        self.assertEqual(process.stdout.readline(), "ready\n")
+        time.sleep(0.2)
+        calls = set()
+        for _ in range(20):
+            calls.add(Path("/proc/%d/syscall" % process.pid).read_text().split()[0])
+            time.sleep(0.01)
+        self.assertNotIn("202", calls)
+        with open(path, "r+b") as handle:
+            for i, (kind, code, value) in enumerate(((1, 304, 1), (0, 0, 0))):
+                handle.seek(HEADER + (5 + i) * EVENT)
+                handle.write(struct.pack("<qqHHi", 1700000000, 0, kind, code, value))
+            handle.seek(16)
+            handle.write(struct.pack("<Q", 7))
+        output, _ = process.communicate(timeout=10)
+        self.assertEqual((process.returncode, output), (0, "1 304 1\n0 0 0\n"))
 
     def test_readv_preserves_nonblocking_errors_and_other_descriptors(self):
         library, probe = self.build("-m64", READV_CHECKS, "readv-checks")

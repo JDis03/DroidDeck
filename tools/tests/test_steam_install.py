@@ -1,13 +1,16 @@
 import hashlib
+import lzma
 import os
 from pathlib import Path
 import shutil
 import signal
+import struct
 import subprocess
 import tempfile
 import time
 import unittest
 import zipfile
+import zlib
 
 
 SCRIPT = Path(__file__).resolve().parents[1] / 'linuxfs/overlay/usr/local/bin/droiddeck-steam-install'
@@ -207,6 +210,28 @@ done(28 if end < len(data) else 0)
         self.assertEqual(0, self.install(DD_STEAM_CHANNEL='beta').returncode)
         self.assertFalse(self.requests.exists())
 
+    def test_a_missing_data_link_is_put_back_when_the_client_is_already_installed(self):
+        # A player log (11-15, 3 sessions): the client was installed, /root/.steam/steam was gone, the fast path
+        # exited before any link was made and Steam stopped with "Steam data link does not exist".
+        self.assert_installed()
+        self.requests.unlink()
+        shutil.rmtree(self.home / '.steam')
+        result = self.install()
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertFalse(self.requests.exists())
+        for name, target in (('steam', 'Steam'), ('root', 'Steam'), ('bin64', 'Steam/steamrtarm64'),
+                             ('sdkarm64', 'Steam/linuxarm64'), ('binarm64', 'Steam/steamrtarm64')):
+            self.assertEqual((self.data / target).resolve(), (self.home / '.steam' / name).resolve(), name)
+
+    def test_a_link_that_points_somewhere_else_is_left_alone(self):
+        self.assert_installed()
+        other = self.root / 'other'
+        other.mkdir()
+        (self.home / '.steam/steam').unlink()
+        (self.home / '.steam/steam').symlink_to(other)
+        self.assertEqual(0, self.install().returncode)
+        self.assertEqual(other.resolve(), (self.home / '.steam/steam').resolve())
+
     def test_the_default_channel_is_the_deck_beta(self):
         self.assertEqual('steamdeck_publicbeta', self.channel())
 
@@ -298,25 +323,44 @@ done(28 if end < len(data) else 0)
         self.assertEqual(0, self.install().returncode)
         self.assertFalse(self.requests.exists())
 
-    def publish(self, **parts):
+    @staticmethod
+    def vz_of(zip_bytes):
+        """Valve's .vz wrapper: VZa, 4 bytes, the LZMA properties, the stream, crc32, size, zv."""
+        packed = lzma.compress(zip_bytes, format=lzma.FORMAT_ALONE,
+                               filters=[{'id': lzma.FILTER_LZMA1, 'preset': 6, 'dict_size': 1 << 20}])
+        return (b'VZa' + bytes(4) + packed[:5] + packed[13:]
+                + struct.pack('<II', zlib.crc32(zip_bytes), len(zip_bytes)) + b'zv')
+
+    def publish(self, vz=False, **parts):
+        """The CDN's client as these parts (block name -> byte count of content), listed with sizes as Valve's
+        manifest lists them. With vz each block also has the compressed package (zipvz, sha2vz) that Valve's
+        updater downloads, with compressible content so it is smaller than the zip. Returns block -> the file
+        a download asks for."""
         files = {}
         blocks = ''
         for block, length in parts.items():
             archive = self.cdn / f'{block}.zip.{hashlib.sha1(block.encode()).hexdigest()}'
             with zipfile.ZipFile(archive, 'w', zipfile.ZIP_STORED) as package:
-                package.writestr(f'parts/{block}', os.urandom(length))
+                package.writestr(f'parts/{block}', (b'compressible ' * length)[:length] if vz else os.urandom(length))
                 if block.endswith('_linuxarm64_linuxarm64'):
                     package.writestr('steamrtarm64/steam', 'steamdeck_publicbeta')
             data = archive.read_bytes()
             files[block] = archive.name
             blocks += (f'\t"{block}"\n\t{{\n\t\t"file"\t\t"{archive.name}"\n\t\t"size"\t\t"{len(data)}"\n'
-                       f'\t\t"sha2"\t\t"{hashlib.sha256(data).hexdigest()}"\n\t}}\n')
+                       f'\t\t"sha2"\t\t"{hashlib.sha256(data).hexdigest()}"\n')
+            if vz:
+                packed = self.vz_of(data)
+                name = f'{block}.zip.vz.{hashlib.sha1(packed).hexdigest()}_{len(packed)}'
+                (self.cdn / name).write_bytes(packed)
+                files[block] = name
+                blocks += f'\t\t"zipvz"\t\t"{name}"\n\t\t"sha2vz"\t\t"{hashlib.sha256(packed).hexdigest()}"\n'
+            blocks += '\t}\n'
         (self.cdn / 'steam_client_steamdeck_publicbeta_linuxarm64').write_text(
             '"linuxarm64"\n{\n\t"version"\t\t"123456"\n' + blocks + '}\n')
         return files
 
-    def two_parts(self):
-        return self.publish(a_all=1_200_000, client_linuxarm64_linuxarm64=1_300_000)
+    def two_parts(self, vz=False):
+        return self.publish(vz=vz, a_all=1_200_000, client_linuxarm64_linuxarm64=1_300_000)
 
     def plan_for(self, name, *actions):
         with self.plan.open('a') as plan:
@@ -737,6 +781,7 @@ with open(log, 'a') as out:
             result = subprocess.run(['bash', '-c', script, 'bash', str(state)], text=True, capture_output=True, timeout=30)
             self.assertEqual('failed', result.stdout.strip(), f'{broken}: {result.stdout!r} {result.stderr!r}')
 
+    @unittest.skip('MaliBridge: the parts step fetches and unpacks one package at a time (compressed packages with a plain-zip fallback); upstream\'s parallel unpack is not used there, so its worker failures cannot happen')
     def test_a_claim_that_fails_fails_the_install_instead_of_leaving_packages_unclaimed(self):
         self.many_parts()
         # false is found like a flock would be, but it never takes the lock, so every claim fails.
@@ -751,6 +796,7 @@ with open(log, 'a') as out:
         reporter = source[source.index('run_parallel() {'):source.index('fetch_manifest() {')]
         self.assertNotIn('kill -0', reporter)
 
+    @unittest.skip('MaliBridge: the parts step fetches and unpacks one package at a time (compressed packages with a plain-zip fallback); upstream\'s parallel unpack is not used there, so its worker failures cannot happen')
     def test_a_worker_killed_from_outside_fails_the_install_instead_of_hanging_it(self):
         files = self.many_parts()
         self.plan_for(files['p3_all'], 'killworker')
@@ -763,6 +809,101 @@ with open(log, 'a') as out:
         result = self.install(None, '--cache')
         self.assertEqual(0, result.returncode, result.stderr)
         self.assertEqual('123456\n', (self.steam / 'package/droiddeck-cached').read_text())
+
+
+    def test_the_compressed_packages_are_fetched_and_left_for_the_updater(self):
+        files = self.two_parts(vz=True)
+        result = self.install()
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual(['steam_client_steamdeck_publicbeta_linuxarm64', *sorted(files.values())], self.requested())
+        self.assertTrue((self.steam / 'parts/a_all').is_file())
+        self.assertEqual('steamdeck_publicbeta', (self.steam / 'steamrtarm64/steam').read_text())
+        package = self.steam / 'package'
+        for name in files.values():
+            self.assertEqual((self.cdn / name).read_bytes(), (package / name).read_bytes(), name)
+        self.assertFalse(self.download.exists())
+        total = sum((self.cdn / n).stat().st_size for n in files.values()) // 1_000_000
+        self.assertIn(f'downloading Steam: a_all (1/2), 0 of {total} MB\n', result.stdout)
+        self.assertLess(total, 2)
+
+    def test_a_package_the_updater_left_is_unpacked_without_a_download(self):
+        files = self.two_parts(vz=True)
+        self.assertEqual(0, self.install().returncode)
+        self.requests.unlink()
+        shutil.rmtree(self.steam / 'parts')
+        (self.home / '.dd-steam-repair').write_text('1\n')
+        self.assertEqual(0, self.install().returncode)
+        self.assertEqual(['steam_client_steamdeck_publicbeta_linuxarm64'], self.requested())
+        self.assertTrue((self.steam / 'parts/a_all').is_file())
+        self.assertEqual(sorted(files.values()), sorted(p.name for p in (self.steam / 'package').glob('*.zip.vz.*')))
+
+    def test_a_cut_compressed_download_resumes_like_the_plain_one(self):
+        files = self.two_parts(vz=True)
+        client = files['client_linuxarm64_linuxarm64']
+        size = (self.cdn / client).stat().st_size
+        self.plan_for(client, f'cut {size // 2}')
+        result = self.install()
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual([0, size // 2], self.offsets(client))
+        self.assertEqual((self.cdn / client).read_bytes(), (self.steam / 'package' / client).read_bytes())
+
+    def test_a_compressed_package_that_will_not_unpack_falls_back_to_the_plain_zip(self):
+        files = self.two_parts(vz=True)
+        client = files['client_linuxarm64_linuxarm64']
+        bad = b'VZa' + bytes(4) + b'\x5d\0\0\0\x02' + os.urandom(5000) + struct.pack('<II', 1, 9999) + b'zv'
+        name = f'client_linuxarm64_linuxarm64.zip.vz.{hashlib.sha1(bad).hexdigest()}_{len(bad)}'
+        (self.cdn / name).write_bytes(bad)
+        manifest = self.cdn / 'steam_client_steamdeck_publicbeta_linuxarm64'
+        text = manifest.read_text().replace(client, name)
+        sha_old = hashlib.sha256((self.cdn / client).read_bytes()).hexdigest()
+        manifest.write_text(text.replace(sha_old, hashlib.sha256(bad).hexdigest()))
+        result = self.install()
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertIn('would not unpack, fetching the plain zip', result.stderr)
+        plain = f'client_linuxarm64_linuxarm64.zip.{hashlib.sha1(b"client_linuxarm64_linuxarm64").hexdigest()}'
+        self.assertIn(plain, self.requested())
+        self.assertEqual('steamdeck_publicbeta', (self.steam / 'steamrtarm64/steam').read_text())
+        self.assertEqual([files['a_all']], [p.name for p in (self.steam / 'package').glob('*.zip.vz.*')])
+        self.assertFalse((self.steam / 'package' / name).exists())
+        self.assertFalse((self.steam / 'package' / plain).exists())
+
+    def test_a_compressed_package_no_cdn_serves_falls_back_to_the_plain_zip(self):
+        # A Valve CDN that lists zipvz in the manifest but answers 404 for it (or a vz that never checks out)
+        # must not stop a fresh install: the plain zip the script fetched before t3 is still listed (risk 3).
+        files = self.two_parts(vz=True)
+        client = files['client_linuxarm64_linuxarm64']
+        self.plan_for(client, 'http 404', 'http 404', 'http 404')
+        result = self.install()
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertIn('could not be fetched, fetching the plain zip', result.stderr)
+        plain = f'client_linuxarm64_linuxarm64.zip.{hashlib.sha1(b"client_linuxarm64_linuxarm64").hexdigest()}'
+        self.assertIn(plain, self.requested())
+        self.assertEqual('steamdeck_publicbeta', (self.steam / 'steamrtarm64/steam').read_text())
+        self.assertEqual('123456\n', (self.steam / 'package/droiddeck-installed').read_text())
+        self.assertFalse((self.steam / 'package' / plain).exists())
+
+    def test_a_compressed_package_that_never_checks_out_falls_back_to_the_plain_zip(self):
+        files = self.two_parts(vz=True)
+        client = files['client_linuxarm64_linuxarm64']
+        manifest = self.cdn / 'steam_client_steamdeck_publicbeta_linuxarm64'
+        good = hashlib.sha256((self.cdn / client).read_bytes()).hexdigest()
+        manifest.write_text(manifest.read_text().replace(good, '0' * 64))
+        result = self.install()
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertIn('does not match its checksum', result.stderr)
+        self.assertIn('could not be fetched, fetching the plain zip', result.stderr)
+        self.assertEqual('steamdeck_publicbeta', (self.steam / 'steamrtarm64/steam').read_text())
+
+    def test_a_plain_zip_that_cannot_be_fetched_still_fails(self):
+        # The fallback must not hide a real outage: with neither package reachable the install fails.
+        files = self.two_parts(vz=True)
+        client = files['client_linuxarm64_linuxarm64']
+        plain = f'client_linuxarm64_linuxarm64.zip.{hashlib.sha1(b"client_linuxarm64_linuxarm64").hexdigest()}'
+        self.plan_for(client, 'http 404', 'http 404', 'http 404')
+        self.plan_for(plain, 'http 404', 'http 404', 'http 404')
+        result = self.install()
+        self.assertNotEqual(0, result.returncode)
+        self.assertFalse((self.steam / 'package/droiddeck-installed').exists())
 
 
 if __name__ == '__main__':

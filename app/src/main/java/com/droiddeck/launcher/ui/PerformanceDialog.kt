@@ -27,6 +27,8 @@ import androidx.compose.ui.unit.sp
 import com.droiddeck.launcher.session.GpuClockPin
 import com.droiddeck.launcher.session.SessionPrefs
 
+private const val MEMORY_CAP_STEP_MB = 256
+
 class CoreRow(val core: Int, val label: String)
 
 @Composable
@@ -46,6 +48,11 @@ fun PerformancePage(
     fsyncFirst: Boolean,
     gamescopeRealtime: Boolean,
     gpuClockPin: Boolean,
+    ramCapMb: Int,
+    zramClient: Boolean,
+    vramCapMb: Int,
+    deviceRamMb: Int,
+    ramCapAvailable: Boolean,
     prootNoSeccomp: Boolean,
     prootFastPath: Boolean,
     nativeUserland: Boolean,
@@ -64,6 +71,9 @@ fun PerformancePage(
     onFsyncFirst: (Boolean) -> Unit,
     onGamescopeRealtime: (Boolean) -> Unit,
     onGpuClockPin: (Boolean) -> Unit,
+    onRamCapMb: (Int) -> Unit,
+    onZramClient: (Boolean) -> Unit,
+    onVramCapMb: (Int) -> Unit,
     onProotNoSeccomp: (Boolean) -> Unit,
     onProotFastPath: (Boolean) -> Unit,
     onNativeUserland: (Boolean) -> Unit,
@@ -124,6 +134,30 @@ fun PerformancePage(
             )
         }
         if (GpuClockPin.supported) GpuClockGroup(host, gpuClockPin, onChange = onGpuClockPin)
+        // MaliBridge build: upstream #2853 removed these manual memory controls (its session manages memory by itself);
+        // ours keep working (RAM cap, client zRAM, VRAM cap) until the automatic path is measured on Mali.
+        BridgePerformanceGroup(host)
+        SettingsGroup(stringResource(R.string.perf_memory)) {
+            val top = (deviceRamMb / MEMORY_CAP_STEP_MB * MEMORY_CAP_STEP_MB).coerceAtLeast(MEMORY_CAP_STEP_MB)
+            val off = stringResource(R.string.perf_cap_off)
+            val auto = stringResource(R.string.perf_cap_auto)
+            ToggleRow(
+                host, "zramclient", stringResource(R.string.perf_zram_client),
+                if (ramCapAvailable) stringResource(R.string.perf_zram_client_hint) else stringResource(R.string.perf_ram_cap_unavailable),
+                zramClient && ramCapAvailable, enabled = ramCapAvailable, onChange = onZramClient,
+            )
+            SliderRow(
+                stringResource(R.string.perf_ram_cap),
+                if (ramCapAvailable) stringResource(R.string.perf_ram_cap_hint) else stringResource(R.string.perf_ram_cap_unavailable),
+                ramCapMb.coerceAtMost(top), 0..top, step = MEMORY_CAP_STEP_MB, enabled = ramCapAvailable,
+                format = { if (it == 0) off else "$it MB" }, onChange = onRamCapMb,
+            )
+            SliderRow(
+                stringResource(R.string.perf_vram_cap), stringResource(R.string.perf_vram_cap_hint),
+                vramCapMb.coerceAtMost(top), 0..top, step = MEMORY_CAP_STEP_MB,
+                format = { if (it == 0) auto else "$it MB" }, onChange = onVramCapMb,
+            )
+        }
         SettingsGroup(stringResource(R.string.perf_fixes)) {
             ToggleRow(
                 host, "sysmem", stringResource(R.string.perf_sysmem),
@@ -167,7 +201,7 @@ fun PerformancePage(
             )
             ToggleRow(
                 host, "nativeuserland", stringResource(R.string.perf_native_userland),
-                stringResource(R.string.perf_native_userland_hint),
+                stringResource(R.string.perf_native_userland_hint) + "\n" + stringResource(R.string.perf_native_userland_mb_note),
                 nativeUserland, onChange = onNativeUserland,
             )
             ToggleRow(

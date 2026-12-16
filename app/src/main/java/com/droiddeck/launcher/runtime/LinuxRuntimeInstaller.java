@@ -34,8 +34,8 @@ import java.util.concurrent.CountDownLatch;
 public final class LinuxRuntimeInstaller {
     private static final String TAG = "LinuxRuntimeInstaller";
 
-    public static final String CATALOG_URL =
-            "https://raw.githubusercontent.com/Droid-Deck/DroidDeck-Components/main/linuxfs-ubuntu.json";
+    /** MaliBridge: the runtime catalog is the copy pinned in this build (CatalogPins), never DroidDeck-Components' main. */
+    public static final String CATALOG = com.droiddeck.launcher.core.CatalogPins.RUNTIME;
 
     private static final String VERSION_FILE = ".version";
 
@@ -73,7 +73,39 @@ public final class LinuxRuntimeInstaller {
         volatile String failure;
         final boolean removal;
         boolean maintenance;
+        /** One entry per caller that wants this install to finish; each says whether that caller has cancelled. */
+        final CopyOnWriteArrayList<Want> wants = new CopyOnWriteArrayList<>();
+        /** Cancels the download once no caller wants the install any more (a mirror like the notification never counts). */
+        final Downloader.Cancellation cancellation = new Downloader.Cancellation(this::unwanted);
         Job(boolean removal, String stage) { this.removal = removal; this.stage = stage; }
+
+        boolean unwanted() {
+            if (wants.isEmpty()) return false;
+            for (Want want : wants) if (!want.cancelled()) return false;
+            return true;
+        }
+
+        /** True once cancelled; latched, so a flag the caller resets later cannot undo it halfway through. */
+        boolean stopped() {
+            if (cancellation.getAsBoolean()) {
+                cancellation.cancel();
+                return true;
+            }
+            return false;
+        }
+    }
+
+    private static final class Want {
+        private final java.util.function.BooleanSupplier cancelled;
+        Want(java.util.function.BooleanSupplier cancelled) { this.cancelled = cancelled; }
+        boolean cancelled() {
+            try {
+                return cancelled != null && cancelled.getAsBoolean();
+            } catch (RuntimeException e) {
+                Log.w(TAG, "cancel check: " + e);
+                return false;
+            }
+        }
     }
 
     private static final Object JOB_LOCK = new Object();
@@ -96,8 +128,9 @@ public final class LinuxRuntimeInstaller {
         return v == null ? null : v.trim();
     }
 
-    private static String catalogUrl() {
-        if (!com.droiddeck.launcher.BuildConfig.DEBUG) return CATALOG_URL;
+    /** A debug build may still be pointed at another catalog (setprop debug.droiddeck.linuxfs https://...). */
+    private static String debugCatalogUrl() {
+        if (!com.droiddeck.launcher.BuildConfig.DEBUG) return null;
         try {
             Object value = Class.forName("android.os.SystemProperties").getMethod("get", String.class)
                     .invoke(null, "debug.droiddeck.linuxfs");
@@ -105,19 +138,45 @@ public final class LinuxRuntimeInstaller {
         } catch (ReflectiveOperationException e) {
             Log.w(TAG, "catalog override: " + e);
         }
-        return CATALOG_URL;
+        return null;
     }
 
+    /** The runtime this build was tested with (the pinned catalog). Upstream's main moving changes nothing here. */
     public static Release fetchRelease() {
-        return fetchRelease(catalogUrl());
+        String override = debugCatalogUrl();
+        String where = "catalog (" + (override != null ? "override url" : "pinned copy in this build") + ")";
+        CATALOG_ERROR.remove();
+        String body;
+        try {
+            body = override != null ? Downloader.downloadString(override)
+                    : com.droiddeck.launcher.core.CatalogPins.INSTANCE.text(CATALOG);
+        } catch (RuntimeException e) {
+            Log.w(TAG, "catalog: " + e);
+            RuntimeInstallLog.failure(where, e);
+            return catalogFailed("catalog: " + e);
+        }
+        if (body == null && override != null) {
+            RuntimeInstallLog.failure(where, new IllegalStateException("no body"));
+            return catalogFailed(Downloader.lastFailure());
+        }
+        Release release = parseRelease(body);
+        if (release == null) RuntimeInstallLog.failure(where,
+                new IllegalStateException(body == null ? "no body" : "unusable body of " + body.length() + " chars"));
+        return release;
     }
 
     public static String catalogError() { return CATALOG_ERROR.get(); }
 
+    /** Upstream's catalog read from a URL (#2591), kept for its tests: the reason of a failure is in {@link #catalogError()}. */
     static Release fetchRelease(String catalogUrl) {
         CATALOG_ERROR.remove();
         String body = Downloader.downloadString(catalogUrl);
         if (body == null) return catalogFailed(Downloader.lastFailure());
+        return parseRelease(body);
+    }
+
+    static Release parseRelease(String body) {
+        if (body == null) return catalogFailed("no catalog");
         if (body.isEmpty()) return catalogFailed("empty catalog");
         try {
             JSONObject json = new JSONObject(body);
@@ -141,7 +200,33 @@ public final class LinuxRuntimeInstaller {
 
     private static final String USER_DATA = "root";
 
+    /** Installs (or joins the running install) and wants it to finish: the Setup tab and the automatic update. */
     public static boolean install(Context context, Release release, ProgressListener listener) {
+        return install(context, release, listener, new Want(null));
+    }
+
+    /**
+     * Installs or joins like {@link #install(Context, Release, ProgressListener)}; {@code cancelled} says when this caller no longer
+     * wants it (the session's Cancel). The download stops once every caller that wants the install has cancelled.
+     */
+    public static boolean install(Context context, Release release, ProgressListener listener,
+                                  java.util.function.BooleanSupplier cancelled) {
+        return install(context, release, listener, new Want(cancelled));
+    }
+
+    /** Runs or joins the install only to show it (the notification): it neither keeps the install wanted nor cancels it. */
+    public static boolean follow(Context context, Release release, ProgressListener listener) {
+        return install(context, release, listener, (Want) null);
+    }
+
+    /** After a caller's cancel flag was set: stops the running download at once when no caller wants it any more. */
+    public static void cancelIfUnwanted() {
+        Job job;
+        synchronized (JOB_LOCK) { job = running; }
+        if (job != null && !job.removal && !job.maintenance && job.unwanted()) job.cancellation.cancel();
+    }
+
+    private static boolean install(Context context, Release release, ProgressListener listener, Want want) {
         Job job;
         boolean owner;
         synchronized (JOB_LOCK) {
@@ -155,10 +240,16 @@ public final class LinuxRuntimeInstaller {
             owner = running == null;
             if (owner) { running = new Job(false, context.getString(R.string.user_apps_starting)); removalError = null; }
             job = running;
+            if (want != null) job.wants.add(want);
             if (listener != null) job.listeners.add(listener);
         }
         if (!owner) {
-            Boolean ok = await(job, listener);
+            Boolean ok;
+            try {
+                ok = await(job, listener);
+            } finally {
+                if (want != null) job.wants.remove(want);
+            }
             if (ok != null) {
                 LAST_INSTALL.set(job);
                 return ok;
@@ -168,6 +259,7 @@ public final class LinuxRuntimeInstaller {
             LAST_INSTALL.set(interrupted);
             return false;
         }
+        RuntimeInstallLog.begin();
         CURRENT_INSTALL.set(job);
         try {
             Context app = context.getApplicationContext();
@@ -184,14 +276,15 @@ public final class LinuxRuntimeInstaller {
                 }
             };
             boolean desktop = DesktopCatalog.INSTANCE.desktopInstalled(app);
-            if (packsOnly(app, release, progress)) {
+            if (packsOnly(app, release, job, progress)) {
                 job.ok = true;
                 return true;
             }
-            job.ok = installOnce(app, release, progress);
+            job.ok = installOnce(app, release, job, progress);
             if (job.ok && desktop) keepDesktop(app, progress);
             return job.ok;
         } finally {
+            RuntimeInstallLog.end();
             CURRENT_INSTALL.remove();
             LAST_INSTALL.set(job);
             synchronized (JOB_LOCK) { running = null; }
@@ -356,7 +449,8 @@ public final class LinuxRuntimeInstaller {
         };
     }
 
-    private static boolean packsOnly(Context context, Release release, ProgressListener listener) {
+    /** Upstream: the rootfs is in place at this version and only the add-on packs are missing; fetch them and skip the archive. */
+    private static boolean packsOnly(Context context, Release release, Job job, ProgressListener listener) {
         if (!LinuxRuntime.hasRootfs(context) || LinuxRuntime.isInstalled(context) || !release.version.equals(rootfsVersion(context))) return false;
         File root = LinuxRuntime.rootDir(context);
         try {
@@ -367,12 +461,13 @@ public final class LinuxRuntimeInstaller {
         }
         String downloading = context.getString(R.string.rtinst_downloading);
         if (listener != null) listener.onProgress(Step.DOWNLOADING, downloading, 0);
-        return AddonPack.PROOT.await(context, () -> true, packProgress(listener, downloading))
-                && AddonPack.DIRECTAUDIO.await(context, () -> true, packProgress(listener, downloading))
+        kotlin.jvm.functions.Function0<Boolean> wanted = () -> !job.stopped();
+        return AddonPack.PROOT.await(context, wanted, packProgress(listener, downloading))
+                && AddonPack.DIRECTAUDIO.await(context, wanted, packProgress(listener, downloading))
                 && LinuxRuntime.isInstalled(context);
     }
 
-    private static boolean installOnce(Context context, Release release, ProgressListener listener) {
+    private static boolean installOnce(Context context, Release release, Job job, ProgressListener listener) {
         File archive = new File(context.getCacheDir(), archiveName(release));
         boolean keepPartial = false;
         try {
@@ -383,18 +478,45 @@ public final class LinuxRuntimeInstaller {
             emptyTrash(LinuxRuntime.rootDir(context).getParentFile());
             String downloading = context.getString(R.string.rtinst_downloading);
             if (listener != null) listener.onProgress(Step.DOWNLOADING, downloading, 0);
-            if (!LinuxRuntime.patchedProot(context) && !AddonPack.PROOT.await(context, () -> true, packProgress(listener, downloading))
-                    && !LinuxRuntime.stockProotAllowed(context))
+            kotlin.jvm.functions.Function0<Boolean> wanted = () -> !job.stopped();
+            if (!LinuxRuntime.patchedProot(context) && !AddonPack.PROOT.await(context, wanted, packProgress(listener, downloading))
+                    && !job.stopped() && !LinuxRuntime.stockProotAllowed(context)) {
+                RuntimeInstallLog.failure("proot pack", null);
                 return fail("Cannot download proot", AddonPack.PROOT.getFailure());
-            if (!AddonPack.DIRECTAUDIO.await(context, () -> true, packProgress(listener, downloading)))
+            }
+            // A cancel before the download keeps a partial archive an earlier start left.
+            if (job.stopped()) { keepPartial = true; return cancelled(archive); }
+            if (!AddonPack.DIRECTAUDIO.await(context, wanted, packProgress(listener, downloading))) {
+                if (job.stopped()) { keepPartial = true; return cancelled(archive); }
+                RuntimeInstallLog.failure("DirectAudio pack", null);
                 return fail("Cannot download DirectAudio", AddonPack.DIRECTAUDIO.getFailure());
-            boolean ok = Downloader.downloadFile(release.url, archive, true, release.sha256, (fraction) -> {
-                if (listener != null) {
-                    listener.onProgress(Step.DOWNLOADING, downloading,
-                            fraction < 0 ? -1 : Math.round(fraction * 100f));
+            }
+            // Upstream first, then the pinned mirrors (an rc release may be dropped upstream); each is checked against the same sha256.
+            java.util.List<String> sources = new java.util.ArrayList<>();
+            sources.add(release.url);
+            sources.addAll(com.droiddeck.launcher.core.CatalogPins.INSTANCE.mirrors(release.url));
+            boolean ok = false;
+            int sourceNumber = 0;
+            for (String source : sources) {
+                RuntimeInstallLog.stage("runtime-archive " + (sourceNumber == 0 ? "upstream" : "pinned-mirror " + sourceNumber));
+                sourceNumber++;
+                ok = Downloader.downloadFile(source, archive, true, release.sha256, job.cancellation, (fraction) -> {
+                    if (listener != null) {
+                        listener.onProgress(Step.DOWNLOADING, downloading,
+                                fraction < 0 ? -1 : Math.round(fraction * 100f));
+                    }
+                });
+                if (ok) break;
+                // A cancel is not a failed source: no pinned mirror is tried, and the partial stays for the next start.
+                if (job.stopped()) {
+                    keepPartial = true;
+                    return cancelled(archive);
                 }
-            });
+                Log.w(TAG, "download from " + source + " failed");
+            }
             if (!ok) {
+                Log.w(TAG, "download failed");
+                RuntimeInstallLog.failure("runtime archive download (" + sources.size() + " source(s) tried)", null);
                 keepPartial = true;
                 return fail("Cannot download the runtime", Downloader.lastFailure());
             }
@@ -403,6 +525,8 @@ public final class LinuxRuntimeInstaller {
             String actual = Hashes.sha256(archive);
             if (!release.sha256.equalsIgnoreCase(actual))
                 return fail("Runtime checksum mismatch", "wanted " + release.sha256 + ", got " + actual);
+            // The last point a cancel stops the install; from here extraction and the swap run to the end.
+            if (job.stopped()) return cancelled(archive);
 
             File root = LinuxRuntime.rootDir(context);
             File staging = new File(root.getParentFile(), LinuxRuntime.DIR + ".new");
@@ -472,10 +596,17 @@ public final class LinuxRuntimeInstaller {
             return LinuxRuntime.isInstalled(context) || fail("The runtime is incomplete after unpacking", null);
         } catch (Exception e) {
             Log.e(TAG, "install", e);
+            RuntimeInstallLog.failure("install", e);
             return fail("Install stopped", e.toString());
         } finally {
             if (!keepPartial) archive.delete();
         }
+    }
+
+    private static boolean cancelled(File archive) {
+        Log.i(TAG, "runtime download cancelled" + (archive.isFile() ? " at " + archive.length() / 1_000_000 + " MB (kept for the next start)" : ""));
+        RuntimeInstallLog.stage("cancelled by the player");
+        return false;
     }
 
     static final String CARRY_MARKER = ".droiddeck-carry";

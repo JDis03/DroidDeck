@@ -1,0 +1,411 @@
+D 140 Handled unaligned atomic: new pc: 7FD59C228C
+D 140 Load module winex11.drv (winex11.drv-5d77db58ef471dbd): 78E40000
+D 140 Add SMC interval: 78E42000 - 78E43000
+D 140 Add SMC interval: 78E42000 - 78E43000
+29983.859:013c:0140:trace:loaddll:build_module Loaded L"c:\\windows\\system32\\winex11.drv" at 78E40000: builtin
+29983.908:013c:0140:trace:seh:RtlUnwindEx code=80000026 flags=2 end_frame=00000001001FF1D0 target_ip=0000006FFC62DAAC
+29983.908:013c:0140:trace:seh:RtlUnwindEx  info[0]=00000001001ff0a8
+29983.908:013c:0140:trace:seh:RtlUnwindEx  pc=0000006fffe9a550  sp=00000001001fdbb0  lr=0000000000000000  fp=00000001001fe150
+29983.908:013c:0140:trace:seh:RtlUnwindEx  x0=0000000000000000  x1=0000006ffc62daac  x2=00000001001fe518  x3=0000000000000001
+29983.908:013c:0140:trace:seh:RtlUnwindEx  x4=00000001001fe160  x5=0000000000000000  x6=0000000000000000  x7=000000000014f3cc
+29983.908:013c:0140:trace:seh:RtlUnwindEx  x8=0000000000000001  x9=0000006fffe9adc0 x10=0000000000000000 x11=00000001001ff1d4
+29983.908:013c:0140:trace:seh:RtlUnwindEx x12=00000001001ff1d8 x13=000000000000000c x14=0000000000003000 x15=0000000000000030
+29983.908:013c:0140:trace:seh:RtlUnwindEx x16=0000006ffc62d640 x17=0000000000000300 x18=00000000003e0000 x19=0000007fa0001140
+29983.908:013c:0140:trace:seh:RtlUnwindEx x20=00000001001fe160 x21=0000006ffc62daac x22=0000000060000000 x23=00000001001ff1d0
+29983.908:013c:0140:trace:seh:RtlUnwindEx x24=00000000003e2000 x25=00000001001fe518 x26=0000000000000000 x27=0000000000000000
+29983.908:013c:0140:trace:seh:RtlUnwindEx x28=0000007fa0001140 cpsr=60000000 fpcr=00000000 fpsr=00000010
+29983.908:013c:0140:trace:unwind:RtlVirtualUnwind2 type 2 base 6fffe30000 pc 6fffe9a550 rva 6a550 sp 1001fdbb0
+29983.908:013c:0140:trace:unwind:unwind_full_data function 6fffe9a510-6fffe9aba0: len=0x1a4 ver=0 X=0 E=0 epilogs=1 codes=20
+29983.908:013c:0140:trace:unwind:RtlVirtualUnwind2 ret: pc=6fffea935c lr=6fffea935c sp=1001fe160 handler=0000000000000000
+29983.908:013c:0140:trace:unwind:RtlVirtualUnwind2 type 2 base 6fffe30000 pc 6fffea9358 rva 79358 sp 1001fe160
+29983.908:013c:0140:trace:unwind:unwind_full_data function 6fffea9340-6fffea936c: len=0xb ver=0 X=0 E=1 epilogs=6 codes=12
+29983.908:013c:0140:trace:unwind:RtlVirtualUnwind2 ret: pc=6fffe9ae08 lr=6fffe9ae08 sp=1001fe510 handler=0000000000000000
+29983.908:013c:0140:trace:unwind:RtlVirtualUnwind2 type 2 base 6fffe30000 pc 6fffe9ae04 rva 6ae04 sp 1001fe510
+29983.908:013c:0140:trace:unwind:unwind_full_data function 6fffe9adc0-6fffe9ae14: len=0x15 ver=0 X=0 E=1 epilogs=2 codes=8
+29983.908:013c:0140:trace:unwind:RtlVirtualUnwind2 ret: pc=6ffc62d170 lr=6ffc62d170 sp=1001fe5c0 handler=0000000000000000
+29983.908:013c:0140:trace:unwind:RtlVirtualUnwind2 type 2 base 6ffc610000 pc 6ffc62d16c rva 1d16c sp 1001fe5c0
+29983.908:013c:0140:trace:unwind:unwind_full_data function 6ffc62d120-6ffc62d174: len=0x15 ver=0 X=0 E=0 epilogs=1 codes=4
+29983.908:013c:0140:trace:unwind:RtlVirtualUnwind2 ret: pc=6ffc62c808 lr=6ffc62c808 sp=1001fe5d0 handler=0000000000000000
+29983.908:013c:0140:trace:unwind:RtlVirtualUnwind2 type 2 base 6ffc610000 pc 6ffc62c804 rva 1c804 sp 1001fe5d0
+29983.908:013c:0140:trace:unwind:unwind_full_data function 6ffc62c800-6ffc62c824: len=0x9 ver=0 X=1 E=0 epilogs=0 codes=4
+29983.908:013c:0140:trace:unwind:RtlVirtualUnwind2 ret: pc=6ffc62d684 lr=6ffc62d684 sp=1001fe5e0 handler=0000006FFC62C830
+29983.908:013c:0140:trace:seh:RtlUnwindEx calling handler 0000006FFC62C830 (rec=00000001001FE518, frame=1001fe5e0 context=00000001001FE160, dispatch=00000001001FDF70)
+29983.908:013c:0140:trace:seh:RtlUnwindEx handler 0000006FFC62C830 returned 1
+29983.908:013c:0140:trace:unwind:RtlVirtualUnwind2 type 2 base 6ffc610000 pc 6ffc62d680 rva 1d680 sp 1001fe5e0
+29983.908:013c:0140:trace:unwind:unwind_full_data function 6ffc62d640-6ffc62d700: len=0x30 ver=0 X=0 E=1 epilogs=2 codes=8
+29983.908:013c:0140:trace:unwind:RtlVirtualUnwind2 ret: pc=6ffa9f4d28 lr=6ffa9f4d28 sp=1001fe610 handler=0000000000000000
+29983.908:013c:0140:trace:unwind:RtlVirtualUnwind2 type 2 base 6ffa9f0000 pc 6ffa9f4d24 rva 4d24 sp 1001fe610
+29983.908:013c:0140:trace:unwind:unwind_full_data function 6ffa9f4c70-6ffa9f4d54: len=0x39 ver=0 X=0 E=1 epilogs=0 codes=8
+29983.908:013c:0140:trace:unwind:RtlVirtualUnwind2 ret: pc=6ffa9f218c lr=6ffa9f218c sp=1001fe640 handler=0000000000000000
+29983.908:013c:0140:trace:unwind:RtlVirtualUnwind2 type 2 base 6ffa9f0000 pc 6ffa9f2188 rva 2188 sp 1001fe640
+29983.908:013c:0140:trace:unwind:unwind_full_data function 6ffa9f2180-6ffa9f2194: len=0x5 ver=0 X=0 E=0 epilogs=0 codes=4
+29983.908:013c:0140:trace:unwind:RtlVirtualUnwind2 ret: pc=6ffa9f35e0 lr=6ffa9f4ad0 sp=1001fe720 handler=0000000000000000
+29983.908:013c:0140:trace:unwind:RtlVirtualUnwind2 type 2 base 6ffa9f0000 pc 6ffa9f35e0 rva 35e0 sp 1001fe720
+29983.908:013c:0140:trace:unwind:unwind_full_data function 6ffa9f35d0-6ffa9f35f4: len=0x9 ver=0 X=0 E=0 epilogs=0 codes=4
+29983.908:013c:0140:trace:unwind:RtlVirtualUnwind2 ret: pc=6ffc62c870 lr=6ffc62c870 sp=1001feac0 handler=0000000000000000
+29983.908:013c:0140:trace:unwind:RtlVirtualUnwind2 type 2 base 6ffc610000 pc 6ffc62c86c rva 1c86c sp 1001feac0
+29983.908:013c:0140:trace:unwind:unwind_full_data function 6ffc62c860-6ffc62c874: len=0x5 ver=0 X=1 E=0 epilogs=0 codes=4
+29983.908:013c:0140:trace:unwind:RtlVirtualUnwind2 ret: pc=6ffc62dc10 lr=6ffc62dc10 sp=1001fead0 handler=0000006FFC62C880
+29983.908:013c:0140:trace:seh:RtlUnwindEx calling handler 0000006FFC62C880 (rec=00000001001FE518, frame=1001fead0 context=00000001001FE160, dispatch=00000001001FDF70)
+29983.908:013c:0140:trace:seh:RtlUnwindEx handler 0000006FFC62C880 returned 1
+29983.908:013c:0140:trace:unwind:RtlVirtualUnwind2 type 2 base 6ffc610000 pc 6ffc62dc0c rva 1dc0c sp 1001fead0
+29983.908:013c:0140:trace:unwind:unwind_full_data function 6ffc62d960-6ffc62dc14: len=0xad ver=0 X=0 E=0 epilogs=1 codes=20
+29983.908:013c:0140:trace:unwind:RtlVirtualUnwind2 ret: pc=6ffc59c524 lr=6ffc59c524 sp=1001ff1d0 handler=0000000000000000
+29983.908:013c:0140:trace:seh:RtlRestoreContext returning to 6ffc62daac stack 1001fead0
+29983.917:013c:0140:trace:seh:RtlUnwindEx code=80000026 flags=2 end_frame=00000001001FF1B0 target_ip=0000006FFC62DAAC
+29983.917:013c:0140:trace:seh:RtlUnwindEx  info[0]=00000001001ff088
+29983.917:013c:0140:trace:seh:RtlUnwindEx  pc=0000006fffe9a550  sp=00000001001fdb90  lr=0000000000000000  fp=00000001001fe130
+29983.917:013c:0140:trace:seh:RtlUnwindEx  x0=0000000000000000  x1=0000006ffc62daac  x2=00000001001fe4f8  x3=0000000000000001
+29983.917:013c:0140:trace:seh:RtlUnwindEx  x4=00000001001fe140  x5=0000000000000000  x6=0000000000000000  x7=0000000000010072
+29983.917:013c:0140:trace:seh:RtlUnwindEx  x8=0000000000000001  x9=0000006fffe9adc0 x10=0000000000000004 x11=00000001001ff1d4
+29983.917:013c:0140:trace:seh:RtlUnwindEx x12=00000001001ff1d8 x13=000000000000000c x14=0000000000003000 x15=0000000000000030
+29983.917:013c:0140:trace:seh:RtlUnwindEx x16=0000006ffc62d640 x17=0000000000000300 x18=00000000003e0000 x19=0000007fa0001140
+29983.917:013c:0140:trace:seh:RtlUnwindEx x20=00000001001fe140 x21=0000006ffc62daac x22=0000000020000000 x23=00000001001ff1b0
+29983.917:013c:0140:trace:seh:RtlUnwindEx x24=00000000003e2000 x25=00000001001fe4f8 x26=0000000000010072 x27=00000000ffeb10f7
+29983.917:013c:0140:trace:seh:RtlUnwindEx x28=0000007fa0001140 cpsr=60000000 fpcr=00000000 fpsr=00000010
+29983.917:013c:0140:trace:unwind:RtlVirtualUnwind2 type 2 base 6fffe30000 pc 6fffe9a550 rva 6a550 sp 1001fdb90
+29983.917:013c:0140:trace:unwind:unwind_full_data function 6fffe9a510-6fffe9aba0: len=0x1a4 ver=0 X=0 E=0 epilogs=1 codes=20
+29983.917:013c:0140:trace:unwind:RtlVirtualUnwind2 ret: pc=6fffea935c lr=6fffea935c sp=1001fe140 handler=0000000000000000
+29983.917:013c:0140:trace:unwind:RtlVirtualUnwind2 type 2 base 6fffe30000 pc 6fffea9358 rva 79358 sp 1001fe140
+29983.917:013c:0140:trace:unwind:unwind_full_data function 6fffea9340-6fffea936c: len=0xb ver=0 X=0 E=1 epilogs=6 codes=12
+29983.917:013c:0140:trace:unwind:RtlVirtualUnwind2 ret: pc=6fffe9ae08 lr=6fffe9ae08 sp=1001fe4f0 handler=0000000000000000
+29983.917:013c:0140:trace:unwind:RtlVirtualUnwind2 type 2 base 6fffe30000 pc 6fffe9ae04 rva 6ae04 sp 1001fe4f0
+29983.917:013c:0140:trace:unwind:unwind_full_data function 6fffe9adc0-6fffe9ae14: len=0x15 ver=0 X=0 E=1 epilogs=2 codes=8
+29983.917:013c:0140:trace:unwind:RtlVirtualUnwind2 ret: pc=6ffc62d170 lr=6ffc62d170 sp=1001fe5a0 handler=0000000000000000
+29983.917:013c:0140:trace:unwind:RtlVirtualUnwind2 type 2 base 6ffc610000 pc 6ffc62d16c rva 1d16c sp 1001fe5a0
+29983.917:013c:0140:trace:unwind:unwind_full_data function 6ffc62d120-6ffc62d174: len=0x15 ver=0 X=0 E=0 epilogs=1 codes=4
+29983.917:013c:0140:trace:unwind:RtlVirtualUnwind2 ret: pc=6ffc62c808 lr=6ffc62c808 sp=1001fe5b0 handler=0000000000000000
+29983.917:013c:0140:trace:unwind:RtlVirtualUnwind2 type 2 base 6ffc610000 pc 6ffc62c804 rva 1c804 sp 1001fe5b0
+29983.917:013c:0140:trace:unwind:unwind_full_data function 6ffc62c800-6ffc62c824: len=0x9 ver=0 X=1 E=0 epilogs=0 codes=4
+29983.917:013c:0140:trace:unwind:RtlVirtualUnwind2 ret: pc=6ffc62d684 lr=6ffc62d684 sp=1001fe5c0 handler=0000006FFC62C830
+29983.917:013c:0140:trace:seh:RtlUnwindEx calling handler 0000006FFC62C830 (rec=00000001001FE4F8, frame=1001fe5c0 context=00000001001FE140, dispatch=00000001001FDF50)
+29983.917:013c:0140:trace:seh:RtlUnwindEx handler 0000006FFC62C830 returned 1
+29983.917:013c:0140:trace:unwind:RtlVirtualUnwind2 type 2 base 6ffc610000 pc 6ffc62d680 rva 1d680 sp 1001fe5c0
+29983.917:013c:0140:trace:unwind:unwind_full_data function 6ffc62d640-6ffc62d700: len=0x30 ver=0 X=0 E=1 epilogs=2 codes=8
+29983.917:013c:0140:trace:unwind:RtlVirtualUnwind2 ret: pc=6ffa9f4d28 lr=6ffa9f4d28 sp=1001fe5f0 handler=0000000000000000
+29983.917:013c:0140:trace:unwind:RtlVirtualUnwind2 type 2 base 6ffa9f0000 pc 6ffa9f4d24 rva 4d24 sp 1001fe5f0
+29983.917:013c:0140:trace:unwind:unwind_full_data function 6ffa9f4c70-6ffa9f4d54: len=0x39 ver=0 X=0 E=1 epilogs=0 codes=8
+29983.917:013c:0140:trace:unwind:RtlVirtualUnwind2 ret: pc=6ffa9f218c lr=6ffa9f218c sp=1001fe620 handler=0000000000000000
+29983.917:013c:0140:trace:unwind:RtlVirtualUnwind2 type 2 base 6ffa9f0000 pc 6ffa9f2188 rva 2188 sp 1001fe620
+29983.917:013c:0140:trace:unwind:unwind_full_data function 6ffa9f2180-6ffa9f2194: len=0x5 ver=0 X=0 E=0 epilogs=0 codes=4
+29983.917:013c:0140:trace:unwind:RtlVirtualUnwind2 ret: pc=6ffa9f35e0 lr=6ffa9f4ad0 sp=1001fe700 handler=0000000000000000
+29983.917:013c:0140:trace:unwind:RtlVirtualUnwind2 type 2 base 6ffa9f0000 pc 6ffa9f35e0 rva 35e0 sp 1001fe700
+29983.917:013c:0140:trace:unwind:unwind_full_data function 6ffa9f35d0-6ffa9f35f4: len=0x9 ver=0 X=0 E=0 epilogs=0 codes=4
+29983.917:013c:0140:trace:unwind:RtlVirtualUnwind2 ret: pc=6ffc62c870 lr=6ffc62c870 sp=1001feaa0 handler=0000000000000000
+29983.917:013c:0140:trace:unwind:RtlVirtualUnwind2 type 2 base 6ffc610000 pc 6ffc62c86c rva 1c86c sp 1001feaa0
+29983.917:013c:0140:trace:unwind:unwind_full_data function 6ffc62c860-6ffc62c874: len=0x5 ver=0 X=1 E=0 epilogs=0 codes=4
+29983.917:013c:0140:trace:unwind:RtlVirtualUnwind2 ret: pc=6ffc62dc10 lr=6ffc62dc10 sp=1001feab0 handler=0000006FFC62C880
+29983.917:013c:0140:trace:seh:RtlUnwindEx calling handler 0000006FFC62C880 (rec=00000001001FE4F8, frame=1001feab0 context=00000001001FE140, dispatch=00000001001FDF50)
+29983.917:013c:0140:trace:seh:RtlUnwindEx handler 0000006FFC62C880 returned 1
+29983.917:013c:0140:trace:unwind:RtlVirtualUnwind2 type 2 base 6ffc610000 pc 6ffc62dc0c rva 1dc0c sp 1001feab0
+29983.917:013c:0140:trace:unwind:unwind_full_data function 6ffc62d960-6ffc62dc14: len=0xad ver=0 X=0 E=0 epilogs=1 codes=20
+29983.917:013c:0140:trace:unwind:RtlVirtualUnwind2 ret: pc=6ffc59c584 lr=6ffc59c584 sp=1001ff1b0 handler=0000000000000000
+29983.917:013c:0140:trace:seh:RtlRestoreContext returning to 6ffc62daac stack 1001feab0
+29983.917:013c:0140:trace:seh:RtlUnwindEx code=80000026 flags=2 end_frame=00000001001FF1B0 target_ip=0000006FFC62DAAC
+29983.917:013c:0140:trace:seh:RtlUnwindEx  info[0]=00000001001ff088
+29983.917:013c:0140:trace:seh:RtlUnwindEx  pc=0000006fffe9a550  sp=00000001001fdb90  lr=0000000000000000  fp=00000001001fe130
+29983.917:013c:0140:trace:seh:RtlUnwindEx  x0=0000000000000000  x1=0000006ffc62daac  x2=00000001001fe4f8  x3=0000000000000001
+29983.917:013c:0140:trace:seh:RtlUnwindEx  x4=00000001001fe140  x5=0000000000000000  x6=0000000000000000  x7=0000000000010072
+29983.917:013c:0140:trace:seh:RtlUnwindEx  x8=0000000000000001  x9=0000006fffe9adc0 x10=0000000000000004 x11=00000001001ff1d4
+29983.917:013c:0140:trace:seh:RtlUnwindEx x12=00000001001ff1d8 x13=000000000000000c x14=0000000000003000 x15=0000000000000030
+29983.917:013c:0140:trace:seh:RtlUnwindEx x16=0000006ffc62d640 x17=0000000000000300 x18=00000000003e0000 x19=0000007fa0001140
+29983.917:013c:0140:trace:seh:RtlUnwindEx x20=00000001001fe140 x21=0000006ffc62daac x22=0000000020000000 x23=00000001001ff1b0
+29983.917:013c:0140:trace:seh:RtlUnwindEx x24=00000000003e2000 x25=00000001001fe4f8 x26=0000000000010072 x27=00000000ffeb10f7
+29983.917:013c:0140:trace:seh:RtlUnwindEx x28=0000007fa0001140 cpsr=60000000 fpcr=00000000 fpsr=00000000
+29983.917:013c:0140:trace:unwind:RtlVirtualUnwind2 type 2 base 6fffe30000 pc 6fffe9a550 rva 6a550 sp 1001fdb90
+29983.917:013c:0140:trace:unwind:unwind_full_data function 6fffe9a510-6fffe9aba0: len=0x1a4 ver=0 X=0 E=0 epilogs=1 codes=20
+29983.917:013c:0140:trace:unwind:RtlVirtualUnwind2 ret: pc=6fffea935c lr=6fffea935c sp=1001fe140 handler=0000000000000000
+29983.917:013c:0140:trace:unwind:RtlVirtualUnwind2 type 2 base 6fffe30000 pc 6fffea9358 rva 79358 sp 1001fe140
+29983.917:013c:0140:trace:unwind:unwind_full_data function 6fffea9340-6fffea936c: len=0xb ver=0 X=0 E=1 epilogs=6 codes=12
+29983.917:013c:0140:trace:unwind:RtlVirtualUnwind2 ret: pc=6fffe9ae08 lr=6fffe9ae08 sp=1001fe4f0 handler=0000000000000000
+29983.917:013c:0140:trace:unwind:RtlVirtualUnwind2 type 2 base 6fffe30000 pc 6fffe9ae04 rva 6ae04 sp 1001fe4f0
+29983.917:013c:0140:trace:unwind:unwind_full_data function 6fffe9adc0-6fffe9ae14: len=0x15 ver=0 X=0 E=1 epilogs=2 codes=8
+29983.917:013c:0140:trace:unwind:RtlVirtualUnwind2 ret: pc=6ffc62d170 lr=6ffc62d170 sp=1001fe5a0 handler=0000000000000000
+29983.917:013c:0140:trace:unwind:RtlVirtualUnwind2 type 2 base 6ffc610000 pc 6ffc62d16c rva 1d16c sp 1001fe5a0
+29983.917:013c:0140:trace:unwind:unwind_full_data function 6ffc62d120-6ffc62d174: len=0x15 ver=0 X=0 E=0 epilogs=1 codes=4
+29983.917:013c:0140:trace:unwind:RtlVirtualUnwind2 ret: pc=6ffc62c808 lr=6ffc62c808 sp=1001fe5b0 handler=0000000000000000
+29983.917:013c:0140:trace:unwind:RtlVirtualUnwind2 type 2 base 6ffc610000 pc 6ffc62c804 rva 1c804 sp 1001fe5b0
+29983.917:013c:0140:trace:unwind:unwind_full_data function 6ffc62c800-6ffc62c824: len=0x9 ver=0 X=1 E=0 epilogs=0 codes=4
+29983.917:013c:0140:trace:unwind:RtlVirtualUnwind2 ret: pc=6ffc62d684 lr=6ffc62d684 sp=1001fe5c0 handler=0000006FFC62C830
+29983.917:013c:0140:trace:seh:RtlUnwindEx calling handler 0000006FFC62C830 (rec=00000001001FE4F8, frame=1001fe5c0 context=00000001001FE140, dispatch=00000001001FDF50)
+29983.917:013c:0140:trace:seh:RtlUnwindEx handler 0000006FFC62C830 returned 1
+29983.917:013c:0140:trace:unwind:RtlVirtualUnwind2 type 2 base 6ffc610000 pc 6ffc62d680 rva 1d680 sp 1001fe5c0
+29983.917:013c:0140:trace:unwind:unwind_full_data function 6ffc62d640-6ffc62d700: len=0x30 ver=0 X=0 E=1 epilogs=2 codes=8
+29983.917:013c:0140:trace:unwind:RtlVirtualUnwind2 ret: pc=6ffa9f4d28 lr=6ffa9f4d28 sp=1001fe5f0 handler=0000000000000000
+29983.917:013c:0140:trace:unwind:RtlVirtualUnwind2 type 2 base 6ffa9f0000 pc 6ffa9f4d24 rva 4d24 sp 1001fe5f0
+29983.917:013c:0140:trace:unwind:unwind_full_data function 6ffa9f4c70-6ffa9f4d54: len=0x39 ver=0 X=0 E=1 epilogs=0 codes=8
+29983.917:013c:0140:trace:unwind:RtlVirtualUnwind2 ret: pc=6ffa9f218c lr=6ffa9f218c sp=1001fe620 handler=0000000000000000
+29983.917:013c:0140:trace:unwind:RtlVirtualUnwind2 type 2 base 6ffa9f0000 pc 6ffa9f2188 rva 2188 sp 1001fe620
+29983.917:013c:0140:trace:unwind:unwind_full_data function 6ffa9f2180-6ffa9f2194: len=0x5 ver=0 X=0 E=0 epilogs=0 codes=4
+29983.917:013c:0140:trace:unwind:RtlVirtualUnwind2 ret: pc=6ffa9f35e0 lr=6ffa9f4ad0 sp=1001fe700 handler=0000000000000000
+29983.917:013c:0140:trace:unwind:RtlVirtualUnwind2 type 2 base 6ffa9f0000 pc 6ffa9f35e0 rva 35e0 sp 1001fe700
+29983.917:013c:0140:trace:unwind:unwind_full_data function 6ffa9f35d0-6ffa9f35f4: len=0x9 ver=0 X=0 E=0 epilogs=0 codes=4
+29983.917:013c:0140:trace:unwind:RtlVirtualUnwind2 ret: pc=6ffc62c870 lr=6ffc62c870 sp=1001feaa0 handler=0000000000000000
+29983.917:013c:0140:trace:unwind:RtlVirtualUnwind2 type 2 base 6ffc610000 pc 6ffc62c86c rva 1c86c sp 1001feaa0
+29983.917:013c:0140:trace:unwind:unwind_full_data function 6ffc62c860-6ffc62c874: len=0x5 ver=0 X=1 E=0 epilogs=0 codes=4
+29983.917:013c:0140:trace:unwind:RtlVirtualUnwind2 ret: pc=6ffc62dc10 lr=6ffc62dc10 sp=1001feab0 handler=0000006FFC62C880
+29983.917:013c:0140:trace:seh:RtlUnwindEx calling handler 0000006FFC62C880 (rec=00000001001FE4F8, frame=1001feab0 context=00000001001FE140, dispatch=00000001001FDF50)
+29983.917:013c:0140:trace:seh:RtlUnwindEx handler 0000006FFC62C880 returned 1
+29983.917:013c:0140:trace:unwind:RtlVirtualUnwind2 type 2 base 6ffc610000 pc 6ffc62dc0c rva 1dc0c sp 1001feab0
+29983.917:013c:0140:trace:unwind:unwind_full_data function 6ffc62d960-6ffc62dc14: len=0xad ver=0 X=0 E=0 epilogs=1 codes=20
+29983.917:013c:0140:trace:unwind:RtlVirtualUnwind2 ret: pc=6ffc59c584 lr=6ffc59c584 sp=1001ff1b0 handler=0000000000000000
+29983.917:013c:0140:trace:seh:RtlRestoreContext returning to 6ffc62daac stack 1001feab0
+29983.917:013c:0140:trace:seh:RtlUnwindEx code=80000026 flags=2 end_frame=00000001001FF1B0 target_ip=0000006FFC62DAAC
+29983.917:013c:0140:trace:seh:RtlUnwindEx  info[0]=00000001001ff088
+29983.917:013c:0140:trace:seh:RtlUnwindEx  pc=0000006fffe9a550  sp=00000001001fdb90  lr=0000000000000000  fp=00000001001fe130
+29983.917:013c:0140:trace:seh:RtlUnwindEx  x0=0000000000000000  x1=0000006ffc62daac  x2=00000001001fe4f8  x3=0000000000000001
+29983.917:013c:0140:trace:seh:RtlUnwindEx  x4=00000001001fe140  x5=0000000000000000  x6=0000000000000000  x7=0000000000010072
+29983.917:013c:0140:trace:seh:RtlUnwindEx  x8=0000000000000001  x9=0000006fffe9adc0 x10=0000000000000004 x11=00000001001ff1d4
+29983.917:013c:0140:trace:seh:RtlUnwindEx x12=00000001001ff1d8 x13=000000000000000c x14=0000000000003000 x15=0000000000000030
+29983.917:013c:0140:trace:seh:RtlUnwindEx x16=0000006ffc62d640 x17=0000000000000300 x18=00000000003e0000 x19=0000007fa0001140
+29983.917:013c:0140:trace:seh:RtlUnwindEx x20=00000001001fe140 x21=0000006ffc62daac x22=0000000020000000 x23=00000001001ff1b0
+29983.917:013c:0140:trace:seh:RtlUnwindEx x24=00000000003e2000 x25=00000001001fe4f8 x26=0000000000010072 x27=00000000ffeb10f7
+29983.917:013c:0140:trace:seh:RtlUnwindEx x28=0000007fa0001140 cpsr=60000000 fpcr=00000000 fpsr=00000000
+29983.917:013c:0140:trace:unwind:RtlVirtualUnwind2 type 2 base 6fffe30000 pc 6fffe9a550 rva 6a550 sp 1001fdb90
+29983.917:013c:0140:trace:unwind:unwind_full_data function 6fffe9a510-6fffe9aba0: len=0x1a4 ver=0 X=0 E=0 epilogs=1 codes=20
+29983.917:013c:0140:trace:unwind:RtlVirtualUnwind2 ret: pc=6fffea935c lr=6fffea935c sp=1001fe140 handler=0000000000000000
+29983.917:013c:0140:trace:unwind:RtlVirtualUnwind2 type 2 base 6fffe30000 pc 6fffea9358 rva 79358 sp 1001fe140
+29983.917:013c:0140:trace:unwind:unwind_full_data function 6fffea9340-6fffea936c: len=0xb ver=0 X=0 E=1 epilogs=6 codes=12
+29983.917:013c:0140:trace:unwind:RtlVirtualUnwind2 ret: pc=6fffe9ae08 lr=6fffe9ae08 sp=1001fe4f0 handler=0000000000000000
+29983.917:013c:0140:trace:unwind:RtlVirtualUnwind2 type 2 base 6fffe30000 pc 6fffe9ae04 rva 6ae04 sp 1001fe4f0
+29983.917:013c:0140:trace:unwind:unwind_full_data function 6fffe9adc0-6fffe9ae14: len=0x15 ver=0 X=0 E=1 epilogs=2 codes=8
+29983.917:013c:0140:trace:unwind:RtlVirtualUnwind2 ret: pc=6ffc62d170 lr=6ffc62d170 sp=1001fe5a0 handler=0000000000000000
+29983.917:013c:0140:trace:unwind:RtlVirtualUnwind2 type 2 base 6ffc610000 pc 6ffc62d16c rva 1d16c sp 1001fe5a0
+29983.917:013c:0140:trace:unwind:unwind_full_data function 6ffc62d120-6ffc62d174: len=0x15 ver=0 X=0 E=0 epilogs=1 codes=4
+29983.917:013c:0140:trace:unwind:RtlVirtualUnwind2 ret: pc=6ffc62c808 lr=6ffc62c808 sp=1001fe5b0 handler=0000000000000000
+29983.917:013c:0140:trace:unwind:RtlVirtualUnwind2 type 2 base 6ffc610000 pc 6ffc62c804 rva 1c804 sp 1001fe5b0
+29983.917:013c:0140:trace:unwind:unwind_full_data function 6ffc62c800-6ffc62c824: len=0x9 ver=0 X=1 E=0 epilogs=0 codes=4
+29983.917:013c:0140:trace:unwind:RtlVirtualUnwind2 ret: pc=6ffc62d684 lr=6ffc62d684 sp=1001fe5c0 handler=0000006FFC62C830
+29983.917:013c:0140:trace:seh:RtlUnwindEx calling handler 0000006FFC62C830 (rec=00000001001FE4F8, frame=1001fe5c0 context=00000001001FE140, dispatch=00000001001FDF50)
+29983.917:013c:0140:trace:seh:RtlUnwindEx handler 0000006FFC62C830 returned 1
+29983.917:013c:0140:trace:unwind:RtlVirtualUnwind2 type 2 base 6ffc610000 pc 6ffc62d680 rva 1d680 sp 1001fe5c0
+29983.917:013c:0140:trace:unwind:unwind_full_data function 6ffc62d640-6ffc62d700: len=0x30 ver=0 X=0 E=1 epilogs=2 codes=8
+29983.917:013c:0140:trace:unwind:RtlVirtualUnwind2 ret: pc=6ffa9f4d28 lr=6ffa9f4d28 sp=1001fe5f0 handler=0000000000000000
+29983.917:013c:0140:trace:unwind:RtlVirtualUnwind2 type 2 base 6ffa9f0000 pc 6ffa9f4d24 rva 4d24 sp 1001fe5f0
+29983.917:013c:0140:trace:unwind:unwind_full_data function 6ffa9f4c70-6ffa9f4d54: len=0x39 ver=0 X=0 E=1 epilogs=0 codes=8
+29983.917:013c:0140:trace:unwind:RtlVirtualUnwind2 ret: pc=6ffa9f218c lr=6ffa9f218c sp=1001fe620 handler=0000000000000000
+29983.917:013c:0140:trace:unwind:RtlVirtualUnwind2 type 2 base 6ffa9f0000 pc 6ffa9f2188 rva 2188 sp 1001fe620
+29983.917:013c:0140:trace:unwind:unwind_full_data function 6ffa9f2180-6ffa9f2194: len=0x5 ver=0 X=0 E=0 epilogs=0 codes=4
+29983.917:013c:0140:trace:unwind:RtlVirtualUnwind2 ret: pc=6ffa9f35e0 lr=6ffa9f4ad0 sp=1001fe700 handler=0000000000000000
+29983.917:013c:0140:trace:unwind:RtlVirtualUnwind2 type 2 base 6ffa9f0000 pc 6ffa9f35e0 rva 35e0 sp 1001fe700
+29983.917:013c:0140:trace:unwind:unwind_full_data function 6ffa9f35d0-6ffa9f35f4: len=0x9 ver=0 X=0 E=0 epilogs=0 codes=4
+29983.917:013c:0140:trace:unwind:RtlVirtualUnwind2 ret: pc=6ffc62c870 lr=6ffc62c870 sp=1001feaa0 handler=0000000000000000
+29983.917:013c:0140:trace:unwind:RtlVirtualUnwind2 type 2 base 6ffc610000 pc 6ffc62c86c rva 1c86c sp 1001feaa0
+29983.917:013c:0140:trace:unwind:unwind_full_data function 6ffc62c860-6ffc62c874: len=0x5 ver=0 X=1 E=0 epilogs=0 codes=4
+29983.917:013c:0140:trace:unwind:RtlVirtualUnwind2 ret: pc=6ffc62dc10 lr=6ffc62dc10 sp=1001feab0 handler=0000006FFC62C880
+29983.917:013c:0140:trace:seh:RtlUnwindEx calling handler 0000006FFC62C880 (rec=00000001001FE4F8, frame=1001feab0 context=00000001001FE140, dispatch=00000001001FDF50)
+29983.917:013c:0140:trace:seh:RtlUnwindEx handler 0000006FFC62C880 returned 1
+29983.917:013c:0140:trace:unwind:RtlVirtualUnwind2 type 2 base 6ffc610000 pc 6ffc62dc0c rva 1dc0c sp 1001feab0
+29983.917:013c:0140:trace:unwind:unwind_full_data function 6ffc62d960-6ffc62dc14: len=0xad ver=0 X=0 E=0 epilogs=1 codes=20
+29983.917:013c:0140:trace:unwind:RtlVirtualUnwind2 ret: pc=6ffc59c584 lr=6ffc59c584 sp=1001ff1b0 handler=0000000000000000
+29983.917:013c:0140:trace:seh:RtlRestoreContext returning to 6ffc62daac stack 1001feab0
+29983.917:013c:0140:trace:seh:RtlUnwindEx code=80000026 flags=2 end_frame=00000001001FF1B0 target_ip=0000006FFC62DAAC
+29983.917:013c:0140:trace:seh:RtlUnwindEx  info[0]=00000001001ff088
+29983.917:013c:0140:trace:seh:RtlUnwindEx  pc=0000006fffe9a550  sp=00000001001fdb90  lr=0000000000000000  fp=00000001001fe130
+29983.917:013c:0140:trace:seh:RtlUnwindEx  x0=0000000000000000  x1=0000006ffc62daac  x2=00000001001fe4f8  x3=0000000000000001
+29983.917:013c:0140:trace:seh:RtlUnwindEx  x4=00000001001fe140  x5=0000000000000000  x6=0000000000000000  x7=0000000000010072
+29983.917:013c:0140:trace:seh:RtlUnwindEx  x8=0000000000000001  x9=0000006fffe9adc0 x10=0000000000000004 x11=00000001001ff1d4
+29983.917:013c:0140:trace:seh:RtlUnwindEx x12=00000001001ff1d8 x13=000000000000000c x14=0000000000003000 x15=0000000000000030
+29983.917:013c:0140:trace:seh:RtlUnwindEx x16=0000006ffc62d640 x17=0000000000000300 x18=00000000003e0000 x19=0000007fa0001140
+29983.917:013c:0140:trace:seh:RtlUnwindEx x20=00000001001fe140 x21=0000006ffc62daac x22=0000000020000000 x23=00000001001ff1b0
+29983.918:013c:0140:trace:seh:RtlUnwindEx x24=00000000003e2000 x25=00000001001fe4f8 x26=0000000000010072 x27=00000000ffeb10f7
+29983.918:013c:0140:trace:seh:RtlUnwindEx x28=0000007fa0001140 cpsr=60000000 fpcr=00000000 fpsr=00000000
+29983.918:013c:0140:trace:unwind:RtlVirtualUnwind2 type 2 base 6fffe30000 pc 6fffe9a550 rva 6a550 sp 1001fdb90
+29983.918:013c:0140:trace:unwind:unwind_full_data function 6fffe9a510-6fffe9aba0: len=0x1a4 ver=0 X=0 E=0 epilogs=1 codes=20
+29983.918:013c:0140:trace:unwind:RtlVirtualUnwind2 ret: pc=6fffea935c lr=6fffea935c sp=1001fe140 handler=0000000000000000
+29983.918:013c:0140:trace:unwind:RtlVirtualUnwind2 type 2 base 6fffe30000 pc 6fffea9358 rva 79358 sp 1001fe140
+29983.918:013c:0140:trace:unwind:unwind_full_data function 6fffea9340-6fffea936c: len=0xb ver=0 X=0 E=1 epilogs=6 codes=12
+29983.918:013c:0140:trace:unwind:RtlVirtualUnwind2 ret: pc=6fffe9ae08 lr=6fffe9ae08 sp=1001fe4f0 handler=0000000000000000
+29983.918:013c:0140:trace:unwind:RtlVirtualUnwind2 type 2 base 6fffe30000 pc 6fffe9ae04 rva 6ae04 sp 1001fe4f0
+29983.918:013c:0140:trace:unwind:unwind_full_data function 6fffe9adc0-6fffe9ae14: len=0x15 ver=0 X=0 E=1 epilogs=2 codes=8
+29983.918:013c:0140:trace:unwind:RtlVirtualUnwind2 ret: pc=6ffc62d170 lr=6ffc62d170 sp=1001fe5a0 handler=0000000000000000
+29983.918:013c:0140:trace:unwind:RtlVirtualUnwind2 type 2 base 6ffc610000 pc 6ffc62d16c rva 1d16c sp 1001fe5a0
+29983.918:013c:0140:trace:unwind:unwind_full_data function 6ffc62d120-6ffc62d174: len=0x15 ver=0 X=0 E=0 epilogs=1 codes=4
+29983.918:013c:0140:trace:unwind:RtlVirtualUnwind2 ret: pc=6ffc62c808 lr=6ffc62c808 sp=1001fe5b0 handler=0000000000000000
+29983.918:013c:0140:trace:unwind:RtlVirtualUnwind2 type 2 base 6ffc610000 pc 6ffc62c804 rva 1c804 sp 1001fe5b0
+29983.918:013c:0140:trace:unwind:unwind_full_data function 6ffc62c800-6ffc62c824: len=0x9 ver=0 X=1 E=0 epilogs=0 codes=4
+29983.918:013c:0140:trace:unwind:RtlVirtualUnwind2 ret: pc=6ffc62d684 lr=6ffc62d684 sp=1001fe5c0 handler=0000006FFC62C830
+29983.918:013c:0140:trace:seh:RtlUnwindEx calling handler 0000006FFC62C830 (rec=00000001001FE4F8, frame=1001fe5c0 context=00000001001FE140, dispatch=00000001001FDF50)
+29983.918:013c:0140:trace:seh:RtlUnwindEx handler 0000006FFC62C830 returned 1
+29983.918:013c:0140:trace:unwind:RtlVirtualUnwind2 type 2 base 6ffc610000 pc 6ffc62d680 rva 1d680 sp 1001fe5c0
+29983.918:013c:0140:trace:unwind:unwind_full_data function 6ffc62d640-6ffc62d700: len=0x30 ver=0 X=0 E=1 epilogs=2 codes=8
+29983.918:013c:0140:trace:unwind:RtlVirtualUnwind2 ret: pc=6ffa9f4d28 lr=6ffa9f4d28 sp=1001fe5f0 handler=0000000000000000
+29983.918:013c:0140:trace:unwind:RtlVirtualUnwind2 type 2 base 6ffa9f0000 pc 6ffa9f4d24 rva 4d24 sp 1001fe5f0
+29983.918:013c:0140:trace:unwind:unwind_full_data function 6ffa9f4c70-6ffa9f4d54: len=0x39 ver=0 X=0 E=1 epilogs=0 codes=8
+29983.918:013c:0140:trace:unwind:RtlVirtualUnwind2 ret: pc=6ffa9f218c lr=6ffa9f218c sp=1001fe620 handler=0000000000000000
+29983.918:013c:0140:trace:unwind:RtlVirtualUnwind2 type 2 base 6ffa9f0000 pc 6ffa9f2188 rva 2188 sp 1001fe620
+29983.918:013c:0140:trace:unwind:unwind_full_data function 6ffa9f2180-6ffa9f2194: len=0x5 ver=0 X=0 E=0 epilogs=0 codes=4
+29983.918:013c:0140:trace:unwind:RtlVirtualUnwind2 ret: pc=6ffa9f35e0 lr=6ffa9f4ad0 sp=1001fe700 handler=0000000000000000
+29983.918:013c:0140:trace:unwind:RtlVirtualUnwind2 type 2 base 6ffa9f0000 pc 6ffa9f35e0 rva 35e0 sp 1001fe700
+29983.918:013c:0140:trace:unwind:unwind_full_data function 6ffa9f35d0-6ffa9f35f4: len=0x9 ver=0 X=0 E=0 epilogs=0 codes=4
+29983.918:013c:0140:trace:unwind:RtlVirtualUnwind2 ret: pc=6ffc62c870 lr=6ffc62c870 sp=1001feaa0 handler=0000000000000000
+29983.918:013c:0140:trace:unwind:RtlVirtualUnwind2 type 2 base 6ffc610000 pc 6ffc62c86c rva 1c86c sp 1001feaa0
+29983.918:013c:0140:trace:unwind:unwind_full_data function 6ffc62c860-6ffc62c874: len=0x5 ver=0 X=1 E=0 epilogs=0 codes=4
+29983.918:013c:0140:trace:unwind:RtlVirtualUnwind2 ret: pc=6ffc62dc10 lr=6ffc62dc10 sp=1001feab0 handler=0000006FFC62C880
+29983.918:013c:0140:trace:seh:RtlUnwindEx calling handler 0000006FFC62C880 (rec=00000001001FE4F8, frame=1001feab0 context=00000001001FE140, dispatch=00000001001FDF50)
+29983.918:013c:0140:trace:seh:RtlUnwindEx handler 0000006FFC62C880 returned 1
+29983.918:013c:0140:trace:unwind:RtlVirtualUnwind2 type 2 base 6ffc610000 pc 6ffc62dc0c rva 1dc0c sp 1001feab0
+29983.918:013c:0140:trace:unwind:unwind_full_data function 6ffc62d960-6ffc62dc14: len=0xad ver=0 X=0 E=0 epilogs=1 codes=20
+29983.918:013c:0140:trace:unwind:RtlVirtualUnwind2 ret: pc=6ffc59c584 lr=6ffc59c584 sp=1001ff1b0 handler=0000000000000000
+29983.918:013c:0140:trace:seh:RtlRestoreContext returning to 6ffc62daac stack 1001feab0
+29983.918:013c:0140:trace:seh:RtlUnwindEx code=80000026 flags=2 end_frame=00000001001FF1B0 target_ip=0000006FFC62DAAC
+29983.918:013c:0140:trace:seh:RtlUnwindEx  info[0]=00000001001ff088
+29983.918:013c:0140:trace:seh:RtlUnwindEx  pc=0000006fffe9a550  sp=00000001001fdb90  lr=0000000000000000  fp=00000001001fe130
+29983.918:013c:0140:trace:seh:RtlUnwindEx  x0=0000000000000000  x1=0000006ffc62daac  x2=00000001001fe4f8  x3=0000000000000001
+29983.918:013c:0140:trace:seh:RtlUnwindEx  x4=00000001001fe140  x5=0000000000000000  x6=0000000000000000  x7=0000000000010072
+29983.918:013c:0140:trace:seh:RtlUnwindEx  x8=0000000000000001  x9=0000006fffe9adc0 x10=0000000000000004 x11=00000001001ff1d4
+29983.918:013c:0140:trace:seh:RtlUnwindEx x12=00000001001ff1d8 x13=000000000000000c x14=0000000000003000 x15=0000000000000030
+29983.918:013c:0140:trace:seh:RtlUnwindEx x16=0000006ffc62d640 x17=0000000000000300 x18=00000000003e0000 x19=0000007fa0001140
+29983.918:013c:0140:trace:seh:RtlUnwindEx x20=00000001001fe140 x21=0000006ffc62daac x22=0000000020000000 x23=00000001001ff1b0
+29983.918:013c:0140:trace:seh:RtlUnwindEx x24=00000000003e2000 x25=00000001001fe4f8 x26=0000000000010072 x27=00000000ffeb10f7
+29983.918:013c:0140:trace:seh:RtlUnwindEx x28=0000007fa0001140 cpsr=60000000 fpcr=00000000 fpsr=00000000
+29983.918:013c:0140:trace:unwind:RtlVirtualUnwind2 type 2 base 6fffe30000 pc 6fffe9a550 rva 6a550 sp 1001fdb90
+29983.918:013c:0140:trace:unwind:unwind_full_data function 6fffe9a510-6fffe9aba0: len=0x1a4 ver=0 X=0 E=0 epilogs=1 codes=20
+29983.918:013c:0140:trace:unwind:RtlVirtualUnwind2 ret: pc=6fffea935c lr=6fffea935c sp=1001fe140 handler=0000000000000000
+29983.918:013c:0140:trace:unwind:RtlVirtualUnwind2 type 2 base 6fffe30000 pc 6fffea9358 rva 79358 sp 1001fe140
+29983.918:013c:0140:trace:unwind:unwind_full_data function 6fffea9340-6fffea936c: len=0xb ver=0 X=0 E=1 epilogs=6 codes=12
+29983.918:013c:0140:trace:unwind:RtlVirtualUnwind2 ret: pc=6fffe9ae08 lr=6fffe9ae08 sp=1001fe4f0 handler=0000000000000000
+29983.918:013c:0140:trace:unwind:RtlVirtualUnwind2 type 2 base 6fffe30000 pc 6fffe9ae04 rva 6ae04 sp 1001fe4f0
+29983.918:013c:0140:trace:unwind:unwind_full_data function 6fffe9adc0-6fffe9ae14: len=0x15 ver=0 X=0 E=1 epilogs=2 codes=8
+29983.918:013c:0140:trace:unwind:RtlVirtualUnwind2 ret: pc=6ffc62d170 lr=6ffc62d170 sp=1001fe5a0 handler=0000000000000000
+29983.918:013c:0140:trace:unwind:RtlVirtualUnwind2 type 2 base 6ffc610000 pc 6ffc62d16c rva 1d16c sp 1001fe5a0
+29983.918:013c:0140:trace:unwind:unwind_full_data function 6ffc62d120-6ffc62d174: len=0x15 ver=0 X=0 E=0 epilogs=1 codes=4
+29983.918:013c:0140:trace:unwind:RtlVirtualUnwind2 ret: pc=6ffc62c808 lr=6ffc62c808 sp=1001fe5b0 handler=0000000000000000
+29983.918:013c:0140:trace:unwind:RtlVirtualUnwind2 type 2 base 6ffc610000 pc 6ffc62c804 rva 1c804 sp 1001fe5b0
+29983.918:013c:0140:trace:unwind:unwind_full_data function 6ffc62c800-6ffc62c824: len=0x9 ver=0 X=1 E=0 epilogs=0 codes=4
+29983.918:013c:0140:trace:unwind:RtlVirtualUnwind2 ret: pc=6ffc62d684 lr=6ffc62d684 sp=1001fe5c0 handler=0000006FFC62C830
+29983.918:013c:0140:trace:seh:RtlUnwindEx calling handler 0000006FFC62C830 (rec=00000001001FE4F8, frame=1001fe5c0 context=00000001001FE140, dispatch=00000001001FDF50)
+29983.918:013c:0140:trace:seh:RtlUnwindEx handler 0000006FFC62C830 returned 1
+29983.918:013c:0140:trace:unwind:RtlVirtualUnwind2 type 2 base 6ffc610000 pc 6ffc62d680 rva 1d680 sp 1001fe5c0
+29983.918:013c:0140:trace:unwind:unwind_full_data function 6ffc62d640-6ffc62d700: len=0x30 ver=0 X=0 E=1 epilogs=2 codes=8
+29983.918:013c:0140:trace:unwind:RtlVirtualUnwind2 ret: pc=6ffa9f4d28 lr=6ffa9f4d28 sp=1001fe5f0 handler=0000000000000000
+29983.918:013c:0140:trace:unwind:RtlVirtualUnwind2 type 2 base 6ffa9f0000 pc 6ffa9f4d24 rva 4d24 sp 1001fe5f0
+29983.918:013c:0140:trace:unwind:unwind_full_data function 6ffa9f4c70-6ffa9f4d54: len=0x39 ver=0 X=0 E=1 epilogs=0 codes=8
+29983.918:013c:0140:trace:unwind:RtlVirtualUnwind2 ret: pc=6ffa9f218c lr=6ffa9f218c sp=1001fe620 handler=0000000000000000
+29983.918:013c:0140:trace:unwind:RtlVirtualUnwind2 type 2 base 6ffa9f0000 pc 6ffa9f2188 rva 2188 sp 1001fe620
+29983.918:013c:0140:trace:unwind:unwind_full_data function 6ffa9f2180-6ffa9f2194: len=0x5 ver=0 X=0 E=0 epilogs=0 codes=4
+29983.918:013c:0140:trace:unwind:RtlVirtualUnwind2 ret: pc=6ffa9f35e0 lr=6ffa9f4ad0 sp=1001fe700 handler=0000000000000000
+29983.918:013c:0140:trace:unwind:RtlVirtualUnwind2 type 2 base 6ffa9f0000 pc 6ffa9f35e0 rva 35e0 sp 1001fe700
+29983.918:013c:0140:trace:unwind:unwind_full_data function 6ffa9f35d0-6ffa9f35f4: len=0x9 ver=0 X=0 E=0 epilogs=0 codes=4
+29983.918:013c:0140:trace:unwind:RtlVirtualUnwind2 ret: pc=6ffc62c870 lr=6ffc62c870 sp=1001feaa0 handler=0000000000000000
+29983.918:013c:0140:trace:unwind:RtlVirtualUnwind2 type 2 base 6ffc610000 pc 6ffc62c86c rva 1c86c sp 1001feaa0
+29983.918:013c:0140:trace:unwind:unwind_full_data function 6ffc62c860-6ffc62c874: len=0x5 ver=0 X=1 E=0 epilogs=0 codes=4
+29983.918:013c:0140:trace:unwind:RtlVirtualUnwind2 ret: pc=6ffc62dc10 lr=6ffc62dc10 sp=1001feab0 handler=0000006FFC62C880
+29983.918:013c:0140:trace:seh:RtlUnwindEx calling handler 0000006FFC62C880 (rec=00000001001FE4F8, frame=1001feab0 context=00000001001FE140, dispatch=00000001001FDF50)
+29983.918:013c:0140:trace:seh:RtlUnwindEx handler 0000006FFC62C880 returned 1
+29983.918:013c:0140:trace:unwind:RtlVirtualUnwind2 type 2 base 6ffc610000 pc 6ffc62dc0c rva 1dc0c sp 1001feab0
+29983.918:013c:0140:trace:unwind:unwind_full_data function 6ffc62d960-6ffc62dc14: len=0xad ver=0 X=0 E=0 epilogs=1 codes=20
+29983.918:013c:0140:trace:unwind:RtlVirtualUnwind2 ret: pc=6ffc59c584 lr=6ffc59c584 sp=1001ff1b0 handler=0000000000000000
+29983.918:013c:0140:trace:seh:RtlRestoreContext returning to 6ffc62daac stack 1001feab0
+29983.918:013c:0140:trace:seh:RtlUnwindEx code=80000026 flags=2 end_frame=00000001001FF1B0 target_ip=0000006FFC62DAAC
+29983.918:013c:0140:trace:seh:RtlUnwindEx  info[0]=00000001001ff088
+29983.918:013c:0140:trace:seh:RtlUnwindEx  pc=0000006fffe9a550  sp=00000001001fdb90  lr=0000000000000000  fp=00000001001fe130
+29983.918:013c:0140:trace:seh:RtlUnwindEx  x0=0000000000000000  x1=0000006ffc62daac  x2=00000001001fe4f8  x3=0000000000000001
+29983.918:013c:0140:trace:seh:RtlUnwindEx  x4=00000001001fe140  x5=0000000000000000  x6=0000000000000000  x7=0000000000010072
+29983.918:013c:0140:trace:seh:RtlUnwindEx  x8=0000000000000001  x9=0000006fffe9adc0 x10=0000000000000004 x11=00000001001ff1d4
+29983.918:013c:0140:trace:seh:RtlUnwindEx x12=00000001001ff1d8 x13=000000000000000c x14=0000000000003000 x15=0000000000000030
+29983.918:013c:0140:trace:seh:RtlUnwindEx x16=0000006ffc62d640 x17=0000000000000300 x18=00000000003e0000 x19=0000007fa0001140
+29983.918:013c:0140:trace:seh:RtlUnwindEx x20=00000001001fe140 x21=0000006ffc62daac x22=0000000020000000 x23=00000001001ff1b0
+29983.918:013c:0140:trace:seh:RtlUnwindEx x24=00000000003e2000 x25=00000001001fe4f8 x26=0000000000010072 x27=00000000ffeb10f7
+29983.918:013c:0140:trace:seh:RtlUnwindEx x28=0000007fa0001140 cpsr=60000000 fpcr=00000000 fpsr=00000000
+29983.918:013c:0140:trace:unwind:RtlVirtualUnwind2 type 2 base 6fffe30000 pc 6fffe9a550 rva 6a550 sp 1001fdb90
+29983.918:013c:0140:trace:unwind:unwind_full_data function 6fffe9a510-6fffe9aba0: len=0x1a4 ver=0 X=0 E=0 epilogs=1 codes=20
+29983.918:013c:0140:trace:unwind:RtlVirtualUnwind2 ret: pc=6fffea935c lr=6fffea935c sp=1001fe140 handler=0000000000000000
+29983.918:013c:0140:trace:unwind:RtlVirtualUnwind2 type 2 base 6fffe30000 pc 6fffea9358 rva 79358 sp 1001fe140
+29983.918:013c:0140:trace:unwind:unwind_full_data function 6fffea9340-6fffea936c: len=0xb ver=0 X=0 E=1 epilogs=6 codes=12
+29983.918:013c:0140:trace:unwind:RtlVirtualUnwind2 ret: pc=6fffe9ae08 lr=6fffe9ae08 sp=1001fe4f0 handler=0000000000000000
+29983.918:013c:0140:trace:unwind:RtlVirtualUnwind2 type 2 base 6fffe30000 pc 6fffe9ae04 rva 6ae04 sp 1001fe4f0
+29983.918:013c:0140:trace:unwind:unwind_full_data function 6fffe9adc0-6fffe9ae14: len=0x15 ver=0 X=0 E=1 epilogs=2 codes=8
+29983.918:013c:0140:trace:unwind:RtlVirtualUnwind2 ret: pc=6ffc62d170 lr=6ffc62d170 sp=1001fe5a0 handler=0000000000000000
+29983.918:013c:0140:trace:unwind:RtlVirtualUnwind2 type 2 base 6ffc610000 pc 6ffc62d16c rva 1d16c sp 1001fe5a0
+29983.918:013c:0140:trace:unwind:unwind_full_data function 6ffc62d120-6ffc62d174: len=0x15 ver=0 X=0 E=0 epilogs=1 codes=4
+29983.918:013c:0140:trace:unwind:RtlVirtualUnwind2 ret: pc=6ffc62c808 lr=6ffc62c808 sp=1001fe5b0 handler=0000000000000000
+29983.918:013c:0140:trace:unwind:RtlVirtualUnwind2 type 2 base 6ffc610000 pc 6ffc62c804 rva 1c804 sp 1001fe5b0
+29983.918:013c:0140:trace:unwind:unwind_full_data function 6ffc62c800-6ffc62c824: len=0x9 ver=0 X=1 E=0 epilogs=0 codes=4
+29983.918:013c:0140:trace:unwind:RtlVirtualUnwind2 ret: pc=6ffc62d684 lr=6ffc62d684 sp=1001fe5c0 handler=0000006FFC62C830
+29983.918:013c:0140:trace:seh:RtlUnwindEx calling handler 0000006FFC62C830 (rec=00000001001FE4F8, frame=1001fe5c0 context=00000001001FE140, dispatch=00000001001FDF50)
+29983.918:013c:0140:trace:seh:RtlUnwindEx handler 0000006FFC62C830 returned 1
+29983.918:013c:0140:trace:unwind:RtlVirtualUnwind2 type 2 base 6ffc610000 pc 6ffc62d680 rva 1d680 sp 1001fe5c0
+29983.918:013c:0140:trace:unwind:unwind_full_data function 6ffc62d640-6ffc62d700: len=0x30 ver=0 X=0 E=1 epilogs=2 codes=8
+29983.918:013c:0140:trace:unwind:RtlVirtualUnwind2 ret: pc=6ffa9f4d28 lr=6ffa9f4d28 sp=1001fe5f0 handler=0000000000000000
+29983.918:013c:0140:trace:unwind:RtlVirtualUnwind2 type 2 base 6ffa9f0000 pc 6ffa9f4d24 rva 4d24 sp 1001fe5f0
+29983.918:013c:0140:trace:unwind:unwind_full_data function 6ffa9f4c70-6ffa9f4d54: len=0x39 ver=0 X=0 E=1 epilogs=0 codes=8
+29983.918:013c:0140:trace:unwind:RtlVirtualUnwind2 ret: pc=6ffa9f218c lr=6ffa9f218c sp=1001fe620 handler=0000000000000000
+29983.918:013c:0140:trace:unwind:RtlVirtualUnwind2 type 2 base 6ffa9f0000 pc 6ffa9f2188 rva 2188 sp 1001fe620
+29983.918:013c:0140:trace:unwind:unwind_full_data function 6ffa9f2180-6ffa9f2194: len=0x5 ver=0 X=0 E=0 epilogs=0 codes=4
+29983.918:013c:0140:trace:unwind:RtlVirtualUnwind2 ret: pc=6ffa9f35e0 lr=6ffa9f4ad0 sp=1001fe700 handler=0000000000000000
+29983.918:013c:0140:trace:unwind:RtlVirtualUnwind2 type 2 base 6ffa9f0000 pc 6ffa9f35e0 rva 35e0 sp 1001fe700
+29983.918:013c:0140:trace:unwind:unwind_full_data function 6ffa9f35d0-6ffa9f35f4: len=0x9 ver=0 X=0 E=0 epilogs=0 codes=4
+29983.918:013c:0140:trace:unwind:RtlVirtualUnwind2 ret: pc=6ffc62c870 lr=6ffc62c870 sp=1001feaa0 handler=0000000000000000
+29983.918:013c:0140:trace:unwind:RtlVirtualUnwind2 type 2 base 6ffc610000 pc 6ffc62c86c rva 1c86c sp 1001feaa0
+29983.918:013c:0140:trace:unwind:unwind_full_data function 6ffc62c860-6ffc62c874: len=0x5 ver=0 X=1 E=0 epilogs=0 codes=4
+29983.918:013c:0140:trace:unwind:RtlVirtualUnwind2 ret: pc=6ffc62dc10 lr=6ffc62dc10 sp=1001feab0 handler=0000006FFC62C880
+29983.918:013c:0140:trace:seh:RtlUnwindEx calling handler 0000006FFC62C880 (rec=00000001001FE4F8, frame=1001feab0 context=00000001001FE140, dispatch=00000001001FDF50)
+29983.918:013c:0140:trace:seh:RtlUnwindEx handler 0000006FFC62C880 returned 1
+29983.918:013c:0140:trace:unwind:RtlVirtualUnwind2 type 2 base 6ffc610000 pc 6ffc62dc0c rva 1dc0c sp 1001feab0
+29983.918:013c:0140:trace:unwind:unwind_full_data function 6ffc62d960-6ffc62dc14: len=0xad ver=0 X=0 E=0 epilogs=1 codes=20
+29983.918:013c:0140:trace:unwind:RtlVirtualUnwind2 ret: pc=6ffc59c584 lr=6ffc59c584 sp=1001ff1b0 handler=0000000000000000
+29983.918:013c:0140:trace:seh:RtlRestoreContext returning to 6ffc62daac stack 1001feab0
+29983.918:013c:0140:trace:seh:RtlUnwindEx code=80000026 flags=2 end_frame=00000001001FF1B0 target_ip=0000006FFC62DAAC
+29983.918:013c:0140:trace:seh:RtlUnwindEx  info[0]=00000001001ff088
+29983.918:013c:0140:trace:seh:RtlUnwindEx  pc=0000006fffe9a550  sp=00000001001fdb90  lr=0000000000000000  fp=00000001001fe130
+29983.918:013c:0140:trace:seh:RtlUnwindEx  x0=0000000000000000  x1=0000006ffc62daac  x2=00000001001fe4f8  x3=0000000000000001
+29983.918:013c:0140:trace:seh:RtlUnwindEx  x4=00000001001fe140  x5=0000000000000000  x6=0000000000000000  x7=0000000000010072
+29983.918:013c:0140:trace:seh:RtlUnwindEx  x8=0000000000000001  x9=0000006fffe9adc0 x10=0000000000000004 x11=00000001001ff1d4
+29983.918:013c:0140:trace:seh:RtlUnwindEx x12=00000001001ff1d8 x13=000000000000000c x14=0000000000003000 x15=0000000000000030
+29983.918:013c:0140:trace:seh:RtlUnwindEx x16=0000006ffc62d640 x17=0000000000000300 x18=00000000003e0000 x19=0000007fa0001140
+29983.918:013c:0140:trace:seh:RtlUnwindEx x20=00000001001fe140 x21=0000006ffc62daac x22=0000000020000000 x23=00000001001ff1b0
+29983.918:013c:0140:trace:seh:RtlUnwindEx x24=00000000003e2000 x25=00000001001fe4f8 x26=0000000000010072 x27=00000000ffeb10f7
+29983.918:013c:0140:trace:seh:RtlUnwindEx x28=0000007fa0001140 cpsr=60000000 fpcr=00000000 fpsr=00000000
+29983.918:013c:0140:trace:unwind:RtlVirtualUnwind2 type 2 base 6fffe30000 pc 6fffe9a550 rva 6a550 sp 1001fdb90
+29983.918:013c:0140:trace:unwind:unwind_full_data function 6fffe9a510-6fffe9aba0: len=0x1a4 ver=0 X=0 E=0 epilogs=1 codes=20
+29983.918:013c:0140:trace:unwind:RtlVirtualUnwind2 ret: pc=6fffea935c lr=6fffea935c sp=1001fe140 handler=0000000000000000
+29983.918:013c:0140:trace:unwind:RtlVirtualUnwind2 type 2 base 6fffe30000 pc 6fffea9358 rva 79358 sp 1001fe140
+29983.918:013c:0140:trace:unwind:unwind_full_data function 6fffea9340-6fffea936c: len=0xb ver=0 X=0 E=1 epilogs=6 codes=12
+29983.918:013c:0140:trace:unwind:RtlVirtualUnwind2 ret: pc=6fffe9ae08 lr=6fffe9ae08 sp=1001fe4f0 handler=0000000000000000
+29983.918:013c:0140:trace:unwind:RtlVirtualUnwind2 type 2 base 6fffe30000 pc 6fffe9ae04 rva 6ae04 sp 1001fe4f0
+29983.918:013c:0140:trace:unwind:unwind_full_data function 6fffe9adc0-6fffe9ae14: len=0x15 ver=0 X=0 E=1 epilogs=2 codes=8
+29983.918:013c:0140:trace:unwind:RtlVirtualUnwind2 ret: pc=6ffc62d170 lr=6ffc62d170 sp=1001fe5a0 handler=0000000000000000
+29983.918:013c:0140:trace:unwind:RtlVirtualUnwind2 type 2 base 6ffc610000 pc 6ffc62d16c rva 1d16c sp 1001fe5a0
+29983.918:013c:0140:trace:unwind:unwind_full_data function 6ffc62d120-6ffc62d174: len=0x15 ver=0 X=0 E=0 epilogs=1 codes=4
+29983.918:013c:0140:trace:unwind:RtlVirtualUnwind2 ret: pc=6ffc62c808 lr=6ffc62c808 sp=1001fe5b0 handler=0000000000000000
+29983.918:013c:0140:trace:unwind:RtlVirtualUnwind2 type 2 base 6ffc610000 pc 6ffc62c804 rva 1c804 sp 1001fe5b0
+29983.918:013c:0140:trace:unwind:unwind_full_data function 6ffc62c800-6ffc62c824: len=0x9 ver=0 X=1 E=0 epilogs=0 codes=4
+29983.918:013c:0140:trace:unwind:RtlVirtualUnwind2 ret: pc=6ffc62d684 lr=6ffc62d684 sp=1001fe5c0 handler=0000006FFC62C830
+29983.918:013c:0140:trace:seh:RtlUnwindEx calling handler 0000006FFC62C830 (rec=00000001001FE4F8, frame=1001fe5c0 context=00000001001FE140, dispatch=00000001001FDF50)
+29983.918:013c:0140:trace:seh:RtlUnwindEx handler 0000006FFC62C830 returned 1
+29983.918:013c:0140:trace:unwind:RtlVirtualUnwind2 type 2 base 6ffc610000 pc 6ffc62d680 rva 1d680 sp 1001fe5c0
+29983.918:013c:0140:trace:unwind:unwind_full_data function 6ffc62d640-6ffc62d700: len=0x30 ver=0 X=0 E=1 epilogs=2 codes=8
+29983.918:013c:0140:trace:unwind:RtlVirtualUnwind2 ret: pc=6ffa9f4d28 lr=6ffa9f4d28 sp=1001fe5f0 handler=0000000000000000
+29983.918:013c:0140:trace:unwind:RtlVirtualUnwind2 type 2 base 6ffa9f0000 pc 6ffa9f4d24 rva 4d24 sp 1001fe5f0
+29983.918:013c:0140:trace:unwind:unwind_full_data function 6ffa9f4c70-6ffa9f4d54: len=0x39 ver=0 X=0 E=1 epilogs=0 codes=8
+29983.918:013c:0140:trace:unwind:RtlVirtualUnwind2 ret: pc=6ffa9f218c lr=6ffa9f218c sp=1001fe620 handler=0000000000000000
+29983.918:013c:0140:trace:unwind:RtlVirtualUnwind2 type 2 base 6ffa9f0000 pc 6ffa9f2188 rva 2188 sp 1001fe620
+29983.918:013c:0140:trace:unwind:unwind_full_data function 6ffa9f2180-6ffa9f2194: len=0x5 ver=0 X=0 E=0 epilogs=0 codes=4
+29983.918:013c:0140:trace:unwind:RtlVirtualUnwind2 ret: pc=6ffa9f35e0 lr=6ffa9f4ad0 sp=1001fe700 handler=0000000000000000
+29983.918:013c:0140:trace:unwind:RtlVirtualUnwind2 type 2 base 6ffa9f0000 pc 6ffa9f35e0 rva 35e0 sp 1001fe700
+29983.918:013c:0140:trace:unwind:unwind_full_data function 6ffa9f35d0-6ffa9f35f4: len=0x9 ver=0 X=0 E=0 epilogs=0 codes=4
+29983.918:013c:0140:trace:unwind:RtlVirtualUnwind2 ret: pc=6ffc62c870 lr=6ffc62c870 sp=1001feaa0 handler=0000000000000000
+29983.918:013c:0140:trace:unwind:RtlVirtualUnwind2 type 2 base 6ffc610000 pc 6ffc62c86c rva 1c86c sp 1001feaa0
+29983.918:013c:0140:trace:unwind:unwind_full_data function 6ffc62c860-6ffc62c874: len=0x5 ver=0 X=1 E=0 epilogs=0 codes=4
+29983.918:013c:0140:trace:unwind:RtlVirtualUnwind2 ret: pc=6ffc62dc10 lr=6ffc62dc10 sp=1001feab0 handler=0000006FFC62C880
+29983.918:013c:0140:trace:seh:RtlUnwindEx calling handler 0000006FFC62C880 (rec=00000001001FE4F8, frame=1001feab0 context=00000001001FE140, dispatch=00000001001FDF50)
+29983.918:013c:0140:trace:seh:RtlUnwindEx handler 0000006FFC62C880 returned 1
+29983.918:013c:0140:trace:unwind:RtlVirtualUnwind2 type 2 base 6ffc610000 pc 6ffc62dc0c rva 1dc0c sp 1001feab0
+29983.918:013c:0140:trace:unwind:unwind_full_data function 6ffc62d960-6ffc62dc14: len=0xad ver=0 X=0 E=0 epilogs=1 codes=20
+29983.918:013c:0140:trace:unwind:RtlVirtualUnwind2 ret: pc=6ffc59c584 lr=6ffc59c584 sp=1001ff1b0 handler=0000000000000000
+29983.918:013c:0140:trace:seh:RtlRestoreContext returning to 6ffc62daac stack 1001feab0
+29983.918:013c:0140:trace:seh:RtlUnwindEx code=80000026 flags=2 end_frame=00000001001FF1B0 target_ip=0000006FFC62DAAC
+29983.918:013c:0140:trace:seh:RtlUnwindEx  info[0]=00000001001ff088
+29983.918:013c:0140:trace:seh:RtlUnwindEx  pc=0000006fffe9a550  sp=00000001001fdb90  lr=0000000000000000  fp=00000001001fe130
+29983.918:013c:0140:trace:seh:RtlUnwindEx  x0=0000000000000000  x1=0000006ffc62daac  x2=00000001001fe4f8  x3=0000000000000001
+29983.918:013c:0140:trace:seh:RtlUnwindEx  x4=00000001001fe140  x5=0000000000000000  x6=0000000000000000  x7=0000000000010072
+29983.918:013c:0140:trace:seh:RtlUnwindEx  x8=0000000000000001  x9=0000006fffe9adc0 x10=0000000000000004 x11=00000001001ff1d4
+29983.918:013c:0140:trace:seh:RtlUnwindEx x12=00000001001ff1d8 x13=000000000000000c x14=0000000000003000 x15=0000000000000030
+29983.918:013c:0140:trace:seh:RtlUnwindEx x16=0000006ffc62d640 x17=0000000000000300 x18=00000000003e0000 x19=0000007fa0001140
+29983.918:013c:0140:trace:seh:RtlUnwindEx x20=00000001001fe140 x21=0000006ffc62daac x22=0000000020000000 x23=00000001001ff1b0
+29983.918:013c:0140:trace:seh:RtlUnwindEx x24=00000000003e2000 x25=00000001001fe4f8 x26=0000000000010072 x27=00000000ffeb10f7
+29983.918:013c:0140:trace:seh:RtlUnwindEx x28=0000007fa0001140 cpsr=60000000 fpcr=00000000 fpsr=00000000
+29983.918:013c:0140:trace:unwind:RtlVirtualUnwind2 type 2 base 6fffe30000 pc 6fffe9a550 rva 6a550 sp 1001fdb90
+29983.918:013c:0140:trace:unwind:unwind_full_data function 6fffe9a510-6fffe9aba0: len=0x1a4 ver=0 X=0 E=0 epilogs=1 codes=20
+29983.918:013c:0140:trace:unwind:RtlVirtualUnwind2 ret: pc=6fffea935c lr=6fffea935c sp=1001fe140 handler=0000000000000000

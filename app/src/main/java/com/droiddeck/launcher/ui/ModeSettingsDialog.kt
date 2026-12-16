@@ -69,6 +69,7 @@ class ModeSettings(
     val pen: SessionPrefs.Pen? = null,
     val suspendPolicy: String,
     val steamDownloadsInBackground: Boolean = false,
+    val hudEnabled: Boolean = false,
     val pipSupported: Boolean = false,
     val pipAutoEnter: Boolean = false,
     val oscMode: String?,
@@ -118,6 +119,7 @@ class ModeSettings(
     val deckyPlugins: List<com.droiddeck.launcher.runtime.DeckyStore.Installed> = emptyList(),
     val deckyStore: List<com.droiddeck.launcher.runtime.DeckyStore.Plugin>? = null,
     val deckyStoreFailed: Boolean = false,
+    val lowSpecOn: Boolean = false,
 )
 
 class ModeSettingsActions(
@@ -132,6 +134,7 @@ class ModeSettingsActions(
     val onPen: (key: String, value: String) -> Unit = { _, _ -> },
     val onSuspendPolicy: (String) -> Unit,
     val onSteamDownloadsInBackground: (Boolean) -> Unit = {},
+    val onHud: (Boolean) -> Unit = {},
     val onPipAutoEnter: (Boolean) -> Unit = {},
     val onOsc: (String) -> Unit,
     val onInputSettings: () -> Unit,
@@ -151,6 +154,8 @@ class ModeSettingsActions(
     val onForceSsbs: (Boolean) -> Unit = {},
     val onSyncBackend: (String) -> Unit = {},
     val onPicturePosition: (String) -> Unit = {},
+    /** Null hides the low-spec preset button. */
+    val onLowSpec: (() -> Unit)? = null,
     val onIntegerScaling: (Boolean) -> Unit = {},
     val onStretch16x9: (Boolean) -> Unit = {},
     val onAvoidNotch: (Boolean) -> Unit = {},
@@ -169,7 +174,6 @@ class ModeSettingsActions(
     val onImportBootMovie: () -> Unit = {},
     val onBootMovieChanged: () -> Unit = {},
     val onIntegration: (com.droiddeck.launcher.core.SteamIntegration.Feature) -> Unit = {},
-    val onIntegrationAppInfo: () -> Unit = {},
     val onIntegrationLocation: () -> Unit = {},
     val onDeckyInstall: (DeckyManager.Release) -> Unit = {},
     val onDeckyCheck: () -> Unit = {},
@@ -261,6 +265,10 @@ fun ModeSheetRows(s: ModeSettings, a: ModeSettingsActions, tab: String, extras: 
                 com.droiddeck.launcher.session.SessionDisplay.LINK_LANDSCAPE,
                 if (sessionDisplay.isLink(s.resolution)) portraitChoice else sessionDisplay.orientCustom(s.resolution, true),
                 s.panelSize, a.onResolutionPortrait, portrait = true)
+            a.onLowSpec?.let { toggle ->
+                ActionRow(stringResource(R.string.lowspec_title), stringResource(R.string.lowspec_hint),
+                    stringResource(if (s.lowSpecOn) R.string.lowspec_undo else R.string.lowspec_apply), toggle)
+            }
             s.picturePosition?.let { position ->
                 ChoiceRow(host, "picture-position", stringResource(R.string.display_picture_position), null,
                     listOf("top" to stringResource(R.string.display_position_top),
@@ -284,6 +292,10 @@ fun ModeSheetRows(s: ModeSettings, a: ModeSettingsActions, tab: String, extras: 
                     stringResource(R.string.display_avoid_notch_hint), checked = enabled, onChange = a.onAvoidNotch)
             }
             ToggleRow(host, "zero-copy", stringResource(R.string.display_zero_copy), null, checked = s.zeroCopy, onChange = a.onZeroCopy)
+        }
+        SettingsGroup(stringResource(R.string.drawer_hud)) {
+            ToggleRow(host, "hud", stringResource(R.string.mode_hud_fps), stringResource(R.string.mode_hud_fps_hint),
+                s.hudEnabled, onChange = a.onHud)
         }
         SettingsGroup(stringResource(R.string.display_image_scaling)) {
             s.integerScaling?.let { enabled ->
@@ -554,7 +566,7 @@ fun ModeSheetRows(s: ModeSettings, a: ModeSettingsActions, tab: String, extras: 
             )
         }
         if (s.integration != null) SteamIntegrationGroup(s.integration,
-            onFeature = a.onIntegration, onAppInfo = a.onIntegrationAppInfo, onLocation = a.onIntegrationLocation)
+            onFeature = a.onIntegration, onLocation = a.onIntegrationLocation)
     }
 }
 

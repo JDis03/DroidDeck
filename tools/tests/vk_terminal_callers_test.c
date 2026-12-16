@@ -2,6 +2,7 @@
  * compositor's take_shm/take_pixel functions are inserted verbatim by Python. */
 #include "vk_present.c"
 #include <assert.h>
+#include <string.h>
 
 struct vk_api g_vk;
 static unsigned operations, acquires, submits, markers, waits, idle_calls, resets;
@@ -168,6 +169,13 @@ static struct dmabuf_buffer *get_dmabuf(struct wl_resource *buffer) {
 }
 /* COMPOSITOR_CALLERS */
 
+/* MaliBridge merge: our fence-wait resume asks the fence status, and the compositor's queue-family log line asks the
+ * queue families (none here). */
+static VkResult fence_status(VkDevice d, VkFence f) { (void)d; (void)f; return fence_answer == VK_SUCCESS && !fence_timeouts ? VK_SUCCESS : VK_NOT_READY; }
+static void queue_families(VkPhysicalDevice p, uint32_t *n, VkQueueFamilyProperties *q) { (void)p; (void)q; *n = 0; }
+static void device_properties(VkPhysicalDevice p, VkPhysicalDeviceProperties *out) { (void)p; memset(out, 0, sizeof(*out)); }
+static PFN_vkVoidFunction device_proc(VkDevice d, const char *name) { (void)d; (void)name; return NULL; }
+
 static void setup(int extra) {
     g_vk = (struct vk_api){.AcquireNextImageKHR = acquire, .DeviceWaitIdle = idle,
         .WaitForFences = wait_fences, .QueueSubmit = submit, .QueuePresentKHR = present,
@@ -177,7 +185,9 @@ static void setup(int extra) {
         .DestroyFence = destroy_fence, .DestroyCommandPool = destroy_pool,
         .DestroyDevice = destroy_device, .DestroyInstance = destroy_instance,
         .DestroySemaphore = destroy_sem, .CreateSemaphore = create_sem,
-        .DestroyImage = destroy_image, .FreeMemory = free_memory, .UnmapMemory = unmap};
+        .DestroyImage = destroy_image, .FreeMemory = free_memory, .UnmapMemory = unmap,
+        .GetFenceStatus = fence_status, .GetPhysicalDeviceQueueFamilyProperties = queue_families,
+        .GetPhysicalDeviceProperties = device_properties, .GetDeviceProcAddr = device_proc};
     idle_answer = fence_answer = acquire_answer = present_answer = VK_SUCCESS;
     generated = g_swap_extra = extra;
     g_dev_state = 1;
@@ -262,6 +272,8 @@ static void upload_wait_error(int single_pixel) {
     assert(bytes[3] == 0x3c && bytes[0] == 0xa5 && releases == 1);
     memcpy(saved, bytes, sizeof(saved));
     struct vkp_image dst = {.image = (VkImage)(uintptr_t)9, .blit_dst = 1, .w = img->w, .h = img->h};
+    /* A fence that never signals now waits out our 30 s bound (test_vkp_early_wait checks that on a fake clock); here a wait
+     * error ends the blit at once: one submit, then quarantine, as before. */
     fence_answer = VK_ERROR_OUT_OF_HOST_MEMORY;
     assert(vkp_blit_image(img, &dst, -1) == -1);
     assert(g_dev_state == -3 && submits == 1 && waits == 1);
@@ -305,16 +317,21 @@ int main(int argc, char **argv) {
         assert(bytes[3] == 0xa5 && bytes[19] == 0xa5);
         free(img.recovery_pixels);
         free(g_images);
-    } else if (!strcmp(name, "pass-terminal")) { setup(0); g_dev_state = -3; assert_stopped(); free(g_images); }
+    }
+    else if (!strcmp(name, "pass-terminal")) { setup(0); g_dev_state = -3; assert_stopped(); free(g_images); }
     else if (!strcmp(name, "blit-delayed")) {
+        /* the driver answers TIMEOUT three times before the fence signals (the third answer comes with the fence already
+         * signalled: GetFenceStatus ends the wait): the blit completes and the next one renders */
         setup(0);
         struct vkp_image src = {.image = (VkImage)(uintptr_t)7, .w = 1, .h = 1};
         struct vkp_image dst = {.image = (VkImage)(uintptr_t)8, .w = 1, .h = 1, .blit_dst = 1};
+        const unsigned s0 = submits, w0 = waits;   /* our setup may already have submitted/waited */
         fence_timeouts = 3;
         assert(vkp_blit_image(&src, &dst, -1) == 0);
-        assert(g_dev_state == 1 && submits == 1 && waits == 4 && destroys == 0);
+        assert(g_dev_state == 1 && submits == s0 + 1 && waits >= w0 + 3 && !fence_timeouts && destroys == 0);
+        const unsigned w1 = waits;
         assert(vkp_blit_image(&src, &dst, -1) == 0);
-        assert(g_dev_state == 1 && submits == 2 && waits == 5 && destroys == 0);
+        assert(g_dev_state == 1 && submits == s0 + 2 && waits >= w1 + 1 && destroys == 0);
         free(g_images);
     }
     else if (!strcmp(name, "normal") || !strcmp(name, "framegen")) {

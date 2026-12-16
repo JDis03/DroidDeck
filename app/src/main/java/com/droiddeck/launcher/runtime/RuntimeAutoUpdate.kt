@@ -14,6 +14,13 @@ object RuntimeAutoUpdate {
         (installed != null || first) && !release.isNullOrEmpty() && release != installed && attempts < MAX_ATTEMPTS &&
             (attempts == 0 || now - lastAt !in 0 until RETRY_MS)
 
+    /** MaliBridge: an installed runtime is never swapped by itself, on any GPU. The catalog is the one pinned in
+     *  this build (CatalogPins); a runtime that differs from it is offered by the Update button (on the bridge it
+     *  first says the download size and free space, RuntimeUpdateNotice), and the player decides. A swap replaces
+     *  the whole tree, so doing it unasked could break a working install (DroidDeck's 10-29 runtime). */
+    @Suppress("UNUSED_PARAMETER")
+    fun allowed(bridge: Boolean) = false
+
     fun key(appVersion: Int, release: String) = "$appVersion:$release"
 
     fun claim(context: Context, installed: String?, release: String?, now: Long = System.currentTimeMillis()): Boolean {

@@ -20,6 +20,27 @@ if [ "${1:-}" = --channel ]; then
   echo "$steam_channel"
   exit 0
 fi
+# The links the client needs under ~/.steam. Run after an install (force: always point them at this client) and on
+# every start of an installed client (only the ones that are missing or dangling: a player log had a client but no
+# /root/.steam/steam, and the client stops at once with "Steam data link does not exist").
+steam_links() {
+  mkdir -p "$HOME/.steam" 2>/dev/null || return 0
+  while read -r name target; do
+    if [ "${1:-}" = force ] || [ ! -e "$HOME/.steam/$name" ]; then
+      if ln -sfn "$target" "$HOME/.steam/$name" 2>/dev/null; then
+        [ "${1:-}" = force ] || echo "droiddeck-steam-install: put back the missing link ~/.steam/$name"
+      fi
+    fi
+  done <<LINKS
+root $steam_root
+steam $steam_root
+bin64 $steam_root/steamrtarm64
+sdk64 $steam_root/linux64
+sdkarm64 $steam_root/linuxarm64
+binarm64 $steam_root/steamrtarm64
+sdk32 $steam_root/linux32
+LINKS
+}
 manifest=steam_client_${steam_channel}_linuxarm64
 stamp=$steam_root/package/droiddeck-installed
 legacy_stamp=$steam_root/package/bannerlator-installed
@@ -73,7 +94,10 @@ if [ "${1:-}" = --sync ]; then
   case "${2:-}" in publicbeta|steamdeck_publicbeta) sync=$2 ;; *) sync=$steam_channel ;; esac
   manifest=steam_client_${sync}_linuxarm64
 fi
-[ -z "$sync" ] && [ -z "$cache_only" ] && [ -x "$steam_root/steamrtarm64/steam" ] && [ -f "$stamp" ] && exit 0
+if [ -z "$sync" ] && [ -z "$cache_only" ] && [ -x "$steam_root/steamrtarm64/steam" ] && [ -f "$stamp" ]; then
+  steam_links
+  exit 0
+fi
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -87,6 +111,8 @@ size_of() {
   [ -f "$1" ] && n=$(wc -c < "$1")
   echo $((n))
 }
+usevz=0
+command -v xz > /dev/null 2>&1 && command -v od > /dev/null 2>&1 && usevz=1
 limits=(--connect-timeout 30 --speed-limit 4096 --speed-time 60)
 read -r -a delays <<< "${DD_STEAM_RETRY_DELAYS:-5 10 20 30 30}"
 
@@ -298,12 +324,26 @@ fetch_manifest() {
     [ "$candidate" = "$cdn" ] || cdn_order+=("$candidate")
   done
   version=$(awk -F'"' '$2 == "version" { print $4; exit }' "$work/manifest")
-  awk -F'"' '
+  # Valve's updater wants each package under its compressed name (zipvz, "x.zip.vz.<sha1>_<bytes>") and downloads
+  # every package it does not find in package/. So the compressed one is fetched here, unpacked for the client to
+  # start, and kept in package/ for the updater to skip; the plain zip is the fallback (no xz, or a vz that will
+  # not unpack). Columns: block, file, sha256, bytes, then the fallback's file, sha256, bytes or "-".
+  awk -F'"' -v usevz="$usevz" '
     /^\t"/ && NF >= 3 && $4 == "" { block = $2 }
     $2 == "file" { file[block] = $4 }
     $2 == "sha2" { sha[block] = $4 }
     $2 == "size" { size[block] = $4 }
-    END { for (b in file) if (b ~ /_all$/ || b ~ /_linuxarm64_linuxarm64$/) print b, file[b], sha[b], size[b] + 0 }
+    $2 == "zipvz" { vz[block] = $4 }
+    $2 == "sha2vz" { shavz[block] = $4 }
+    END {
+      for (b in file) if (b ~ /_all$/ || b ~ /_linuxarm64_linuxarm64$/) {
+        n = split(vz[b], part, "_")
+        if (usevz == 1 && vz[b] != "" && shavz[b] != "" && part[n] ~ /^[0-9]+$/)
+          print b, vz[b], shavz[b], part[n] + 0, file[b], sha[b], size[b] + 0
+        else
+          print b, file[b], sha[b], size[b] + 0, "-", "-", 0
+      }
+    }
   ' "$work/manifest" | sort > "$work/parts"
   [ -s "$work/parts" ] && return 0
   echo "droiddeck-steam-install: no client components in $manifest; its blocks are:" \
@@ -399,31 +439,79 @@ for left in "$parts"/*; do
   name=${name%.unpacked}
   grep -qF " $name " "$work/parts" || rm -rf "$left"
 done
+# A .vz package is Valve's wrapper around a zip: "VZa", 4 bytes, the 5 LZMA property bytes, the LZMA stream, then
+# crc32, the zip's size (little endian) and "zv". xz reads it as an .lzma file once those 5 bytes get the size behind them.
+vz_to_zip() {
+  local in=$1 out=$2 size i
+  size=$(tail -c 6 "$in" | head -c 4 | od -An -tu4 --endian=little | tr -d ' ')
+  [ -n "$size" ] && [ "$size" -gt 0 ] 2> /dev/null || return 1
+  {
+    head -c 12 "$in" | tail -c 5
+    for i in 0 1 2 3; do printf "\\x$(printf %02x $(( (size >> (8 * i)) & 255 )))"; done
+    printf '\0\0\0\0'
+    tail -c +13 "$in" | head -c -10
+  } | xz --format=lzma -dc > "$out" 2> /dev/null || :
+  [ "$(size_of "$out")" = "$size" ]
+}
+unpack_part() {
+  local pkg=$1 zip=$1 rc=0
+  case $pkg in
+    *.zip.vz.*) zip=$work/part.zip; vz_to_zip "$pkg" "$zip" || { rm -f "$zip"; return 1; } ;;
+  esac
+  unzip -qo "$zip" -d "$steam_root" || rc=1
+  [ "$zip" = "$pkg" ] || rm -f "$zip"
+  return $rc
+}
+# 0 = unpacked, 1 = could not be fetched, 2 = fetched but would not unpack. keep: leave the file in package/ for the updater.
+install_part() {
+  local file=$1 sum=$2 size=$3 block=$4 keep=$5 host fetched="" src pkg
+  src=$parts/$file
+  pkg=$steam_root/package/$file
+  if [ ! -f "$src" ] && [ -f "$pkg" ] && [ "$(size_of "$pkg")" = "$size" ] \
+      && echo "$sum  $pkg" | sha256sum -c --quiet 2> /dev/null; then
+    src=$pkg
+  else
+    for host in "${cdn_order[@]}"; do
+      if fetch "$host/$file" "$src" "$size" "$sum" "$block"; then
+        fetched=$host
+        break
+      fi
+    done
+    [ -n "$fetched" ] || { echo "droiddeck-steam-install: $file failed on every CDN" >&2; return 1; }
+  fi
+  unpack_part "$src" || { rm -f "$src"; return 2; }
+  if [ "$keep" = keep ]; then
+    mkdir -p "$steam_root/package"
+    [ "$src" = "$pkg" ] || mv -f "$src" "$pkg"
+  else
+    rm -f "$src"
+  fi
+}
 done_bytes=0
-if [ "$parallel" -gt 1 ]; then
-  run_parallel "$work/parts" "$parts" unpack || exit 1
-else
-while read -r block file sum size; do
+# MaliBridge: the parts list carries the plain-zip fallback of each compressed package (block file sum size alt altsum altsize),
+# so the packages are fetched and unpacked one after another here (upstream's parallel unpack reads four fields).
+while read -r block file sum size alt altsum altsize; do
   i=$((${i:-0} + 1))
   if [ -f "$parts/$file.unpacked" ]; then
     done_bytes=$((done_bytes + size))
     continue
   fi
   progress "$parts/$file" "$block"
-  fetched=""
-  for host in "${cdn_order[@]}"; do
-    if fetch "$host/$file" "$parts/$file" "$size" "$sum" "$block"; then
-      fetched=$host
-      break
+  rc=0
+  install_part "$file" "$sum" "$size" "$block" keep || rc=$?
+  if [ "$rc" != 0 ] && [ "$alt" != - ]; then
+    if [ "$rc" = 2 ]; then
+      echo "droiddeck-steam-install: $block: the compressed package would not unpack, fetching the plain zip" >&2
+    else
+      echo "droiddeck-steam-install: $block: the compressed package could not be fetched, fetching the plain zip" >&2
     fi
-  done
-  [ -n "$fetched" ] || { echo "droiddeck-steam-install: $file failed on every CDN" >&2; exit 1; }
-  unzip -qo "$parts/$file" -d "$steam_root"
+    rc=0
+    install_part "$alt" "$altsum" "$altsize" "$block" drop || rc=$?
+  fi
+  [ "$rc" = 0 ] || exit 1
   : > "$parts/$file.unpacked"
-  rm -f "$parts/$file"
   done_bytes=$((done_bytes + size))
 done < "$work/parts"
-fi
 fi
 find "$steam_root" -depth -name '*\\*' | while read -r odd; do
   fixed=${odd//\\//}
@@ -442,14 +530,7 @@ else
 fi
 ln -sfn "$steam_root/steamrtarm64" "$steam_root/steamrtarm32"
 chmod +x "$steam_root/steamrtarm64/steam" 2>/dev/null || true
-mkdir -p "$HOME/.steam"
-ln -sfn "$steam_root" "$HOME/.steam/root"
-ln -sfn "$steam_root" "$HOME/.steam/steam"
-ln -sfn "$steam_root/steamrtarm64" "$HOME/.steam/bin64"
-ln -sfn "$steam_root/linux64" "$HOME/.steam/sdk64"
-ln -sfn "$steam_root/linuxarm64" "$HOME/.steam/sdkarm64"
-ln -sfn "$steam_root/steamrtarm64" "$HOME/.steam/binarm64"
-ln -sfn "$steam_root/linux32" "$HOME/.steam/sdk32"
+steam_links force
 echo "$version" > "$stamp"
 rm -rf "$parts"
 if [ -n "$fallback" ]; then

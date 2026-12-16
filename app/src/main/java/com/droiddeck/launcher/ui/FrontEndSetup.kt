@@ -102,6 +102,9 @@ internal object SetupTabs {
     var openSection by mutableStateOf<SettingsSection?>(null)
 }
 
+/** Under this width a row's action goes below its text (a phone held upright): beside it, the action took the title's width. */
+private val CHECK_ROW_ACTION_BELOW = 600.dp
+
 @Composable
 internal fun CheckRow(state: CheckState, title: String, detail: String?, divider: Boolean = true, detailLines: Int = 2, action: (@Composable () -> Unit)? = null) {
     val colors = MaterialTheme.colorScheme
@@ -111,6 +114,8 @@ internal fun CheckRow(state: CheckState, title: String, detail: String?, divider
         CheckState.WARN -> AttentionAmber
         CheckState.BUSY -> pal.signal
     }
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+    val actionBelow = action != null && maxWidth < CHECK_ROW_ACTION_BELOW
     Row(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(14.dp),
@@ -136,8 +141,10 @@ internal fun CheckRow(state: CheckState, title: String, detail: String?, divider
         Column(modifier = Modifier.weight(1f)) {
             Text(title, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = colors.onBackground)
             if (detail != null) Text(detail, fontSize = 13.sp, color = colors.onSurfaceVariant, maxLines = detailLines, overflow = TextOverflow.Ellipsis)
+            if (actionBelow) Box(Modifier.padding(top = 8.dp)) { action?.invoke() }
         }
-        if (action != null) action()
+        if (action != null && !actionBelow) action()
+    }
     }
     if (divider) Box(Modifier.fillMaxWidth().height(1.dp).background(pal.line))
 }
@@ -178,7 +185,8 @@ internal fun SetupPanel(
     val colors = MaterialTheme.colorScheme
     val pal = LocalPalette.current
     val gpu = remember { com.droiddeck.launcher.gpu.GpuInfo.detect() }
-    val gpuOk = gpu.support == com.droiddeck.launcher.gpu.GpuInfo.Support.TESTED || s.vkBridge
+    val gpuOk = gpu.support == com.droiddeck.launcher.gpu.GpuInfo.Support.TESTED ||
+        (gpu.support == com.droiddeck.launcher.gpu.GpuInfo.Support.UNSUPPORTED && s.vkBridge)
     val gpuName = remember { DeviceSupport.gpuName(ctx) }
     val limitBlocks = PhantomProcessLimit.blocksSteam(s.phantomProcessStatus)
     val signedIn = s.offlineAccount != null
@@ -229,7 +237,7 @@ internal fun SetupPanel(
     val runtimeOk = s.ready && !s.busy && !s.removalPending
     val checks = listOf(gpuOk, runtimeOk, !limitBlocks, signedIn)
     val passing = checks.count { it }
-    var showChecks by rememberSaveable { mutableStateOf(s.vkBridge) }
+    var showChecks by rememberSaveable { mutableStateOf(setupChecksOpenAtStart(s.adreno, s.vkBridge)) }
     Rise(0, Modifier.fillMaxSize()) {
         Column(
             modifier = Modifier.fillMaxSize().bumpers(
@@ -260,37 +268,27 @@ internal fun SetupPanel(
                         val gpuCheck: @Composable (Boolean) -> Unit = { divider ->
                             CheckRow(
                                 if (gpuOk) CheckState.OK else CheckState.WARN,
-                                when {
-                                    gpu.support == com.droiddeck.launcher.gpu.GpuInfo.Support.TESTED -> stringResource(R.string.setup_gpu_supported)
-                                    gpu.support == com.droiddeck.launcher.gpu.GpuInfo.Support.UNTESTED -> stringResource(R.string.setup_gpu_untested)
-                                    s.vkBridge -> stringResource(R.string.setup_gpu_bridged)
-                                    else -> stringResource(R.string.setup_gpu_unsupported)
+                                when (gpu.support) {
+                                    com.droiddeck.launcher.gpu.GpuInfo.Support.TESTED -> stringResource(R.string.setup_gpu_supported)
+                                    com.droiddeck.launcher.gpu.GpuInfo.Support.UNTESTED -> stringResource(R.string.setup_gpu_untested)
+                                    else -> stringResource(setupGpuTitleRes(s.vkBridge, DeviceSupport.mali()))
                                 },
                                 when (gpu.support) {
                                     com.droiddeck.launcher.gpu.GpuInfo.Support.TESTED -> stringResource(R.string.setup_gpu_detail, gpu.displayName(ctx), gpuName)
                                     com.droiddeck.launcher.gpu.GpuInfo.Support.UNTESTED ->
-                                        if (!s.adreno && s.venus && s.venusHostVulkan != null) stringResource(R.string.setup_gpu_venus_host_too_old, gpu.displayName(ctx), s.venusHostVulkan)
-                                        else if (!s.adreno && s.vkBridge && !com.droiddeck.launcher.core.DeviceSupport.bridgeUsable()) stringResource(R.string.setup_gpu_bridge_unusable, gpu.displayName(ctx))
+                                        if (!s.adreno && s.vkBridge && !com.droiddeck.launcher.core.DeviceSupport.bridgeUsable()) stringResource(R.string.setup_gpu_bridge_unusable, gpu.displayName(ctx))
                                         else if (!s.adreno && s.vkBridge && s.bridgeFellBack) stringResource(if (s.bridgeFellBackMemory) R.string.setup_gpu_bridge_no_memory_sharing else R.string.setup_gpu_bridge_fell_back, gpu.displayName(ctx))
                                         else stringResource(R.string.setup_gpu_untested_detail, gpu.displayName(ctx), gpu.supportText(ctx).replaceFirstChar { it.lowercase() })
-                                    else -> if (s.venus && s.venusHostVulkan != null) stringResource(R.string.setup_gpu_venus_host_too_old, gpuName, s.venusHostVulkan)
-                                    else if (s.vkBridge && !com.droiddeck.launcher.core.DeviceSupport.bridgeUsable()) stringResource(R.string.setup_gpu_bridge_unusable, gpuName)
+                                    else -> if (s.vkBridge && !com.droiddeck.launcher.core.DeviceSupport.bridgeUsable()) stringResource(R.string.setup_gpu_bridge_unusable, gpuName)
                                     else if (s.vkBridge && s.bridgeFellBack) stringResource(if (s.bridgeFellBackMemory) R.string.setup_gpu_bridge_no_memory_sharing else R.string.setup_gpu_bridge_fell_back, gpuName)
-                                    else if (s.vkBridge) stringResource(R.string.setup_gpu_bridge_detail, gpuName)
-                                    else stringResource(R.string.setup_gpu_unsupported_detail, gpuName)
+                                    else stringResource(setupGpuDetailRes(s.vkBridge, DeviceSupport.mali()), gpuName)
                                 },
                                 divider = divider || bridgeModeRow,
                                 action = if (s.adreno) null else { {
-                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                        SecondaryButton(
-                                            stringResource(if (s.venus) R.string.setup_gpu_venus_on else R.string.setup_gpu_venus_off),
-                                            enabled = !s.sessionRunning, compact = true, onClick = { a.onVenus(!s.venus) },
-                                        )
-                                        SecondaryButton(
-                                            stringResource(if (s.vkBridge) R.string.setup_gpu_bridge_on else R.string.setup_gpu_bridge_off),
-                                            enabled = !s.sessionRunning, compact = true, onClick = { a.onVkBridge(!s.vkBridge) },
-                                        )
-                                    }
+                                    SecondaryButton(
+                                        stringResource(if (s.vkBridge) R.string.setup_gpu_bridge_on else R.string.setup_gpu_bridge_off),
+                                        enabled = !s.sessionRunning, compact = true, onClick = { a.onVkBridge(!s.vkBridge) },
+                                    )
                                 } },
                             )
                             if (bridgeModeRow) CheckRow(
@@ -314,6 +312,30 @@ internal fun SetupPanel(
                                     SecondaryButton(
                                         stringResource(if (s.bridgeProtonDxvk) R.string.setup_bridge_dxvk_proton else R.string.setup_bridge_dxvk_auto),
                                         enabled = !s.sessionRunning, compact = true, onClick = { a.onBridgeProtonDxvk(!s.bridgeProtonDxvk) },
+                                    )
+                                },
+                            )
+                            if (!s.adreno && s.vkBridge) CheckRow(
+                                CheckState.OK,
+                                stringResource(R.string.setup_bridge_menus),
+                                stringResource(when (s.steamMenus) { SessionPrefs.STEAM_MENUS_SOFTWARE -> R.string.setup_bridge_menus_software_detail; SessionPrefs.STEAM_MENUS_GPU -> R.string.setup_bridge_menus_gpu_detail; else -> R.string.setup_bridge_menus_auto_detail }),
+                                divider = divider,
+                                action = {
+                                    SecondaryButton(
+                                        stringResource(when (s.steamMenus) { SessionPrefs.STEAM_MENUS_SOFTWARE -> R.string.setup_bridge_menus_software; SessionPrefs.STEAM_MENUS_GPU -> R.string.setup_bridge_menus_gpu; else -> R.string.setup_bridge_menus_auto }),
+                                        enabled = !s.sessionRunning, compact = true, onClick = a.onSteamMenus,
+                                    )
+                                },
+                            )
+                            if (!s.adreno && s.vkBridge) CheckRow(
+                                CheckState.OK,
+                                stringResource(R.string.setup_bridge_composite),
+                                stringResource(when (s.bridgeComposite) { SessionPrefs.BRIDGE_COMPOSITE_UI -> R.string.setup_bridge_composite_ui_detail; SessionPrefs.BRIDGE_COMPOSITE_ALWAYS -> R.string.setup_bridge_composite_always_detail; SessionPrefs.BRIDGE_COMPOSITE_OFF -> R.string.setup_bridge_composite_off_detail; else -> R.string.setup_bridge_composite_auto_detail }),
+                                divider = divider,
+                                action = {
+                                    SecondaryButton(
+                                        stringResource(when (s.bridgeComposite) { SessionPrefs.BRIDGE_COMPOSITE_UI -> R.string.setup_bridge_composite_ui; SessionPrefs.BRIDGE_COMPOSITE_ALWAYS -> R.string.setup_bridge_composite_always; SessionPrefs.BRIDGE_COMPOSITE_OFF -> R.string.setup_bridge_composite_off; else -> R.string.setup_bridge_composite_auto }),
+                                        enabled = !s.sessionRunning, compact = true, onClick = a.onBridgeComposite,
                                     )
                                 },
                             )
@@ -416,7 +438,8 @@ internal fun SetupPanel(
                             }
                         }
                         SettingsGroup(stringResource(R.string.setup_runtime)) { runtimeCheck(false) }
-                        SteamIntegrationGroup(s.integration, s.integrationFocus, a.onIntegration, a.onIntegrationAppInfo, a.onIntegrationLocation)
+                        SteamIntegrationGroup(s.integration, s.integrationFocus, a.onIntegration, a.onIntegrationLocation)
+                        SetupAboutGroup(a.onSendLogs)
                     }
                     PERFORMANCE_TAB -> {
                         a.performancePanel()
@@ -535,6 +558,7 @@ internal fun SetupPanel(
                                     stringResource(R.string.setup_controller_haptics_hint),
                                     s.controllerHaptics,
                                 ) { a.onControllerHaptics(it) }
+                                KeyboardSettingsRows(host, ctx)
                                 if (s.dualScreenDevice) {
                                     val dualModes = listOf(
                                         com.droiddeck.launcher.input.DualScreen.MODE_AUTO to stringResource(R.string.setup_dual_screen_auto),
@@ -625,6 +649,21 @@ internal fun SetupPanel(
                             ) { DevPreview.setShortcuts(devContext, it) }
                         }
                         SettingsGroup(stringResource(R.string.dev_group_logs)) {
+                            // MaliBridge: the device card and settings summary copies (players paste them in #help).
+                            val deviceLine by androidx.compose.runtime.produceState("", ctx) {
+                                value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                                    runCatching { com.droiddeck.launcher.core.DeviceCard.line(ctx) }
+                                        .onFailure { android.util.Log.w("Setup", "device card failed", it) }.getOrDefault("")
+                                }
+                            }
+                            ActionRow(stringResource(R.string.device_card_title), deviceLine.ifEmpty { stringResource(R.string.common_working) },
+                                stringResource(R.string.device_card_copy), { if (deviceLine.isNotEmpty()) com.droiddeck.launcher.core.copyText(ctx, "MaliBridge device", deviceLine) })
+                            ActionRow(stringResource(R.string.settings_copy_title), stringResource(R.string.settings_copy_hint),
+                                stringResource(R.string.device_card_copy), {
+                                    runCatching { com.droiddeck.launcher.core.SettingsSummary.text(ctx) }
+                                        .onSuccess { com.droiddeck.launcher.core.copyText(ctx, "MaliBridge settings", it) }
+                                        .onFailure { android.util.Log.w("Setup", "settings summary failed", it) }
+                                })
                             ToggleRow(host, "logs", stringResource(R.string.setup_logs), stringResource(R.string.setup_logs_hint), s.logsEnabled) { a.onLogs() }
                             if (DeveloperTools.on) ToggleRow(
                                 host, "enhanced-diagnostics", stringResource(R.string.setup_enhanced_diagnostics),
@@ -637,8 +676,10 @@ internal fun SetupPanel(
                                 enabled = s.logsEnabled,
                             ) { a.onGameDebugLogs() }
                             if (DeveloperTools.on) ToggleRow(host, "vacdiag", stringResource(R.string.setup_vac_diag), stringResource(R.string.setup_vac_diag_hint), s.vacDiagnostics) { a.onVacDiagnostics() }
+                            ToggleRow(host, "diag-screenshots", stringResource(R.string.setup_diag_screenshots), stringResource(R.string.setup_diag_screenshots_hint),
+                                s.diagScreenshots, enabled = s.logsEnabled) { a.onDiagScreenshots() }
                             if (DeveloperTools.on) ToggleRow(host, "agent-commands", stringResource(R.string.setup_agent_commands), null, s.agentCommands) { a.onAgentCommands() }
-                            if (DeveloperTools.on && com.droiddeck.launcher.agent.AgentHost.available) {
+                            if (AgentPet.AVAILABLE && DeveloperTools.on && com.droiddeck.launcher.agent.AgentHost.available) {
                                 val agentContext = androidx.compose.ui.platform.LocalContext.current
                                 ToggleRow(host, "agent-pet", stringResource(R.string.setup_agent_pet), stringResource(R.string.setup_agent_pet_hint), AgentPet.enabled) {
                                     AgentPet.set(agentContext, it)
@@ -652,6 +693,11 @@ internal fun SetupPanel(
                             if (DeveloperTools.on && !s.adreno && com.droiddeck.launcher.session.SessionPrefs.steamGpuCompositingAllowed()) ToggleRow(host, "steam-gpu-drawing", stringResource(R.string.setup_steam_gpu_drawing), stringResource(R.string.setup_steam_gpu_drawing_hint), s.steamGpuDrawing) { a.onSteamGpuDrawing() }
                             ActionRow(stringResource(R.string.setup_latest_logs), stringResource(R.string.drawer_logs_hint), stringResource(R.string.drawer_share_logs), a.onShareLogs,
                                 progress = com.droiddeck.launcher.session.SessionLogShare.progress)
+                            ActionRow(stringResource(R.string.drawer_send_logs), stringResource(R.string.logsend_row_hint), sendLogsButtonText(), a.onSendLogs)
+                            com.droiddeck.launcher.session.LogUpload.lastCode(ctx)?.let { code ->
+                                ActionRow(stringResource(R.string.logsend_last_code, code), null, stringResource(R.string.logsend_copy),
+                                    { com.droiddeck.launcher.session.LogUpload.copy(ctx, code) })
+                            }
                             androidx.compose.material3.HorizontalDivider()
                             Text(stringResource(R.string.setup_log_sessions), fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp))
@@ -1240,6 +1286,43 @@ private fun GradientColorRows() {
     }
 }
 
+/** Send logs' button: "Send", or how long the upload has been running. */
+@Composable
+internal fun sendLogsButtonText(): String =
+    if (com.droiddeck.launcher.session.LogUpload.sendingSince != null)
+        stringResource(R.string.logsend_sending_short, com.droiddeck.launcher.session.LogUpload.sendingSeconds)
+    else stringResource(R.string.logsend_send)
+
+/**
+ * Setup's checks start open on a non-Adreno GPU with the Mali bridge on: the bridge switch and its Safe mode
+ * row live in them, and stay in sight after the app's data was cleared. Closed (as before) everywhere else.
+ */
+internal fun setupChecksOpenAtStart(adreno: Boolean, bridge: Boolean): Boolean = !adreno && bridge
+
+/** Setup's GPU row for a non-Adreno GPU: bridge on = it runs; bridge off on a Mali = a choice, not "unsupported". */
+internal fun setupGpuTitleRes(bridge: Boolean, mali: Boolean): Int = when {
+    bridge -> R.string.setup_gpu_bridge
+    mali -> R.string.setup_gpu_bridge_is_off
+    else -> R.string.setup_gpu_unsupported
+}
+
+internal fun setupGpuDetailRes(bridge: Boolean, mali: Boolean): Int = when {
+    bridge -> R.string.setup_gpu_bridge_detail
+    mali -> R.string.setup_gpu_bridge_is_off_detail
+    else -> R.string.setup_gpu_unsupported_detail
+}
+
+/** Setup > Overview: the app version and the Send logs action, so the version can be read off a screenshot. */
+@Composable
+internal fun SetupAboutGroup(onSendLogs: () -> Unit) {
+    SettingsGroup(stringResource(R.string.setup_about)) {
+        SettingsRow(stringResource(R.string.setup_version), null) {
+            Text(com.droiddeck.launcher.core.appVersionLabel(), fontSize = 14.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        ActionRow(stringResource(R.string.drawer_send_logs), stringResource(R.string.logsend_row_hint), sendLogsButtonText(), onSendLogs)
+    }
+}
+
 @Composable
 private fun CustomColorRows() {
     val ctx = androidx.compose.ui.platform.LocalContext.current.applicationContext
@@ -1341,4 +1424,28 @@ internal fun OnboardingCard(limitBlocks: Boolean = false, onSetUpLimit: () -> Un
             }
         }
     }
+}
+
+/** Keyboard layout, automatic pop-up, default keyboard and the touchscreen quick button; each saves straight to SessionPrefs. */
+@Composable
+private fun KeyboardSettingsRows(host: MenuHost, ctx: android.content.Context) {
+    val prefs = com.droiddeck.launcher.session.SessionPrefs
+    var layout by remember { mutableStateOf(prefs.keyboardLayout(ctx)) }
+    var autoPopup by remember { mutableStateOf(prefs.keyboardAutoPopup(ctx)) }
+    var type by remember { mutableStateOf(prefs.keyboardDefaultType(ctx)) }
+    var touchButton by remember { mutableStateOf(prefs.touchQuickButton(ctx)) }
+    val auto = stringResource(R.string.common_auto)
+    ChoiceRow(host, "keyboard-layout", stringResource(R.string.setup_keyboard_layout), stringResource(R.string.setup_keyboard_layout_hint),
+        listOf(com.droiddeck.launcher.input.KeyLayouts.AUTO to auto) +
+            com.droiddeck.launcher.input.KeyLayouts.IDS.map { it to com.droiddeck.launcher.input.KeyLayouts.NAMES.getValue(it) }, layout) {
+        layout = it; prefs.setKeyboardLayout(ctx, it)
+    }
+    ToggleRow(host, "keyboard-auto-popup", stringResource(R.string.setup_keyboard_auto_popup),
+        stringResource(R.string.setup_keyboard_auto_popup_hint), autoPopup) { autoPopup = it; prefs.setKeyboardAutoPopup(ctx, it) }
+    ChoiceRow(host, "keyboard-default", stringResource(R.string.setup_keyboard_default), stringResource(R.string.setup_keyboard_default_hint),
+        listOf(com.droiddeck.launcher.session.SessionPrefs.KEYBOARD_ANDROID to stringResource(R.string.drawer_android_keyboard), com.droiddeck.launcher.session.SessionPrefs.KEYBOARD_PC to stringResource(R.string.drawer_pc_keyboard)), type) {
+        type = it; prefs.setKeyboardDefaultType(ctx, it)
+    }
+    ToggleRow(host, "touch-quick-button", stringResource(R.string.setup_touch_quick_button),
+        stringResource(R.string.setup_touch_quick_button_hint), touchButton) { touchButton = it; prefs.setTouchQuickButton(ctx, it) }
 }

@@ -2,16 +2,28 @@ package com.droiddeck.launcher.session
 
 enum class SessionLaunchFailure {
     STEAM_ILLEGAL_INSTRUCTION,
-    VULKAN_DEVICE_MISSING;
+    VULKAN_DEVICE_MISSING,
+    /** droiddeck-session found no Mali bridge server (no socket after its wait) and ended the Steam session. */
+    BRIDGE_NOT_USABLE,
+    DESKTOP_RUNTIME_MISMATCH;
 
     companion object {
         private val ANSI = Regex("\u001b\\[[0-?]*[ -/]*[@-~]")
         private val STEAM_EXIT = Regex("== steam exited rc=(\\d+)")
+        private val QT_TOO_OLD = Regex("version [`'\"]Qt_6\\.\\d+'? not found")
+
+        /** The bridge server's own words (vkbridge-server.log) when the GPU driver is older than Vulkan 1.1 (a player log). */
+        private const val DRIVER_TOO_OLD = "GPU driver is too old"
+
+        fun bridgeDriverTooOld(serverLines: Sequence<String>): Boolean =
+            serverLines.any { it.contains("vkbridge-server E") && it.contains(DRIVER_TOO_OLD) }
 
         fun find(lines: Sequence<String>): SessionLaunchFailure? {
             var steamStarted = false
             var illegalInstruction = false
             var missingDevice = false
+            var runtimeMismatch = false
+            var bridgeMissing = false
             lines.forEach { raw ->
                 val line = ANSI.replace(raw, "").trim()
                 when {
@@ -19,7 +31,11 @@ enum class SessionLaunchFailure {
                         steamStarted = false
                         illegalInstruction = false
                         missingDevice = false
+                        runtimeMismatch = false
+                        bridgeMissing = false
                     }
+                    line.startsWith("== vulkan driver: the Steam session cannot start without the Mali bridge") -> bridgeMissing = true
+                    QT_TOO_OLD.containsMatchIn(line) -> runtimeMismatch = true
                     line.startsWith("== STEP ") && line.contains("starting the Steam client") -> {
                         steamStarted = true
                         illegalInstruction = false
@@ -33,7 +49,9 @@ enum class SessionLaunchFailure {
                 }
             }
             return when {
+                runtimeMismatch -> DESKTOP_RUNTIME_MISMATCH
                 illegalInstruction -> STEAM_ILLEGAL_INSTRUCTION
+                bridgeMissing -> BRIDGE_NOT_USABLE
                 missingDevice -> VULKAN_DEVICE_MISSING
                 else -> null
             }

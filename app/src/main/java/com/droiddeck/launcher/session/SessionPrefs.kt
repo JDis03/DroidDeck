@@ -48,7 +48,9 @@ object SessionPrefs {
     fun backActionsOrder(inverted: Boolean): Int =
         if (inverted) BACK_QAM_THEN_MENU else BACK_MENU_THEN_QAM
 
-    private fun prefs(context: Context) = context.getSharedPreferences("session", Context.MODE_PRIVATE)
+    // Read through TolerantPrefs: a value stored with the wrong type falls back instead of throwing.
+    private fun prefs(context: Context): android.content.SharedPreferences =
+        TolerantPrefs(context.getSharedPreferences("session", Context.MODE_PRIVATE))
 
     val orientationOptions = listOf(
         ActivityInfo.SCREEN_ORIENTATION_USER to R.string.setup_launcher_orientation_auto,
@@ -263,6 +265,49 @@ object SessionPrefs {
 
     fun setAndroidTextFieldKeyboard(context: Context, on: Boolean) {
         prefs(context).edit().putBoolean("androidTextFieldKeyboard", on).apply()
+    }
+
+    /** The guest keyboard layout: a [com.droiddeck.launcher.input.KeyLayouts] id or "auto". Default US = the original key path. */
+    fun keyboardLayout(context: Context): String =
+        prefs(context).getString("keyboardLayout", com.droiddeck.launcher.input.KeyLayouts.DEFAULT)
+            ?.takeIf { it == com.droiddeck.launcher.input.KeyLayouts.AUTO || it in com.droiddeck.launcher.input.KeyLayouts.IDS }
+            ?: com.droiddeck.launcher.input.KeyLayouts.DEFAULT
+
+    fun setKeyboardLayout(context: Context, id: String) {
+        require(id == com.droiddeck.launcher.input.KeyLayouts.AUTO || id in com.droiddeck.launcher.input.KeyLayouts.IDS)
+        prefs(context).edit().putString("keyboardLayout", id).apply()
+    }
+
+    /** Open the keyboard by itself when a text field gets focus (today's behaviour = on). */
+    fun keyboardAutoPopup(context: Context): Boolean = prefs(context).getBoolean("keyboardAutoPopup", true)
+
+    fun setKeyboardAutoPopup(context: Context, on: Boolean) {
+        prefs(context).edit().putBoolean("keyboardAutoPopup", on).apply()
+    }
+
+    const val KEYBOARD_ANDROID = "android"
+    const val KEYBOARD_PC = "pc"
+
+    /** Which keyboard the keyboard buttons and the automatic pop-up open (today's behaviour = Android). */
+    fun keyboardDefaultType(context: Context): String =
+        prefs(context).getString("keyboardDefaultType", KEYBOARD_ANDROID)?.takeIf { it == KEYBOARD_PC } ?: KEYBOARD_ANDROID
+
+    fun setKeyboardDefaultType(context: Context, type: String) {
+        prefs(context).edit().putString("keyboardDefaultType", if (type == KEYBOARD_PC) KEYBOARD_PC else KEYBOARD_ANDROID).apply()
+    }
+
+    /** A floating button in the session that switches the touchscreen off and on (off by default). */
+    fun touchQuickButton(context: Context): Boolean = prefs(context).getBoolean("touchQuickButton", false)
+
+    fun setTouchQuickButton(context: Context, on: Boolean) {
+        prefs(context).edit().putBoolean("touchQuickButton", on).apply()
+    }
+
+    /** The touch mode to bring back when the quick button turns the touchscreen on again. */
+    fun touchBeforeOff(context: Context): String = prefs(context).getString("touchBeforeOff", TOUCH_AUTO) ?: TOUCH_AUTO
+
+    fun setTouchBeforeOff(context: Context, mode: String) {
+        prefs(context).edit().putString("touchBeforeOff", mode).apply()
     }
 
     fun soundtracksIngame(context: Context): Boolean = prefs(context).getBoolean("soundtracksIngame", false)
@@ -561,13 +606,32 @@ object SessionPrefs {
         prefs(context).edit().remove("defaultStorageFolder").remove("defaultStorageFolderLabel").apply()
     }
 
+    // Storage page: prefix sharing (a switch, default on). With it on, the guest's droiddeck-pfxlinks keeps one copy of
+    // the files Proton copies into every prefix while games are not running (DD_PFX_LINKS=1); off (=0) makes every prefix real
+    // files again at the next session start (droiddeck-pfxlinks revert-all).
+    fun prefixSharing(context: Context): Boolean = prefs(context).getBoolean("prefixSharing", true)
+
+    fun setPrefixSharing(context: Context, on: Boolean) {
+        prefs(context).edit().putBoolean("prefixSharing", on).apply()
+    }
+
+    fun prefixSharingEnv(on: Boolean): String = "DD_PFX_LINKS=" + if (on) "1" else "0"
+
     fun gameStoresParallel(context: Context): Int = prefs(context).getInt("gameStoresParallel", 1).coerceIn(1, 3)
 
     fun setGameStoresParallel(context: Context, count: Int) {
         prefs(context).edit().putInt("gameStoresParallel", count.coerceIn(1, 3)).apply()
     }
 
-    fun hudEnabled(context: Context): Boolean = prefs(context).getBoolean(hudKey(context), false)
+    /**
+     * One performance-HUD switch for every session mode. Steam Deck-mode sessions used to keep their own key
+     * ("hudDeck"); that value is folded into "hud" the first time either is read or written: on if either was on,
+     * so a HUD a player had turned on is never hidden. A player who has neither key keeps the default (off).
+     */
+    fun hudEnabled(context: Context): Boolean {
+        migrateHudKey(context)
+        return prefs(context).getBoolean(HUD_KEY, false)
+    }
 
     fun hudOnlyDuringGame(context: Context): Boolean =
         prefs(context).getBoolean("hudOnlyDuringGame", false)
@@ -577,7 +641,15 @@ object SessionPrefs {
     }
 
     fun setHudEnabled(context: Context, on: Boolean) {
-        prefs(context).edit().putBoolean(hudKey(context), on).apply()
+        migrateHudKey(context)
+        prefs(context).edit().putBoolean(HUD_KEY, on).apply()
+    }
+
+    private fun migrateHudKey(context: Context) {
+        val p = prefs(context)
+        if (!p.contains(LEGACY_HUD_DECK_KEY)) return
+        val on = p.getBoolean(HUD_KEY, false) || p.getBoolean(LEGACY_HUD_DECK_KEY, false)
+        p.edit().putBoolean(HUD_KEY, on).remove(LEGACY_HUD_DECK_KEY).apply()
     }
 
     fun hudShowFps(context: Context): Boolean = prefs(context).getBoolean("hudFps", true)
@@ -666,10 +738,8 @@ object SessionPrefs {
     val HUD_OPACITY_RANGE = 30..100
     const val HUD_OPACITY_DEFAULT = 70
 
-    private fun hudKey(context: Context) = if (mangoappSession(context)) "hudDeck" else "hud"
-
-    private fun mangoappSession(context: Context) =
-        SessionState.mode == SessionService.MODE_STEAM && mangoapp(context)
+    private const val HUD_KEY = "hud"
+    private const val LEGACY_HUD_DECK_KEY = "hudDeck"
 
     fun lowLatency(context: Context): Boolean = prefs(context).getBoolean("lowLatency", true)
 
@@ -683,10 +753,24 @@ object SessionPrefs {
         prefs(context).edit().putBoolean("evdevMouse", on).apply()
     }
 
+    /** Controller as mouse and keyboard, per game ([game] as the session's focused game key; null = the default). */
+    fun padKbm(context: Context, game: String?): Boolean = prefs(context).getBoolean("padKbm." + (game ?: "default"), false)
+
+    fun setPadKbm(context: Context, game: String?, on: Boolean) {
+        prefs(context).edit().putBoolean("padKbm." + (game ?: "default"), on).apply()
+    }
+
     fun directCursor(context: Context): Boolean = prefs(context).getBoolean("directCursor", false)
 
     fun setDirectCursor(context: Context, on: Boolean) {
         prefs(context).edit().putBoolean("directCursor", on).apply()
+    }
+
+    /** A physical mouse's pointer stays on screen in Steam sessions instead of hiding after a few idle seconds. */
+    fun mouseCursorKeep(context: Context): Boolean = prefs(context).getBoolean("mouseCursorKeep", false)
+
+    fun setMouseCursorKeep(context: Context, on: Boolean) {
+        prefs(context).edit().putBoolean("mouseCursorKeep", on).apply()
     }
 
     fun backHold(context: Context): Boolean = prefs(context).getBoolean("backHold", true)
@@ -925,7 +1009,9 @@ object SessionPrefs {
         val prefs = prefs(context)
         if (!prefs.contains("shaderPrecache")) {
             if (steamConfig(context).exists()) return null
-            prefs.edit().putBoolean("shaderPrecache", true).apply()
+            // MaliBridge: a new Steam install keeps pre-caching off (upstream #2888 turned it on; background shader
+            // downloads/compiles cost CPU, battery and storage on phones, not measured on Mali).
+            prefs.edit().putBoolean("shaderPrecache", false).apply()
         }
         val on = prefs.getBoolean("shaderPrecache", true)
         val applied = shaderPrecacheApplied(context)
@@ -967,9 +1053,28 @@ object SessionPrefs {
         prefs(context).edit().putBoolean("directAudio", on).apply()
     }
 
+    /** LowMemoryNotice: time of the newest low-memory kill of a running session, and of the last one shown (0 = none). */
+    fun lowMemoryNoticePending(context: Context): Long = prefs(context).getLong("lowMemoryNoticePending", 0L)
+
+    fun setLowMemoryNoticePending(context: Context, time: Long) {
+        prefs(context).edit().putLong("lowMemoryNoticePending", time).apply()
+    }
+
+    fun lowMemoryNoticeShown(context: Context): Long = prefs(context).getLong("lowMemoryNoticeShown", 0L)
+
+    fun setLowMemoryNoticeShown(context: Context, time: Long) {
+        prefs(context).edit().putLong("lowMemoryNoticeShown", time).apply()
+    }
+
     fun micEnabled(context: Context): Boolean = prefs(context).getBoolean("mic", false)
 
     fun micAsked(context: Context): Boolean = prefs(context).getBoolean("micAsked", false)
+
+    fun allFilesAsked(context: Context): Boolean = prefs(context).getBoolean("allFilesAsked", false)
+
+    fun setAllFilesAsked(context: Context) {
+        prefs(context).edit().putBoolean("allFilesAsked", true).apply()
+    }
 
     fun bluetoothAsked(context: Context): Boolean = prefs(context).getBoolean("bluetoothAsked", false)
 
@@ -1074,7 +1179,8 @@ object SessionPrefs {
         prefs(context).edit().putBoolean("syncFallback", on).apply()
     }
 
-    fun paceCores(context: Context): Boolean = prefs(context).getBoolean("paceCores", true)
+    /** Upstream #2572 (droiddeck-pace-cores): MaliBridge default off; our droiddeck-cpu-placement already places the game. */
+    fun paceCores(context: Context): Boolean = prefs(context).getBoolean("paceCores", false)
 
     fun setPaceCores(context: Context, on: Boolean) {
         prefs(context).edit().putBoolean("paceCores", on).apply()
@@ -1084,6 +1190,26 @@ object SessionPrefs {
 
     fun setGamescopeRealtime(context: Context, on: Boolean) {
         prefs(context).edit().putBoolean("gamescopeRealtime", on).apply()
+    }
+
+    /* MaliBridge keeps the manual memory controls (Performance: RAM cap, zRAM for Steam, VRAM cap) that upstream's #2853
+     * removed in favour of its automatic memory monitor; FrontEndActivity, DeviceReport and SessionService still use them. */
+    fun ramCapMb(context: Context): Int = prefs(context).getInt("ramCapMb", 0).coerceAtLeast(0)
+
+    fun setRamCapMb(context: Context, mb: Int) {
+        prefs(context).edit().putInt("ramCapMb", mb.coerceAtLeast(0)).apply()
+    }
+
+    fun zramClient(context: Context): Boolean = prefs(context).getBoolean("zramClient", true)
+
+    fun setZramClient(context: Context, on: Boolean) {
+        prefs(context).edit().putBoolean("zramClient", on).apply()
+    }
+
+    fun vramCapMb(context: Context): Int = prefs(context).getInt("vramCapMb", 0).coerceAtLeast(0)
+
+    fun setVramCapMb(context: Context, mb: Int) {
+        prefs(context).edit().putInt("vramCapMb", mb.coerceAtLeast(0)).apply()
     }
 
 
@@ -1109,7 +1235,9 @@ object SessionPrefs {
         prefs(context).edit().putBoolean("prootNoSeccomp", on).apply()
     }
 
-    fun nativeUserland(context: Context): Boolean = prefs(context).getBoolean("nativeUserland", true)
+    // MaliBridge: proot stays the default, as every MaliBridge player has it; upstream 0.7.11 turned native on by
+    // default. The switch stays in Performance (with a note to turn it off again if a game has trouble).
+    fun nativeUserland(context: Context): Boolean = prefs(context).getBoolean("nativeUserland", false)
 
     fun setNativeUserland(context: Context, on: Boolean) {
         prefs(context).edit().putBoolean("nativeUserland", on).apply()
@@ -1174,17 +1302,45 @@ object SessionPrefs {
 
     fun mangoapp(context: Context): Boolean = prefs(context).getBoolean("mangoapp", true)
     fun vsyncThread(context: Context): Boolean = prefs(context).getBoolean("vsyncThread", true)
-    fun renderOnCommit(context: Context): Boolean = prefs(context).getBoolean("renderOnCommit", true)
+    /**
+     * Drawing a game frame the moment it arrives instead of on the screen tick (off by default on
+     * MaliBridge builds): on a G925 tablet it cost Balatro 9 fps (96 instead of 105,
+     * frame time p90 17.0 instead of 14.7 ms) with no shorter time to the screen (present to shown
+     * 11.0 ms either way; Dark Souls III p99 not worse). The hidden pref renderOnCommit=true turns it back on.
+     */
+    fun renderOnCommit(context: Context): Boolean = prefs(context).getBoolean("renderOnCommit", false)
+    /**
+     * Frame limit for the Steam client while it is focused and untouched (SteamMenuIdle; off by default until it is
+     * A/B'd on a device). The hidden pref steamMenuIdleCap=true or the line DD_STEAM_MENU_IDLE_CAP=1 in droiddeck-env
+     * turns it on.
+     */
+    fun steamMenuIdleCap(context: Context): Boolean =
+        prefs(context).getBoolean("steamMenuIdleCap", false) ||
+            envSwitchOn(SessionService.envSwitchFile(context)?.takeIf { it.isFile }?.let { runCatching { it.readText() }.getOrNull() },
+                "DD_STEAM_MENU_IDLE_CAP")
+
+    /** True when text (the droiddeck-env file) has a line KEY=1 / true / on / yes (comments and blanks ignored; the last line wins). */
+    internal fun envSwitchOn(text: String?, key: String): Boolean = text.orEmpty().lineSequence()
+        .map { it.trim() }
+        .filter { it.isNotEmpty() && !it.startsWith("#") && it.startsWith("$key=") }
+        .lastOrNull()?.substringAfter('=')?.trim()?.trim('"', '\'')?.lowercase() in setOf("1", "true", "on", "yes")
     fun setMangoapp(context: Context, on: Boolean) { prefs(context).edit().putBoolean("mangoapp", on).apply() }
 
     fun zinkLazy(context: Context): Boolean = prefs(context).getBoolean("zinkLazy", true)
 
     @JvmStatic
-    fun vkBridge(context: Context): Boolean = prefs(context).getBoolean("vkBridge", com.droiddeck.launcher.core.DeviceSupport.mali())
+    fun vkBridge(context: Context): Boolean = prefs(context).getBoolean("vkBridge", com.droiddeck.launcher.core.DeviceSupport.bridgeDefault())
+
+    /** Hidden, for debugging: keeps the bridge off on a Mali phone too (it is otherwise turned on whatever Setup says). */
+    fun vkBridgeForceOff(context: Context): Boolean = prefs(context).getBoolean("vkBridgeForceOff", false)
 
     fun vkBridgeExplicit(context: Context): Boolean = prefs(context).contains("vkBridge")
 
-    fun venus(context: Context): Boolean = prefs(context).getBoolean("venus", false)
+    /** MaliBridge has no Venus route. An earlier build's saved "Mali (Venus): on" is kept as it is and not used:
+     *  the session runs the bridge and says so once at its start. Null when nothing was saved on. */
+    fun venusLeftoverLine(context: Context): String? = VENUS_LEFTOVER_LINE.takeIf { prefs(context).getBoolean("venus", false) }
+
+    const val VENUS_LEFTOVER_LINE = "Venus route is not part of MaliBridge; the bridge is used"
 
     fun venusExplicit(context: Context): Boolean = prefs(context).contains("venus")
 
@@ -1208,7 +1364,8 @@ object SessionPrefs {
                 prefs(context).edit().putBoolean("steamGpuCompositing", false).apply()
             return false
         }
-        return prefs(context).getBoolean("steamGpuCompositing", true)
+        // MaliBridge: off unless chosen (upstream #2660 made it the default; not measured on Mali). UpstreamSwitches.line logs it.
+        return prefs(context).getBoolean("steamGpuCompositing", false)
     }
 
     fun steamGpuCompositingAllowed(): Boolean =
@@ -1236,9 +1393,6 @@ object SessionPrefs {
         prefs(context).edit().putString("maliFallbackByAuto", route).apply()
     }
 
-    fun setVenus(context: Context, on: Boolean) {
-        prefs(context).edit().putBoolean("venus", on).apply()
-    }
 
     /** Venus off with no choice stored, so that Auto turning it off does not read as the user's own choice. */
     fun clearVenus(context: Context) {
@@ -1255,6 +1409,147 @@ object SessionPrefs {
     fun setBridgeProtonDxvk(context: Context, on: Boolean) {
         prefs(context).edit().putBoolean("bridgeProtonDxvk", on).apply()
     }
+
+    const val STEAM_MENUS_AUTO = "auto"
+    const val STEAM_MENUS_GPU = "gpu"
+    const val STEAM_MENUS_SOFTWARE = "software"
+    private val OLDER_MALI = Regex("Mali-G(31|51|52|57|68|71|72|76|77|78|610)\\b")
+    // Steam's menus on a PowerVR's GPU have locked the GPU up on a Pixel 11 (C-Series CXTP; DroidDeck #570, not ruled out
+    // on our path), so automatic draws them in software there; a choice in Setup still wins.
+    // Not on the Pixel 10's D-Series DXT: there software routes Steam's UI through the runtime's Zink, which draws it grey
+    // on PowerVR (rc4 Mesa), and the GPU path was fine (a Pixel 10 Pro XL, #570's Pixel 10 Pro Fold; the one
+    // phone-wide hang was the bridge's BC probe, not run on PowerVR since test50). A GPU process that keeps failing still
+    // moves the menus to software (droiddeck-session dd_cef_gpu_choice).
+    private val POWERVR = Regex("(?i)PowerVR")
+    private val POWERVR_DXT = Regex("(?i)\\bDXT-")
+
+    fun steamMenus(context: Context): String =
+        prefs(context).getString("steamMenus", STEAM_MENUS_AUTO) ?: STEAM_MENUS_AUTO
+
+    /** Newest Arm driver (r<major>) that keeps Steam's menus in software on [OLDER_MALI]: every black or
+     *  crashing menu report is r38 or older (r38p1 black #3/#15, S10 r38p1 beta #11, r32/r34 never reached). */
+    const val LAST_SOFTWARE_MENUS_DRIVER = 38
+
+    /** The [OLDER_MALI] families whose menus were shown right on the GPU with a driver newer than
+     *  [LAST_SOFTWARE_MENUS_DRIVER], each with the device run that showed it (automatic vs Setup's GPU on
+     *  the same screen, frames on screen at least 2x, every picture right, no GPU-process failure). One row per proof; a family
+     *  without a row (or a driver below its row's) tries the GPU once per (GPU, driver) since 11-24: see
+     *  [steamMenusPlan] and SteamMenusTrial. The automatic GPU result leaves DD_VKBRIDGE_CEF_GPU unset, so the session's
+     *  own guards still apply: under 4 GB of RAM software, and a GPU process that failed in the last two sessions -> software. */
+    private class MenusProof(val minDriver: Int, val proof: String)
+    private val GPU_MENUS_PROOFS: Map<String, MenusProof> = linkedMapOf(
+        // software 4.6 -> GPU 20.1 fps, picture right
+        "Mali-G57" to MenusProof(LAST_SOFTWARE_MENUS_DRIVER + 1, "Galaxy A17, Mali-G57 MC2 r54p1, 11-10"),
+        // Setup's GPU pick: menus 15-40 fps, 0 GPU-process failures, games started from them every session; software on
+        // another r49 G68 4.9-9.4 fps. Only r49 was seen, so the row asks for r49.
+        "Mali-G68" to MenusProof(49, "player Galaxy A34, Mali-G68 MC4 r49p1, 25 sessions 11-08..11-16"),
+    )
+    private val GPU_MENUS_FAMILY = GPU_MENUS_PROOFS.keys.associateWith { Regex(Regex.escape(it) + "\\b") }
+
+    /** The proven families and their proofs (tests, the session log). */
+    fun steamMenusProofs(): Map<String, String> = GPU_MENUS_PROOFS.mapValues { it.value.proof }
+
+    /** The oldest Arm driver (r<major>) a proven family's row takes; null: no row. */
+    fun steamMenusMinDriver(family: String): Int? = GPU_MENUS_PROOFS[family]?.minDriver
+
+    private fun shownFamily(device: String): String? = GPU_MENUS_FAMILY.entries.firstOrNull { it.value.containsMatchIn(device) }?.key
+
+    private fun armDriverMajor(driverVersion: String?): Int? = driverVersion?.substringBefore('.')?.trim()?.toIntOrNull()
+
+    private fun olderMaliGpuShown(device: String, driverVersion: String?): Boolean {
+        val major = armDriverMajor(driverVersion)
+        val row = shownFamily(device)?.let { GPU_MENUS_PROOFS[it] } ?: return false
+        return major != null && major >= row.minDriver
+    }
+
+    /** How Steam's menus are drawn this session: [gpu] true = on the GPU (Setup), false = in software, null = the session's own
+     *  default (GPU); [trial] = an older Mali's GPU menus trial (DD_VKBRIDGE_CEF_TRIAL=1 + MenusTrialWatch); [rule] for the log. */
+    data class MenusPlan(val gpu: Boolean?, val trial: Boolean, val rule: String)
+
+    const val MENUS_TRIAL_RULE = "older Mali without a proof row for this driver: trying the GPU on it (trial %d of %d; a crash or a blank picture moves it to software)"
+    const val MENUS_UNREADABLE_RULE = "older Mali, driver unreadable: software (a trial needs the driver to keep its result)"
+
+    /**
+     * Since 11-24: an older Mali with a proof row and its driver takes the GPU as
+     * before; any other older Mali tries Steam's menus on the GPU once per (GPU, Vulkan driver_version) ([stored] =
+     * [steamMenusTrialState] for SteamMenusTrial.key): 'software' after a crash or a blank picture, 'gpu' after two good trial
+     * sessions, a trial until then. An unreadable driver has no key and keeps software. [driverVersion] is VulkanInfo's
+     * "driver_version" (vkinfo.c: Arm's r49p1 = "49.1.0"). Setup's pick and the PowerVR rule are unchanged.
+     */
+    fun steamMenusPlan(mode: String, device: String, driverVersion: String?, stored: String?): MenusPlan = when {
+        mode == STEAM_MENUS_SOFTWARE -> MenusPlan(false, false, "chosen in Setup")
+        mode == STEAM_MENUS_GPU -> MenusPlan(true, false, "chosen in Setup")
+        OLDER_MALI.containsMatchIn(device) -> olderMaliPlan(device, driverVersion, stored)
+        com.droiddeck.launcher.core.DeviceSupport.POWERVR_PATH && POWERVR.containsMatchIn(device) &&
+            !POWERVR_DXT.containsMatchIn(device) -> MenusPlan(false, false, "PowerVR other than the Pixel 10's")
+        else -> MenusPlan(null, false, "the session's default")
+    }
+
+    private fun olderMaliPlan(device: String, driverVersion: String?, stored: String?): MenusPlan {
+        if (olderMaliGpuShown(device, driverVersion)) return shownFamily(device)!!.let {
+            MenusPlan(null, false, "$it on driver r${GPU_MENUS_PROOFS.getValue(it).minDriver}+, shown on a device (${GPU_MENUS_PROOFS.getValue(it).proof})")
+        }
+        if (SteamMenusTrial.key(device, driverVersion) == null) return MenusPlan(false, false, MENUS_UNREADABLE_RULE)
+        val s = SteamMenusTrial.parse(stored)
+        return when (s.kind) {
+            SteamMenusTrial.Kind.GPU -> MenusPlan(null, false, "older Mali, this driver passed the GPU menus trial (${s.date})")
+            SteamMenusTrial.Kind.SOFTWARE -> MenusPlan(false, false, "older Mali, this driver failed the GPU menus trial: ${s.reason} (${s.date})")
+            else -> MenusPlan(null, true, String.format(java.util.Locale.ROOT, MENUS_TRIAL_RULE, s.passes + 1, SteamMenusTrial.PASSES_NEEDED))
+        }
+    }
+
+    /** true: Steam's menus on the GPU, false: in software, null: the session's own default (GPU); see [steamMenusPlan]. */
+    fun steamMenusOnGpu(mode: String, device: String, driverVersion: String? = null, stored: String? = null): Boolean? =
+        steamMenusPlan(mode, device, driverVersion, stored).gpu
+
+    /** Which rule decided [steamMenusOnGpu], for the session log. */
+    fun steamMenusRule(mode: String, device: String, driverVersion: String?, stored: String? = null): String =
+        steamMenusPlan(mode, device, driverVersion, stored).rule
+
+    /** The stored GPU menus trial result for a SteamMenusTrial.key ("trial|n", "gpu|date", "software|reason|date"), or null. */
+    fun steamMenusTrialState(context: Context, key: String): String? = prefs(context).getString("steamMenusTrial:$key", null)
+
+    fun setSteamMenusTrialState(context: Context, key: String, value: String) {
+        prefs(context).edit().putString("steamMenusTrial:$key", value).apply()
+    }
+
+    fun setSteamMenus(context: Context, mode: String) {
+        prefs(context).edit().putString("steamMenus", mode).apply()
+    }
+
+    const val BRIDGE_COMPOSITE_AUTO = "auto"
+    const val BRIDGE_COMPOSITE_UI = "ui"
+    const val BRIDGE_COMPOSITE_ALWAYS = "always"
+    const val BRIDGE_COMPOSITE_OFF = "off"
+    private val CSF_MALI = Regex("Mali-G(310|510|610|615|620|710|715|720|725|925)\\b|Mali-G1\\b|Mali-G1-|Immortalis")
+
+    fun bridgeComposite(context: Context): String =
+        prefs(context).getString("bridgeComposite", BRIDGE_COMPOSITE_AUTO) ?: BRIDGE_COMPOSITE_AUTO
+
+    fun setBridgeComposite(context: Context, mode: String) {
+        prefs(context).edit().putString("bridgeComposite", mode).apply()
+    }
+
+    /** gamescope's composite-every-frame on the bridge (droiddeck-session's DD_VKBRIDGE_COMPOSITE):
+     *  automatic is off on CSF Malis, whose Steam menus draw steadily without it, and menus-only elsewhere. */
+    fun bridgeCompositeFor(mode: String, device: String): String = when (mode) {
+        BRIDGE_COMPOSITE_UI, BRIDGE_COMPOSITE_ALWAYS, BRIDGE_COMPOSITE_OFF -> mode
+        else -> if (CSF_MALI.containsMatchIn(device)) BRIDGE_COMPOSITE_OFF else BRIDGE_COMPOSITE_UI
+    }
+
+    /** Steam's web helper on the bridge: null keeps Steam's stock layout (ANGLE on OpenGL through zink) on every GPU.
+     *  ANGLE's Vulkan backend with Chromium's Vulkan compositing (droiddeck-session's DD_VKBRIDGE_CEF_ANGLE=vulkan) measured
+     *  84 vs 56 fps on an S10+ menu on 11-17, but on 11-25 (test89 v3.5, a Mali-G720 tablet, same Big Picture kit) the Steam UI ran
+     *  at ~12.7 fps with it vs ~60 stock, so it is not a default anywhere; a Mali-G78 also flickered with it (DroidDeck #2506).
+     *  A player's DD_VKBRIDGE_CEF_ANGLE in droiddeck-env still turns it on. */
+    @Suppress("UNUSED_PARAMETER")
+    fun steamCefAngleFor(device: String): String? = null
+
+    private val G76 = Regex("Mali-G76\\b", RegexOption.IGNORE_CASE)
+
+    /** DROIDDECK_GAMESCOPE_PASSTHROUGH (droiddeck-session): gamescope's single-layer pass-through under the bridge's menu
+     *  composite, ruled out on the Mali-G76 only (its menu flicker is where the composite rule came from). */
+    fun gamescopePassthroughAllowed(device: String): Boolean = !G76.containsMatchIn(device)
 
     @JvmStatic
     fun vkBridgeSafe(context: Context): Boolean = prefs(context).getBoolean("vkBridgeSafe", true)
@@ -1413,6 +1708,14 @@ object SessionPrefs {
         prefs(context).edit().putBoolean("storageDiagnostics", on).apply()
     }
 
+    /** Game screenshots in the logs (DIAG-EVERYTHING R3, every build): on unless turned off in Setup > Diagnostics. */
+    fun diagScreenshots(context: Context): Boolean =
+        com.droiddeck.launcher.core.DiagDefaults.on && prefs(context).getBoolean("diag_screenshots", true)
+
+    fun setDiagScreenshots(context: Context, on: Boolean) {
+        prefs(context).edit().putBoolean("diag_screenshots", on).apply()
+    }
+
     fun vacDiagnostics(context: Context): Boolean =
         prefs(context).getBoolean("vac_diagnostics", false)
 
@@ -1489,7 +1792,7 @@ object SessionPrefs {
 
     fun fexPreset(context: Context): String = prefs(context).getString("fexPreset", DEFAULT_FEX_PRESET) ?: DEFAULT_FEX_PRESET
 
-    private const val DEFAULT_FEX_PRESET = "PERFORMANCE_TSO"
+    const val DEFAULT_FEX_PRESET = "PERFORMANCE_TSO"
 
     fun forceSsbs(context: Context): Boolean = prefs(context).getBoolean("forceSsbs", false)
 
@@ -1805,7 +2108,8 @@ object SessionPrefs {
         prefs(context).edit().putBoolean(hdrKey(mode), on).apply()
     }
 
-    fun zeroCopy(context: Context, mode: String): Boolean = prefs(context).getBoolean("zeroCopy.$mode", true)
+    /** Upstream #2905's forced zero-copy presentation: MaliBridge default off (the compositor's automatic zero-copy is unchanged). */
+    fun zeroCopy(context: Context, mode: String): Boolean = prefs(context).getBoolean("zeroCopy.$mode", false)
 
     fun setZeroCopy(context: Context, mode: String, on: Boolean) {
         prefs(context).edit().putBoolean("zeroCopy.$mode", on).apply()
@@ -1816,11 +2120,24 @@ object SessionPrefs {
     const val FPS_LIMIT_OFF = 15
     const val FPS_LIMIT_MAX = 165
 
+    /** The chips beside the slider; they store what the slider stores at the same stop. */
+    val FPS_LIMIT_PRESETS = listOf(30, 60)
+
+    /** The stored cap for a slider stop: 0 (no limit) at Off. */
+    fun fpsLimitFromSlider(stop: Int): Int = if (stop <= FPS_LIMIT_OFF) 0 else stop
+
+    /**
+     * Buffers go back to the game as soon as they are replaced instead of once per refresh;
+     * Steam's Frame Limit in the Quick Access menu caps Steam games, and the drawer's limit caps games
+     * launched without Steam. Mirroring still follows the glasses' refresh rate.
+     */
     const val PIP_FPS = 30
 
-    fun compositorFpsLimit(mirrorRefreshLimit: Int, sessionLimit: Int = 0, pip: Boolean = false, hostCap: Int = 0): Int {
+    fun compositorFpsLimit(mirrorRefreshLimit: Int, sessionLimit: Int = 0, pip: Boolean = false, hostCap: Int = 0, menuIdle: Boolean = false): Int {
         val limit = listOf(mirrorRefreshLimit, sessionLimit, hostCap).filter { it > 0 }.minOrNull() ?: FPS_UNPACED
-        return if (pip && mirrorRefreshLimit <= 0 && (limit <= 0 || limit > PIP_FPS)) PIP_FPS else limit
+        val shown = if (pip && mirrorRefreshLimit <= 0 && (limit <= 0 || limit > PIP_FPS)) PIP_FPS else limit
+        // The Steam client left alone (SteamMenuIdle): only a limit above it is lowered, and never the glasses' rate.
+        return if (menuIdle && mirrorRefreshLimit <= 0 && (shown <= 0 || shown > SteamMenuIdle.FPS)) SteamMenuIdle.FPS else shown
     }
 
     /** The per-app rate Android holds this window to (Game Mode's FPS override), or 0 when the panel's rate applies. */
@@ -1848,7 +2165,7 @@ object SessionPrefs {
 
     fun upscalerHasSharpness(mode: Int): Boolean = canonicalUpscaler(mode) in 3..8
 
-    fun upscaler(context: Context): Int = canonicalUpscaler(prefs(context).getInt("upscaler", 2))
+    fun upscaler(context: Context): Int = canonicalUpscaler(prefs(context).getInt("upscaler", 0)) // MaliBridge keeps Linear as the default (upstream #2760: Nearest)
 
     fun setUpscaler(context: Context, mode: Int) {
         prefs(context).edit().putInt("upscaler", canonicalUpscaler(mode)).apply()

@@ -667,6 +667,14 @@ static int take_free_slot(struct layer *l, int w, int h, uint32_t fmt, int *wait
 
 int sc_layer_available(void) { return load_api() == 0; }
 
+int sc_layer_ahb_fds(const AHardwareBuffer *ahb, int *fds, int max) {
+    if (!ahb || load_api() != 0) return 0;
+    const struct droiddeck_native_handle *h = api.getNativeHandle(ahb);
+    int n = 0;
+    for (int i = 0; h && i < h->numFds && n < max; i++) fds[n++] = h->data[i];
+    return n;
+}
+
 int sc_layer_queues(void) { return load_api() == 0 && api.setEnableBackPressure != NULL; }
 
 void sc_layer_probe_dmabuf_fd(int fd) {

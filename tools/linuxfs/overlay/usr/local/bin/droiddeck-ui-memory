@@ -1,0 +1,438 @@
+#!/usr/bin/python3
+"""Gives memory back from Steam's own UI while a game has focus (docs: none yet; switch DD_STEAM_UI_MEMORY).
+
+On an 8 GB phone the game, the bridge and Android leave little room, and the Steam client plus its web helper
+(CEF/Chromium: renderers, GPU process) keep hundreds of MB that nobody looks at while the game runs. Chromium only
+frees its caches when it is told to, and Steam's window never looks hidden to it. This helper tells it:
+the DevTools `Memory.simulatePressureNotification` (critical) reaches every Chromium process (V8 GC in the
+renderers, Blink image caches, Skia GPU caches in the GPU process). Nothing is frozen, hidden or stopped, so the
+Steam overlay and the return to Steam work exactly as before; only the caches are rebuilt on the first redraw.
+
+Modes (BL_STEAM_UI_MEMORY, set by the app from DD_STEAM_UI_MEMORY or its pref):
+    off      the app does not start this helper
+    measure  log what the Steam stack holds (per role) 15 s into a game and when focus comes back; no DevTools call
+    on       measure, plus the pressure notification, only while the phone is low on memory by the bridge's line (MemAvailable
+             under an eighth of RAM, low until it is over a sixth again; again every 2 min while it stays low); a phone
+             with room only measures
+
+Started by droiddeck-session next to droiddeck-agent in Steam sessions, reads the agent's focus.json, and talks to
+the client's DevTools port the way the agent does (it loads the agent's WebSocket code, it does not copy it).
+Every log line starts with "== ui-memory:".
+"""
+
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import sys
+import time
+import urllib.request
+from pathlib import Path
+
+STEAM_CLIENT_APP = 769
+MODES = ("off", "measure", "on")
+DELAY_S = 15               # a game must hold focus this long before anything is done (its loading spike passes)
+FAST_DELAY_S = 5           # ... or this long when the phone is already short of memory
+SHORT_AVAILABLE_MB = 1000
+REPEAT_S = 120             # between two trims, also across focus changes (overlay toggling)
+LOW_ENTER_DIV = 8           # low memory = MemAvailable under MemTotal / 8 (the bridge's vkb_mem_low line) ...
+LOW_LEAVE_DIV = 6           # ... until it is over MemTotal / 6 again
+MEASURE_EVERY_S = 300
+RETURN_EVERY_S = 60        # overlay toggling must not flood the log
+SETTLE_S = 4               # between the notification and the second reading
+BACKOFF_START_S = 60
+BACKOFF_MAX_S = 600
+CDP_TIMEOUT_S = 5
+CDP_TARGETS_TRIED = 3
+TICK_S = 1.0
+ROLES = ("client", "web helper", "zygote", "gpu process", "renderer", "utility", "other helper")
+
+
+def log(message):
+    print("== ui-memory: " + message, flush=True)
+
+
+def parse_mode(text):
+    value = (text or "").strip().strip("\"'").lower()
+    return value if value in MODES else None
+
+
+def game_focused(snapshot):
+    """A game, not the Steam client, has focus. Unknown focus is not a game (nothing is done)."""
+    if not isinstance(snapshot, dict):
+        return None
+    app = snapshot.get("focusedApp")
+    if isinstance(app, bool) or not isinstance(app, int) or app in (0, STEAM_CLIENT_APP):
+        return None
+    return app
+
+
+def parse_status(text):
+    """RssAnon + RssShmem and VmSwap of /proc/<pid>/status, in kB; a missing field is 0."""
+    def field(name):
+        found = re.search(r"(?m)^%s:\s+(\d+) kB" % name, text)
+        return int(found.group(1)) if found else 0
+    return {"resident_kb": field("RssAnon") + field("RssShmem"), "swap_kb": field("VmSwap")}
+
+
+def parse_meminfo(text):
+    def field(name):
+        found = re.search(r"(?m)^%s:\s+(\d+) kB" % name, text)
+        return int(found.group(1)) // 1024 if found else None
+    return {"total_mb": field("MemTotal"), "available_mb": field("MemAvailable"), "swap_total_mb": field("SwapTotal"), "swap_free_mb": field("SwapFree")}
+
+
+def classify(comm, args):
+    """The role of a process in Steam's stack, or None when it is not part of it."""
+    name = os.path.basename(args[0]) if args else comm
+    if comm == "steam" or name == "steam":
+        return "client"
+    if comm == "steamwebhelper" or name == "steamwebhelper":
+        kind = next((a.split("=", 1)[1] for a in args[1:] if a.startswith("--type=")), "")
+        return {"": "web helper", "gpu-process": "gpu process", "renderer": "renderer", "utility": "utility"}.get(kind, "other helper")
+    return None
+
+
+def ppid_of(status_text):
+    found = re.search(r"(?m)^PPid:\s+(\d+)", status_text)
+    return int(found.group(1)) if found else 0
+
+
+BRIDGE_VULKAN = "libvulkan_droidbridge.so"
+
+
+def maps_bridge(base):
+    """Whether the process maps the bridge's Vulkan library (Chromium's GPU process does; its renderers do not)."""
+    try:
+        with open(base / "maps", "rb") as f:
+            return any(BRIDGE_VULKAN.encode() in line for line in f)
+    except OSError:
+        return False
+
+
+def zygote_role(pid, procs):
+    """A '--type=zygote' process: the web helper's child is a zygote; a zygote's child is the GPU process when it maps
+    the bridge's Vulkan library, else a renderer (they keep the zygote's arguments). None: not decidable here."""
+    me = procs[pid]
+    parent = procs.get(me["ppid"])
+    if parent is None:
+        return None
+    if parent["role"] == "web helper":
+        return "zygote"
+    if "--type=zygote" in parent["args"]:
+        return "gpu process" if maps_bridge(me["base"]) else "renderer"
+    return None
+
+
+def sample(proc=Path("/proc")):
+    """{role: {"n", "resident_kb", "swap_kb"}} for the Steam stack, read from proc. Never raises."""
+    roles = {}
+    try:
+        entries = [e for e in os.listdir(proc) if e.isdigit()]
+    except OSError:
+        return roles
+    procs = {}
+    for entry in entries:
+        base = Path(proc) / entry
+        try:
+            comm = (base / "comm").read_text().strip()
+            if not comm.startswith("steam"):
+                continue
+            args = (base / "cmdline").read_bytes().decode(errors="replace").split("\0")
+            args = [a for a in args if a]
+            role = classify(comm, args)
+            if role is None:
+                continue
+            text = (base / "status").read_text()
+            status = parse_status(text)
+        except (OSError, ValueError):
+            continue
+        procs[int(entry)] = {"base": base, "args": args, "role": role, "ppid": ppid_of(text), "status": status}
+    for pid, p in procs.items():
+        if "--type=zygote" in p["args"]:
+            p["role"] = zygote_role(pid, procs) or p["role"]
+    for p in procs.values():
+        slot = roles.setdefault(p["role"], {"n": 0, "resident_kb": 0, "swap_kb": 0})
+        slot["n"] += 1
+        slot["resident_kb"] += p["status"]["resident_kb"]
+        slot["swap_kb"] += p["status"]["swap_kb"]
+    return roles
+
+
+def total_mb(roles):
+    return sum(r["resident_kb"] for r in roles.values()) // 1024
+
+
+def swapped_mb(roles):
+    return sum(r["swap_kb"] for r in roles.values()) // 1024
+
+
+def describe(roles):
+    if not roles:
+        return "no Steam process found"
+    parts = []
+    for role in ROLES:
+        r = roles.get(role)
+        if r:
+            parts.append("%s%s %d%s" % (role, " x%d" % r["n"] if r["n"] > 1 else "", r["resident_kb"] // 1024,
+                                        " (swapped %d)" % (r["swap_kb"] // 1024) if r["swap_kb"] >= 1024 else ""))
+    return "%s = %d MB in memory, %d MB swapped" % (", ".join(parts), total_mb(roles), swapped_mb(roles))
+
+
+def describe_memory(mem):
+    if not mem or mem.get("available_mb") is None:
+        return "available ?"
+    swap = ""
+    if mem.get("swap_total_mb"):
+        swap = ", swap %d/%d MB" % (mem["swap_total_mb"] - (mem["swap_free_mb"] or 0), mem["swap_total_mb"])
+    return "available %d MB%s" % (mem["available_mb"], swap)
+
+
+class Plan:
+    """What to do now, from the focus, the memory and the clock; no I/O."""
+
+    def __init__(self):
+        self.since = None
+        self.was_game = False
+        self.done_this_focus = False
+        self.last_trim = None
+        self.last_measure = None
+        self.last_return = None
+        self.total_mb = None   # MemTotal, set by the Helper; unknown = never low
+        self.low = False
+
+    def _low(self, available_mb):
+        """The bridge's low-memory line with its hysteresis (server_memory.c vkb_mem_low)."""
+        if not self.total_mb or available_mb is None:
+            self.low = False
+        elif not self.low and available_mb < self.total_mb / LOW_ENTER_DIV:
+            self.low = True
+        elif self.low and available_mb > self.total_mb / LOW_LEAVE_DIV:
+            self.low = False
+        return self.low
+
+    def step(self, now, game, available_mb, mode):
+        if mode == "off":
+            return None
+        if not game:
+            came_back = self.was_game
+            self.since, self.was_game, self.done_this_focus = None, False, False
+            if came_back and (self.last_return is None or now - self.last_return >= RETURN_EVERY_S):
+                self.last_return = now
+                return "return"
+            return None
+        if self.since is None or game != self.was_game:
+            self.since = now
+        self.was_game = game
+        low = available_mb is not None and available_mb < SHORT_AVAILABLE_MB
+        if now - self.since < (FAST_DELAY_S if low else DELAY_S):
+            return None
+        if mode == "on" and self._may_trim(now, available_mb):
+            return "trim"
+        if mode == "on" and self.low and not self.done_this_focus and self.last_trim is not None and now - self.last_trim < REPEAT_S:
+            return None  # the first trim of this focus waits for the rate limit
+        if not self.done_this_focus:
+            if self.last_measure is None or now - self.last_measure >= RETURN_EVERY_S:
+                return "measure"
+            return None
+        if self.last_measure is not None and now - self.last_measure >= MEASURE_EVERY_S:
+            return "measure"
+        return None
+
+    def _may_trim(self, now, available_mb):
+        if not self._low(available_mb):
+            return False  # a phone with room: nothing is asked of Chromium
+        return self.last_trim is None or now - self.last_trim >= REPEAT_S
+
+    def did(self, action, now):
+        if action == "trim":
+            self.last_trim = now
+            self.done_this_focus = True
+        if action in ("trim", "measure"):
+            self.last_measure = now
+            self.done_this_focus = True
+
+
+class Backoff:
+    """After a failed trim: 60 s, 120 s, ... up to 10 min; a success resets it."""
+
+    def __init__(self):
+        self.until = 0.0
+        self.step = BACKOFF_START_S
+
+    def failed(self, now):
+        self.until = now + self.step
+        self.step = min(self.step * 2, BACKOFF_MAX_S)
+
+    def ok(self):
+        self.until, self.step = 0.0, BACKOFF_START_S
+
+    def blocked(self, now):
+        return now < self.until
+
+
+def load_agent(directory=None):
+    path = Path(directory or os.path.dirname(os.path.abspath(__file__))) / "droiddeck-agent"
+    loader = importlib.machinery.SourceFileLoader("droiddeck_agent_for_ui_memory", str(path))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+def devtools_targets(agent, agent_dir):
+    """Where to send the notification, in order: the browser target (all processes), then page targets."""
+    port = agent.cdp_port(agent_dir)
+    found = []
+    base = "http://127.0.0.1:%d" % port
+    for path, label in (("/json/version", "browser"), ("/json", "page")):
+        try:
+            with urllib.request.urlopen(base + path, timeout=CDP_TIMEOUT_S) as r:
+                data = json.loads(r.read(agent.RESPONSE_CAP).decode())
+        except (OSError, ValueError):
+            continue
+        for item in data if isinstance(data, list) else [data]:
+            if isinstance(item, dict) and item.get("webSocketDebuggerUrl") and item.get("type", "browser") in ("browser", "page"):
+                found.append((label if label == "browser" else "page '%s'" % (item.get("title") or item.get("url") or "?")[:40],
+                              item["webSocketDebuggerUrl"]))
+    return found
+
+
+def send_pressure(agent, url, level="critical", timeout=CDP_TIMEOUT_S):
+    """One Memory.simulatePressureNotification on one DevTools target. Returns None on success, else the reason."""
+    try:
+        ws = agent.WebSocket(url, timeout)
+    except (OSError, agent.AgentError) as e:
+        return "connect: %s" % e
+    try:
+        ws.send(json.dumps({"id": 1, "method": "Memory.simulatePressureNotification", "params": {"level": level}}))
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            message = json.loads(ws.recv())
+            if message.get("id") != 1:
+                continue
+            if "error" in message:
+                return "refused: %s" % (message["error"].get("message") or message["error"])
+            return None
+        return "no answer in %ds" % timeout
+    except (OSError, ValueError, agent.AgentError) as e:
+        return "%s: %s" % (type(e).__name__, e)
+    finally:
+        ws.close()
+
+
+def trim(agent, agent_dir):
+    """Returns (target label or None, reasons of the targets that did not take it)."""
+    reasons = []
+    try:
+        targets = devtools_targets(agent, agent_dir)
+    except agent.AgentError as e:
+        return None, [str(e)]
+    if not targets:
+        return None, ["no DevTools target"]
+    for label, url in targets[:CDP_TARGETS_TRIED]:
+        why = send_pressure(agent, url)
+        if why is None:
+            return label, reasons
+        reasons.append("%s %s" % (label, why))
+    return None, reasons
+
+
+class Helper:
+    def __init__(self, mode, agent_dir, read_focus, read_memory, read_stack, do_trim, clock=time.monotonic, sleep=time.sleep, out=log):
+        self.mode, self.agent_dir = mode, agent_dir
+        self.read_focus, self.read_memory, self.read_stack, self.do_trim = read_focus, read_memory, read_stack, do_trim
+        self.clock, self.sleep, self.out = clock, sleep, out
+        self.plan, self.backoff = Plan(), Backoff()
+        self.last_app = None
+
+    def tick(self):
+        now = self.clock()
+        app = game_focused(self.read_focus())
+        mem = self.read_memory()
+        available = mem.get("available_mb") if mem else None
+        self.plan.total_mb = mem.get("total_mb") if mem else None
+        action = self.plan.step(now, app, available, self.mode)
+        if action is None:
+            return None
+        if action == "return":
+            self.out("focus is back on Steam: %s | %s" % (describe(self.read_stack()), describe_memory(mem)))
+            return action
+        if action == "measure":
+            self.out("game %s has had focus: %s | %s" % (app, describe(self.read_stack()), describe_memory(mem)))
+            self.plan.did("measure", now)
+            return action
+        if self.backoff.blocked(now):
+            return None
+        before_stack = self.read_stack()
+        label, reasons = self.do_trim()
+        if label is None:
+            self.backoff.failed(now)
+            self.plan.did("trim", now)
+            self.out("game %s has had focus: the pressure notification was not taken (%s); retry no sooner than %d s | %s | %s"
+                     % (app, "; ".join(reasons) or "?", max(REPEAT_S, self.backoff.until - now), describe(before_stack), describe_memory(mem)))
+            return "failed"
+        self.backoff.ok()
+        self.sleep(SETTLE_S)
+        after_stack, after_mem = self.read_stack(), self.read_memory()
+        self.plan.did("trim", self.clock())
+        a0, a1 = mem.get("available_mb") if mem else None, after_mem.get("available_mb") if after_mem else None
+        self.out("game %s has had focus: pressure notification taken by the %s target; Steam stack %d -> %d MB in memory (%+d), swapped %d -> %d MB; "
+                 "available %s -> %s MB%s | before: %s | after: %s"
+                 % (app, label, total_mb(before_stack), total_mb(after_stack), total_mb(after_stack) - total_mb(before_stack),
+                    swapped_mb(before_stack), swapped_mb(after_stack), a0 if a0 is not None else "?", a1 if a1 is not None else "?",
+                    " (%+d)" % (a1 - a0) if a0 is not None and a1 is not None else "", describe(before_stack), describe(after_stack)))
+        return "trim"
+
+    def run(self):
+        while True:
+            try:
+                self.tick()
+            except Exception as e:  # a helper must never end the session's other work
+                self.out("tick failed: %s: %s" % (type(e).__name__, e))
+            self.sleep(TICK_S)
+
+
+def read_memory(path="/proc/meminfo"):
+    try:
+        return parse_meminfo(Path(path).read_text())
+    except OSError:
+        return {}
+
+
+def focus_reader(path):
+    state = {"mtime": None, "value": None}
+
+    def read():
+        try:
+            mtime = os.stat(path).st_mtime_ns
+            if mtime != state["mtime"]:
+                state["value"] = json.loads(Path(path).read_text())
+                state["mtime"] = mtime
+        except (OSError, ValueError):
+            pass
+        return state["value"]
+    return read
+
+
+def main(argv):
+    mode = parse_mode(os.environ.get("DD_STEAM_UI_MEMORY"))
+    base = os.environ.get("DD_LAUNCH_DIR")
+    if mode in (None, "off") or not base:
+        return 0
+    agent_dir = Path(base) / "agent"
+    try:
+        os.nice(10)
+    except OSError:
+        pass
+    agent = load_agent()
+    log("mode %s (a game must hold focus %d s; a trim only while memory is low: available under 1/%d of RAM until over 1/%d; "
+        "again after %d s)" % (mode, DELAY_S, LOW_ENTER_DIV, LOW_LEAVE_DIV, REPEAT_S))
+    Helper(mode, agent_dir, focus_reader(agent_dir / "focus.json"), read_memory, sample,
+           lambda: trim(agent, agent_dir)).run()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

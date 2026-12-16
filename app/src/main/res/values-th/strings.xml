@@ -210,6 +210,7 @@
     <string name="session_end_steam_download">ดาวน์โหลดไคลเอนต์ Steam ไม่ได้ เครือข่ายหรือ VPN ของคุณอาจบล็อกเซิร์ฟเวอร์ของ Steam ตรวจสอบการเชื่อมต่อแล้วลองอีกครั้ง</string>
     <string name="session_end_steam_setup">ตั้งค่าไคลเอนต์ Steam ไม่ได้ ตรวจสอบการเชื่อมต่อและพื้นที่ว่าง แล้วลองอีกครั้ง</string>
     <string name="session_end_fex_missing">%1$s สร้างมาสำหรับพีซี x86 และรันผ่าน FEX ซึ่งยังไม่ได้ติดตั้ง เริ่ม Steam สักครั้งขณะลงชื่อเข้าใช้และให้ดาวน์โหลด FEX และ Steam Linux Runtime จากนั้นเริ่มโปรแกรมนี้อีกครั้ง</string>
+    <string name="session_end_re5_tool">Resident Evil 5 ต้องใช้ DroidDeck-Proton 11-11.10 จึงจะเริ่มได้ เลือกให้เกมนี้ใน Steam (คุณสมบัติ &gt; ความเข้ากันได้) หรือติดตั้งจากรายการ Proton</string>
     <string name="add_app_flatpak_hint">รหัสแอป Flathub หรือหน้า Flathub ของมัน จะตั้งค่า Flatpak ก่อนหากยังไม่ได้ตั้งค่า</string>
     <string name="add_app_file">ไฟล์</string>
     <string name="add_app_no_file">ยังไม่เลือกไฟล์</string>
@@ -1424,6 +1425,15 @@
     <string name="load_desktop_detail">กำลังเตรียมเดสก์ท็อป</string>
     <string name="load_opening">กำลังเปิด</string>
     <string name="load_opening_detail">กำลังรอเฟรมแรก</string>
+    <string name="ff_stalled">ผ่านไป %1$d วินาทีแล้วยังไม่มีภาพ %2$s ถ้ายังเป็นแบบนี้ ให้ยกเลิกแล้วแตะ Send logs to MaliBridge</string>
+    <string name="ff_gpu_call">%1$s ค้างอยู่ในไดรเวอร์ GPU ของอุปกรณ์ (%2$s, %3$d วินาที)</string>
+    <string name="ff_gpu_wait">%1$s กำลังรอ GPU ของอุปกรณ์ (%2$s, %3$d วินาที)</string>
+    <string name="ff_gamescope">gamescope ซึ่งแสดง Steam บนหน้าจอ ไม่ได้ทำงานอยู่</string>
+    <string name="ff_xwayland">Xwayland ซึ่งเป็นจอแสดงผลที่ Steam วาดลงไป ยังไม่เริ่มทำงาน</string>
+    <string name="ff_screen_refused">เฟรมของ Steam มาถึงแล้ว แต่ไดรเวอร์ GPU ของอุปกรณ์ไม่ยอมแสดง</string>
+    <string name="ff_steam_process">ตัว Steam เองยังไม่เริ่มทำงาน</string>
+    <string name="ff_steam_ui">Steam ทำงานอยู่ แต่ส่วนติดต่อ (steamwebhelper) ยังไม่เริ่มทำงาน</string>
+    <string name="ff_steam_window">Steam ทำงานอยู่ แต่ยังไม่ได้วาดหน้าต่าง</string>
     <string name="load_starting_steam">กำลังเริ่ม Steam</string>
     <string name="load_ended">เซสชันสิ้นสุดแล้ว</string>
     <string name="load_step">ขั้นตอนที่ %1$d จาก %2$d</string>
@@ -1470,7 +1480,8 @@
     <string name="proton_queued">รอดำเนินการจากคำขอก่อนหน้า</string>
     <string name="proton_not_installed">ยังไม่ติดตั้ง</string>
     <string name="proton_update_available">มีอัปเดต → %1$s</string>
-    <string name="proton_remove_older">ลบรุ่นเก่าของ %1$s</string>
+    <string name="proton_needed_for">จำเป็นสำหรับ %1$s → %2$s</string>
+    <string name="proton_remove_older">ลบ %1$s รุ่นเก่า</string>
     <string name="proton_remove_older_body">ลบ %1$s เกมที่ตั้งไว้ให้ใช้รุ่นเหล่านี้ต้องเปลี่ยนไปใช้ Proton อื่น</string>
     <string name="proton_remove_body">เกมที่ตั้งไว้ให้ใช้รุ่นนี้ต้องเปลี่ยนไปใช้ Proton อื่น</string>
     <string name="proton_install_now">ติดตั้งตอนนี้</string>
@@ -2372,11 +2383,9 @@
     <string name="drivers_mali_bridge_auto">ยังไม่มีไดรเวอร์โอเพนซอร์สที่รองรับ Mali รุ่นนี้: จึงเปิดใช้บริดจ์ Mali</string>
     <string name="upd_block_non_adreno_test">นี่คือบิลด์ทดสอบสำหรับเครื่องที่ไม่ใช่ Snapdragon: บิลด์ทางการที่นี่ทำงานได้เฉพาะบน Adreno จึงไม่ติดตั้งทับบิลด์นี้ บิลด์ทดสอบใหม่มีอยู่ที่ github.com/The412Banner/droiddeck-nonadreno-drivers</string>
     <string name="session_killed_for_memory">เซสชันล่าสุดจบลงเพราะ Android ปิด DroidDeck เพื่อคืนหน่วยความจำ ไม่ใช่เพราะแอปขัดข้อง ปิดแอปอื่นหรือลดคุณภาพพื้นผิวของเกม แล้วลองอีกครั้ง</string>
-    <string name="drivers_route_venus">Mali (Venus)</string>
     <string name="drivers_route_bridge">บริดจ์ Mali</string>
     <string name="drivers_mali_no_pair_auto">ยังไม่มีไดรเวอร์โอเพนซอร์สที่รองรับ Mali รุ่นนี้: จึงใช้ %1$s บนไดรเวอร์ของเครื่องเอง</string>
     <string name="drivers_mali_unpublished_auto">%1$s ยังไม่ได้เผยแพร่: จึงใช้ %2$s ไปจนกว่าจะเผยแพร่</string>
-    <string name="drivers_mali_old_vulkan_bridge">%1$s ยังใช้งานไม่ได้ และไดรเวอร์ของเครื่องนี้ระบุ Vulkan %2$s (Venus ต้องการ 1.2): จึงใช้บริดจ์ Mali</string>
     <string name="drivers_mali_bridge_fallback">%1$s ยังไม่ได้เผยแพร่: ระบบเปิดใช้บริดจ์ Mali ไปจนกว่าจะเผยแพร่</string>
     <string name="cmgr_powervr_dxvk_queued">อยู่ในคิว: %1$s (กำลังรอไดรเวอร์รันไทม์ตัวอื่น)</string>
     <string name="cmgr_powervr_dxvk_managed">DXVK มาจากรันไทม์ PowerVR ของระบบ แพ็กเกจ DXVK อื่นจัดเก็บได้แต่จะไม่ถูกนำไปใช้กับไดรเวอร์นี้</string>
@@ -2622,6 +2631,9 @@
     <string name="epic_client_checking">กำลังตรวจสอบเวอร์ชันล่าสุด…</string>
     <string name="epic_client_unpacking">กำลังแตกไฟล์…</string>
     <string name="epic_client_unreachable">เซิร์ฟเวอร์ดาวน์โหลดไม่ตอบสนอง</string>
+    <string name="epic_client_not_offered">ขณะนี้ Epic ไม่ได้เปิดให้ดาวน์โหลดตัวเปิดเกมสำหรับ Linux</string>
+    <string name="epic_launch_signed_out">%1$s ต้องใช้การลงชื่อเข้าใช้ Epic ของคุณ ลงชื่อเข้าใช้ Epic Games ในหน้าร้านค้า แล้วเริ่มเกมอีกครั้ง</string>
+    <string name="epic_launch_no_code">ไม่สามารถรับการลงชื่อเข้าใช้ Epic สำหรับ %1$s ได้ ตรวจสอบการเชื่อมต่ออินเทอร์เน็ต แล้วเริ่มเกมอีกครั้ง</string>
     <string name="epic_client_needs_fex">Epic Games Launcher ต้องใช้ FEX ซึ่ง Steam จะดาวน์โหลดให้ เปิด launcher อีกครั้งหลังจาก Steam เริ่มทำงานแล้ว</string>
     <string name="epic_client_download_failed">ดาวน์โหลดล้มเหลว: %1$s</string>
     <string name="epic_client_unpack_failed">แตกไฟล์ตัวเรียกใช้งานไม่ได้: %1$s</string>
@@ -2923,9 +2935,6 @@
     <string name="gog_achievements_enable_store">เปิดใช้ความสำเร็จของ GOG ในการตั้งค่า Stores</string>
     <string name="gog_achievements_unavailable">ไม่พบความสำเร็จ ตรวจสอบบันทึกเซสชัน</string>
     <string name="achievement_unlocked">ปลดล็อกความสำเร็จแล้ว</string>
-    <string name="setup_gpu_venus_off">Mali (Venus): ปิด</string>
-    <string name="setup_gpu_venus_on">Mali (Venus): เปิด</string>
-    <string name="setup_gpu_venus_host_too_old">ไดรเวอร์บน %1$s ระบุ Vulkan %2$s แต่ Mali (Venus) ต้องการ Vulkan 1.2 ขึ้นไป (gamescope ไม่เริ่มทำงานบนเวอร์ชันที่เก่ากว่า) เซสชันจึงข้าม Venus แล้วใช้คู่ไดรเวอร์ PanVK แทน</string>
     <string name="touch_paste">วาง</string>
     <string name="touch_left_stick">อนาล็อกซ้าย</string>
     <string name="touch_right_stick">อนาล็อกขวา</string>
@@ -3857,10 +3866,12 @@
     <string name="integration_wifi_denied">ปฏิเสธตำแหน่ง · อนุญาตในข้อมูลแอป</string>
     <string name="integration_brightness_hint">แถบเลื่อนของ Steam ปรับความสว่างหน้าจอ</string>
     <string name="integration_home_hint">ปุ่มหน้าหลักเปิดเมนู Steam ในเซสชัน</string>
+    <string name="integration_brightness_needed">เปิดความสว่างในการตั้งค่า → การผสานรวม Steam</string>
     <string name="integration_shortcuts_hint">Alt+Tab ปุ่ม Win และปุ่มโฮมทำงานในเซสชัน</string>
     <string name="integration_shortcuts_maybe_restricted">เป็นสีเทาใน Android? ข้อมูลแอป → ⋮ → อนุญาตการตั้งค่าที่จำกัด</string>
     <string name="integration_shortcuts_restricted">ถูกบล็อกโดย Android · ข้อมูลแอป → ⋮ → อนุญาตการตั้งค่าที่จำกัด</string>
-    <string name="integration_brightness_needed">เปิดความสว่างในการตั้งค่า → การผสานรวม Steam</string>
+    <string name="integration_shortcuts_service">ปุ่มระบบของ DroidDeck</string>
+    <string name="integration_shortcuts_service_description">ให้ Alt+Tab ปุ่ม Win และปุ่มโฮมทำงานในเซสชัน DroidDeck ที่ใช้งานอยู่แทน Android</string>
     <string name="setup_gpu_bridge_off">บริดจ์ Mali: ปิด</string>
     <string name="setup_gpu_bridge_unusable">%1$s ใช้บริดจ์ Mali ไม่ได้ (ต้องการ GPU Mali ที่ยังไม่มีเส้นทางไดรเวอร์ระบบ) สวิตช์นี้จึงไม่มีผลบนเครื่องนี้</string>
     <string name="setup_gpu_bridge_on">บริดจ์ Mali: เปิด</string>
@@ -3972,6 +3983,7 @@
     <string name="gog_repair_action">ซ่อมแซมไฟล์</string>
     <string name="gog_refresh_action">รีเฟรชการติดตั้ง</string>
     <string name="gog_select_patch">เลือก</string>
+    <string name="rail_library">MaliBridge</string>
     <string name="stores_gamejolt_not_owned">ไม่มีในคลัง Game Jolt ของคุณ</string>
     <string name="stores_gamejolt_no_build">เกมนี้ไม่มีการดาวน์โหลดสำหรับ Windows</string>
     <string name="stores_gamejolt_no_exe">ไม่พบเกม Windows ในไฟล์ที่ดาวน์โหลด</string>
@@ -4022,6 +4034,8 @@
     <string name="input_layout_import_failed">ไม่สามารถนำเข้าการจัดวางนี้ได้</string>
     <string name="epic_third_party_managed">ติดตั้งผ่าน %1$s</string>
     <string name="theme_white_red">หิมะสีแดงชาด</string>
+    <string name="game_start_cue">เกมยังกำลังเริ่มอยู่ บางเกมใช้เวลาประมาณหนึ่งนาทีกว่าจะแสดงภาพแรก</string>
+    
     <string name="theme_white_red_detail">พื้นผิวสีขาวมีสีแดงเป็นสีเน้น</string>
     <string name="rail_soundtracks">ซาวด์แทร็ก</string>
     <string name="rail_music">เพลง</string>
@@ -4121,6 +4135,18 @@
     <string name="theme_custom_warning">คำเตือน</string>
     <string name="hud_only_during_game">แสดง HUD เฉพาะขณะเล่นเกม</string>
     <string name="hud_only_during_game_hint">ซ่อน HUD เมื่อไม่พบเฟรมของเกม</string>
+    <!-- restored from MaliBridge side (upstream #2853 removed the manual memory controls; PerformanceDialog still uses them) -->
+    <string name="perf_memory">หน่วยความจำ</string>
+    <string name="perf_cap_auto">ค่าเริ่มต้นของไดรเวอร์</string>
+    <string name="perf_zram_client">บีบอัด Steam ขณะเล่นเกม</string>
+    <string name="perf_zram_client_hint">20 วินาทีหลังเกมเริ่ม ไคลเอนต์ Steam จะถูกบีบอัดลงใน zRAM เพื่อเหลือหน่วยความจำให้เกมมากขึ้น และอ่านกลับเมื่อปิดเกม ปิดตัวเลือกนี้หากเซสชันปิดไปไม่นานหลังเริ่มเกม ขีดจำกัด RAM ด้านบนยังคงบีบอัด Steam เมื่อเซสชันใช้เกินขีดจำกัด</string>
+    <string name="perf_ram_cap">ขีดจำกัด RAM</string>
+    <string name="perf_ram_cap_hint">มีผลขณะไคลเอนต์ Steam ทำงาน ทั้งในโหมด Steam หรือจากเดสก์ท็อป เมื่อเซสชันใช้เกินค่านี้ Steam และโปรเซสอื่นที่รองรับของเซสชันจะถูกบีบอัดลงใน zRAM ตามลำดับ เป็นขีดจำกัดแบบอ่อน: ไม่มีอะไรถูกปิด แต่เกมอาจกระตุกขณะดึงหน้าหน่วยความจำกลับมา</string>
+    <string name="perf_ram_cap_unavailable">ต้องใช้ zRAM swap ซึ่งอุปกรณ์นี้ไม่มี</string>
+    <string name="perf_vram_cap">ขีดจำกัด VRAM</string>
+    <string name="perf_vram_cap_hint">แจ้งงบประมาณหน่วยความจำวิดีโอนี้ให้เกม Direct3D 9 ถึง 12 เพื่อลดการใช้หน่วยความจำ เกมอาจใช้เกินงบได้ ฟีเจอร์นี้ไม่ได้เพิ่มการสลับหน้าหน่วยความจำ GPU และไม่รับประกันว่าจะป้องกันการแครชเมื่อหน่วยความจำหมด มีผลในเซสชันถัดไป</string>
+    <string name="perf_gpuclock_hint">สำหรับ Adreno เท่านั้น สะดุดน้อยลง แต่ใช้แบตเตอรี่และเกิดความร้อนมากขึ้น</string>
+    <string name="drawer_second_screen_mode">โหมด</string>
     <string name="steam_store_close_steam">ปิด Steam ก่อน</string>
     <string name="steam_store_session_wait">หยุดการดาวน์โหลด Steam ชั่วคราวก่อน</string>
     <string name="steam_store_linux_build">เกมนี้ติดตั้งเวอร์ชัน Linux ของตัวเอง ให้ติดตั้งจาก Steam</string>

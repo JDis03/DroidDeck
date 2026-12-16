@@ -621,10 +621,33 @@ static void test_depth_compare_op(void)
     destroy_device(device);
 }
 
+/* MaliBridge comp711 (our own check of DroidDeck #3101's case, run against upstream's fix): key 0 is the empty-slot marker;
+ * destroying VK_NULL_HANDLE must leave the map untouched, and a put of key 0 stores nothing. */
+static void test_handle_map_null_handle(void)
+{
+    struct handle_map map = {0};
+    int a, b;
+    map_put(&map, 0x1000, &a);
+    map_put(&map, 0x2000, &b);
+    for (int i = 0; i < 500; i++)
+        assert(!map_remove(&map, 0));
+    assert(map.count == 2);
+    map_put(&map, 0, &a);
+    assert(map.count == 2 && !map_get(&map, 0));
+    for (uint64_t k = 1; k <= 40; k++) {
+        map_put(&map, 0x9000 + k, &a);
+        assert(map_remove(&map, 0x9000 + k) == &a);
+    }
+    assert(map.count == 2 && map.capacity == 64);
+    assert(map_get(&map, 0x1000) == &a && map_get(&map, 0x2000) == &b);
+    map_free(&map);
+}
+
 int main(int argc, char **argv)
 {
     test_spirv(argc > 1 ? argv[1] : NULL);
     test_handle_map_null_key();
+    test_handle_map_null_handle();
 
     setenv("WINEPREFIX", "/nonexistent", 1);
     unsetenv("DROIDDECK_MALI_COMPAT");

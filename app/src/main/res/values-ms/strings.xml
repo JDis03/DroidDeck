@@ -210,6 +210,7 @@
     <string name="session_end_steam_download">Tidak dapat memuat turun klien Steam. Rangkaian atau VPN anda mungkin menyekat pelayan Steam; semak sambungan dan cuba lagi.</string>
     <string name="session_end_steam_setup">Tidak dapat menyediakan klien Steam. Semak sambungan dan ruang storan kosong, kemudian cuba lagi.</string>
     <string name="session_end_fex_missing">%1$s dibina untuk PC x86 dan berjalan melalui FEX, yang belum dipasang lagi. Mulakan Steam sekali semasa anda log masuk dan biarkan ia memuat turun FEX dan Steam Linux Runtime, kemudian mulakan ini semula.</string>
+    <string name="session_end_re5_tool">Resident Evil 5 memerlukan DroidDeck-Proton 11-11.10 untuk bermula. Pilih untuk permainan ini dalam Steam (Sifat &gt; Keserasian) atau pasang daripada senarai Proton.</string>
     <string name="add_app_flatpak_hint">ID apl Flathub atau halaman Flathubnya. Flatpak akan disediakan dahulu jika belum lagi.</string>
     <string name="add_app_file">Fail</string>
     <string name="add_app_no_file">Tiada fail dipilih</string>
@@ -1424,6 +1425,15 @@
     <string name="load_desktop_detail">Menyediakan desktop</string>
     <string name="load_opening">Membuka</string>
     <string name="load_opening_detail">Menunggu bingkai pertama</string>
+    <string name="ff_stalled">Tiada gambar selepas %1$d saat. %2$s Jika kekal begini, batalkan dan ketik Send logs to MaliBridge.</string>
+    <string name="ff_gpu_call">%1$s tersekat dalam pemacu GPU peranti (%2$s, %3$d saat).</string>
+    <string name="ff_gpu_wait">%1$s sedang menunggu GPU peranti (%2$s, %3$d saat).</string>
+    <string name="ff_gamescope">gamescope, yang memaparkan Steam pada skrin, tidak berjalan.</string>
+    <string name="ff_xwayland">Xwayland, paparan tempat Steam melukis, belum bermula.</string>
+    <string name="ff_screen_refused">Bingkai Steam tiba, tetapi pemacu GPU peranti enggan memaparkannya.</string>
+    <string name="ff_steam_process">Steam sendiri belum bermula.</string>
+    <string name="ff_steam_ui">Steam sedang berjalan, tetapi antara mukanya (steamwebhelper) belum bermula.</string>
+    <string name="ff_steam_window">Steam sedang berjalan, tetapi belum melukis tetingkapnya.</string>
     <string name="load_starting_steam">Memulakan Steam</string>
     <string name="load_ended">Sesi telah tamat</string>
     <string name="load_step">Langkah %1$d daripada %2$d</string>
@@ -1470,7 +1480,8 @@
     <string name="proton_queued">Tertangguh daripada permintaan terdahulu</string>
     <string name="proton_not_installed">Belum dipasang</string>
     <string name="proton_update_available">Kemas kini tersedia → %1$s</string>
-    <string name="proton_remove_older">Alih keluar versi %1$s lama</string>
+    <string name="proton_needed_for">Diperlukan untuk %1$s → %2$s</string>
+    <string name="proton_remove_older">Alih keluar %1$s lama</string>
     <string name="proton_remove_older_body">Mengalih keluar %1$s. Permainan yang ditetapkan ke versi ini perlu ditukar ke Proton lain.</string>
     <string name="proton_remove_body">Permainan yang ditetapkan ke versi ini perlu ditukar ke Proton lain.</string>
     <string name="proton_install_now">Pasang sekarang</string>
@@ -2372,11 +2383,9 @@
     <string name="drivers_mali_bridge_auto">Tiada pemandu sumber terbuka yang menyokong Mali ini setakat ini: jambatan Mali dihidupkan.</string>
     <string name="upd_block_non_adreno_test">Ini ialah binaan ujian bukan Snapdragon: binaan rasmi di sini hanya berjalan pada Adreno, jadi binaan-binaan itu tidak dipasang menggantikannya. Binaan ujian baharu terdapat di github.com/The412Banner/droiddeck-nonadreno-drivers.</string>
     <string name="session_killed_for_memory">Sesi terakhir tamat kerana Android menutup DroidDeck untuk membebaskan memori, bukan kerana ranap. Tutup aplikasi lain atau kurangkan tetapan tekstur permainan, kemudian cuba lagi.</string>
-    <string name="drivers_route_venus">Mali (Venus)</string>
     <string name="drivers_route_bridge">jambatan Mali</string>
     <string name="drivers_mali_no_pair_auto">Tiada pemandu sumber terbuka yang menyokong Mali ini setakat ini: %1$s digunakan, dengan pemandu asal telefon.</string>
     <string name="drivers_mali_unpublished_auto">%1$s belum diterbitkan: %2$s digunakan sehingga ia diterbitkan.</string>
-    <string name="drivers_mali_old_vulkan_bridge">%1$s tidak tersedia, dan pemandu telefon ini melaporkan Vulkan %2$s (Venus memerlukan Vulkan 1.2): jambatan Mali digunakan.</string>
     <string name="drivers_mali_bridge_fallback">%1$s belum diterbitkan: jambatan Mali dihidupkan sehingga ia diterbitkan.</string>
     <string name="cmgr_powervr_dxvk_queued">Dalam baris gilir: %1$s (menunggu pemandu masa jalan yang lain)</string>
     <string name="cmgr_powervr_dxvk_managed">DXVK disediakan oleh persekitaran masa jalan PowerVR sistem. Pakej DXVK lain boleh disimpan tetapi tidak digunakan dengan pemandu ini.</string>
@@ -2622,6 +2631,9 @@
     <string name="epic_client_checking">Menyemak versi terkini…</string>
     <string name="epic_client_unpacking">Menyahpak…</string>
     <string name="epic_client_unreachable">Pelayan muat turun tidak memberi respons</string>
+    <string name="epic_client_not_offered">Epic tidak menyediakan pelancar Linux untuk dimuat turun buat masa ini</string>
+    <string name="epic_launch_signed_out">%1$s memerlukan log masuk Epic anda. Log masuk ke Epic Games di halaman Kedai, kemudian mulakan permainan semula.</string>
+    <string name="epic_launch_no_code">Tidak dapat mendapatkan log masuk Epic untuk %1$s. Semak sambungan internet, kemudian mulakan permainan semula.</string>
     <string name="epic_client_needs_fex">Epic Games Launcher memerlukan FEX, yang dimuat turun oleh Steam. Buka semula pelancar selepas Steam bermula.</string>
     <string name="epic_client_download_failed">Muat turun gagal: %1$s</string>
     <string name="epic_client_unpack_failed">Tidak dapat menyahpak pelancar: %1$s</string>
@@ -2923,9 +2935,6 @@
     <string name="gog_achievements_enable_store">Hidupkan pencapaian GOG dalam tetapan Stores</string>
     <string name="gog_achievements_unavailable">Pencapaian tidak tersedia; semak log sesi</string>
     <string name="achievement_unlocked">Pencapaian dibuka kunci</string>
-    <string name="setup_gpu_venus_off">Mali (Venus): dimatikan</string>
-    <string name="setup_gpu_venus_on">Mali (Venus): dihidupkan</string>
-    <string name="setup_gpu_venus_host_too_old">Pemandu pada %1$s melaporkan Vulkan %2$s. Mali (Venus) memerlukan Vulkan 1.2 atau lebih baharu (gamescope tidak bermula pada versi lebih lama), jadi sesi melangkau Venus dan menggunakan pasangan pemandu PanVK sebaliknya.</string>
     <string name="touch_paste">Tampal</string>
     <string name="touch_left_stick">Kayu bedik kiri</string>
     <string name="touch_right_stick">Kayu bedik kanan</string>
@@ -3857,10 +3866,12 @@
     <string name="integration_wifi_denied">Lokasi ditolak · benarkannya dalam Maklumat apl</string>
     <string name="integration_brightness_hint">Peluncur Steam menetapkan kecerahan skrin</string>
     <string name="integration_home_hint">Laman Utama membuka menu Steam dalam sesi</string>
+    <string name="integration_brightness_needed">Hidupkan Kecerahan dalam Persediaan → Integrasi Steam</string>
     <string name="integration_shortcuts_hint">Alt+Tab, kekunci Win dan butang Utama kekal dalam sesi</string>
     <string name="integration_shortcuts_maybe_restricted">Dikelabukan dalam Android? Maklumat apl → ⋮ → Benarkan tetapan terhad</string>
     <string name="integration_shortcuts_restricted">Disekat oleh Android · Maklumat apl → ⋮ → Benarkan tetapan terhad</string>
-    <string name="integration_brightness_needed">Hidupkan Kecerahan dalam Persediaan → Integrasi Steam</string>
+    <string name="integration_shortcuts_service">Kekunci sistem DroidDeck</string>
+    <string name="integration_shortcuts_service_description">Mengekalkan Alt+Tab, kekunci Win dan butang Utama dalam sesi DroidDeck yang aktif, bukan Android.</string>
     <string name="setup_gpu_bridge_off">Jambatan Mali: mati</string>
     <string name="setup_gpu_bridge_unusable">%1$s tidak boleh menggunakan jambatan Mali (jambatan itu memerlukan GPU Mali tanpa laluan pemandu sistem), jadi suis ini tidak memberi kesan di sini.</string>
     <string name="setup_gpu_bridge_on">Jambatan Mali: hidup</string>
@@ -3972,6 +3983,7 @@
     <string name="gog_repair_action">Baik pulih fail</string>
     <string name="gog_refresh_action">Segar semula pemasangan</string>
     <string name="gog_select_patch">Pilih</string>
+    <string name="rail_library">MaliBridge</string>
     <string name="stores_gamejolt_not_owned">Tiada dalam pustaka Game Jolt anda</string>
     <string name="stores_gamejolt_no_build">Tiada muat turun Windows untuk permainan ini</string>
     <string name="stores_gamejolt_no_exe">Tiada permainan Windows ditemui dalam muat turun</string>
@@ -4022,6 +4034,8 @@
     <string name="input_layout_import_failed">Susun atur ini tidak dapat diimport</string>
     <string name="epic_third_party_managed">Dipasang melalui %1$s</string>
     <string name="theme_white_red">Salji Merah Skarlet</string>
+    <string name="game_start_cue">Permainan masih bermula. Sesetengah permainan mengambil masa seminit untuk memaparkan gambar pertamanya.</string>
+    
     <string name="theme_white_red_detail">Permukaan putih dengan aksen merah.</string>
     <string name="rail_soundtracks">Runut bunyi</string>
     <string name="rail_music">Muzik</string>
@@ -4121,6 +4135,18 @@
     <string name="theme_custom_warning">Amaran</string>
     <string name="hud_only_during_game">Paparkan HUD hanya semasa bermain</string>
     <string name="hud_only_during_game_hint">Sembunyikan HUD apabila bingkai permainan tidak dikesan.</string>
+    <!-- restored from MaliBridge side (upstream #2853 removed the manual memory controls; PerformanceDialog still uses them) -->
+    <string name="perf_memory">Memori</string>
+    <string name="perf_cap_auto">Lalai pemacu</string>
+    <string name="perf_zram_client">Mampatkan Steam semasa permainan berjalan</string>
+    <string name="perf_zram_client_hint">20 s selepas permainan bermula, klien Steam dimampatkan ke dalam zRAM untuk memberi permainan lebih banyak memori, dan dibaca semula apabila permainan ditutup. Matikan ini jika sesi tertutup sejurus selepas permainan bermula. Had RAM di atas masih memampatkan Steam apabila sesi melebihinya.</string>
+    <string name="perf_ram_cap">Had RAM</string>
+    <string name="perf_ram_cap_hint">Berkuat kuasa semasa klien Steam berjalan, dalam mod Steam atau dari desktop. Apabila sesi menggunakan lebih daripada ini, Steam dan kemudian proses lain sesi yang disokong dimampatkan ke dalam zRAM. Had lembut: tiada apa yang ditutup, tetapi permainan mungkin tersekat-sekat semasa halaman dibaca semula.</string>
+    <string name="perf_ram_cap_unavailable">Memerlukan swap zRAM, yang tiada pada peranti ini.</string>
+    <string name="perf_vram_cap">Had VRAM</string>
+    <string name="perf_vram_cap_hint">Melaporkan bajet memori video ini kepada permainan Direct3D 9 hingga 12 untuk mengurangkan penggunaan memori. Permainan boleh melebihinya; ini tidak menambah paging GPU atau menjamin perlindungan daripada ranap akibat kehabisan memori. Berkuat kuasa pada sesi seterusnya.</string>
+    <string name="perf_gpuclock_hint">Adreno sahaja. Kurang tersekat-sekat, lebih penggunaan bateri dan haba.</string>
+    <string name="drawer_second_screen_mode">Mod</string>
     <string name="steam_store_close_steam">Tutup Steam dahulu</string>
     <string name="steam_store_session_wait">Jeda muat turun Steam dahulu</string>
     <string name="steam_store_linux_build">Permainan ini memasang versi Linuxnya. Pasang daripada Steam.</string>

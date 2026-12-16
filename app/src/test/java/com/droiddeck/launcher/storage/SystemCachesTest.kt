@@ -50,4 +50,17 @@ class SystemCachesTest {
         assertEquals(null, SystemCaches.worktreeRecord(rootfs, File(rootfs, "root/own")))
         assertEquals(null, SystemCaches.worktreeRecord(rootfs, File(rootfs, "root/bad")))
     }
+
+    @Test fun protonLogsAreFoundInBothHomesAndOnlyAsPlainFiles() {
+        file("rootfs/root/steam-1245620.log", now)
+        file("rootfs/root/.droiddeck-x64/steam-570.log", now)
+        file("rootfs/root/steam-abc.log", now)
+        file("rootfs/root/steam-5.log.bak", now)
+        file("rootfs/root/other/steam-7.log", now)
+        File(tmp.root, "rootfs/root/steam-9.log").mkdirs()
+        val outside = file("outside.txt", now)
+        java.nio.file.Files.createSymbolicLink(File(tmp.root, "rootfs/root/steam-11.log").toPath(), outside.toPath())
+        val found = SystemCaches.find(File(tmp.root, "rootfs"), emptyList(), now)
+        assertEquals(listOf("steam-1245620.log", "steam-570.log"), found.getValue(SystemCache.PROTON_LOGS).map { it.name }.sorted())
+    }
 }

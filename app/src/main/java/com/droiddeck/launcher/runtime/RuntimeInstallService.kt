@@ -37,7 +37,7 @@ class RuntimeInstallService : Service() {
                 }
             }
             if (removal) LinuxRuntimeInstaller.attach(progress)
-            else LinuxRuntimeInstaller.install(applicationContext, release!!, progress)
+            else LinuxRuntimeInstaller.follow(applicationContext, release!!, progress)
             @Suppress("DEPRECATION")
             stopForeground(true)
             stopSelf(startId)

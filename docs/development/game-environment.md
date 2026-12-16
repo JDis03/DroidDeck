@@ -329,6 +329,14 @@ profile, so a user's own `DXVK_CONFIG` entry keeps its options. "Auto" texture
 sharpness is `-log2(panel / session)`, derived when the session is sized, and
 applies from the next launch.
 
+Per-game engine fixes in `droiddeck-game-env` sit between the shared and the game's
+own profile. Two are added to the player's value instead of set in its place:
+`MESA_EXTENSION_OVERRIDE` and `DXVK_CONFIG`. On the Mali bridge (`DD_VKBRIDGE=1`), for SOMA (282140)
+and the two HPL2 Amnesia games (57300, 239200), `-GL_ATI_fragment_shader` is appended, so their shadow
+maps work on Zink, and for Stray (1332010) `dxvk.tilerMode=False` is appended, before the
+texture-filtering options. A player who names the extension or sets `dxvk.tilerMode` keeps their
+choice.
+
 Upstream references: [VKD3D capability parsing](https://github.com/HansKristian-Work/vkd3d-proton/blob/master/libs/vkd3d/device.c),
 [VKD3D options](https://github.com/HansKristian-Work/vkd3d-proton#environment-variables),
 [Proton runtime options](https://github.com/ValveSoftware/Proton/tree/proton_11.0#runtime-config-options),

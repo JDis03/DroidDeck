@@ -13,3 +13,4 @@ app/src/main/assets/desktop-removal/*.txt text eol=lf
 
 app/src/main/resources/ea/graphql/*.gql -text
 app/src/main/assets/agent/* text eol=lf
+tools/linuxfs/overlay/usr/local/lib/mb-ffmpeg/* binary

@@ -64,11 +64,19 @@ object StoreLaunchRequests {
                 JSONObject().put("ok", true)
             }
             "xbox-renew" -> JSONObject().put("ok", com.droiddeck.launcher.stores.xbox.XboxRuntime.renew(app, request.optString("id"), request.optString("lease")))
-            "xbox-prepare" -> runCatching { com.droiddeck.launcher.stores.xbox.XboxRuntime.prepare(app, request.getString("id")) }
-                .getOrElse {
-                    StoresState.logLine("Xbox: launch prepare failed (${it.javaClass.simpleName}: ${it.message})")
-                    JSONObject().put("ok", false).put("reason", reasonFor(it))
+            "xbox-prepare" -> {
+                val started = android.os.SystemClock.elapsedRealtime()
+                try {
+                    com.droiddeck.launcher.stores.xbox.XboxRuntime.prepare(app, request.getString("id"))
+                } catch (e: Throwable) {
+                    // The real failure, never a blanket "sign in again" (a player log): logged, and named in the reply so game-env's
+                    // session.log line and the failed-start "Why:" carry it.
+                    val failure = com.droiddeck.launcher.stores.xbox.XboxPrepareErrors.failure(e, android.os.SystemClock.elapsedRealtime() - started)
+                    Log.w(TAG, "xbox-prepare ${request.optString("id")} failed ${failure.log}")
+                    StoresState.logLine("Xbox: launch not prepared: ${failure.reason}")
+                    JSONObject().put("ok", false).put("reason", failure.reason).put("error", e.javaClass.simpleName)
                 }
+            }
             "ea-prepare" -> runCatching { lastLaunched = Store.EA to request.optString("id"); com.droiddeck.launcher.stores.ea.EaLaunch.prepare(app, request) }
                 .getOrElse { JSONObject().put("ok", false).put("reason", "error-" + it.javaClass.simpleName) }
             "ea-exited" -> {
@@ -83,7 +91,7 @@ object StoreLaunchRequests {
                 else {
                     lastLaunched = Store.EPIC to id
                     val code = StoreLaunch.epicCode(app, id)
-                    JSONObject().put("ok", true).put("code", code.written).put("reason", code.reason)
+                    JSONObject().put("ok", true).put("code", code.written).put("reason", code.reason).put("ovt", code.ovt == "yes")
                 }
             }
             "rockstar-launch" -> runCatching {

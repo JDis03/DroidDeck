@@ -83,6 +83,44 @@ class XboxLaunchTest(unittest.TestCase):
                     xbox['launch'](['/proton', 'waitforexitandrun', '/Game.exe'], {'DD_LAUNCH_DIR': '/launch'})
             self.assertEqual(ask.call_args.args[1], {'op': 'xbox-released', 'lease': 'lease-1'})
 
+
+    def _refused_launch(self, answer):
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            runtime = root / 'windows'
+            runtime.mkdir()
+            for name in xbox['DLLS']:
+                (runtime / name).touch()
+            ask = unittest.mock.Mock(return_value=answer)
+            with patch('runpy.run_path', return_value={'find_store_game': lambda argv: (root, {'store': 'xbox', 'id': 'GAME'}), 'ask': ask}), \
+                 patch.dict(xbox['launch'].__globals__, RUNTIME=root), patch('sys.stderr', new_callable=io.StringIO) as err:
+                with self.assertRaises(RuntimeError) as raised:
+                    xbox['launch'](['/proton', 'waitforexitandrun', '/Game.exe'], {'DD_LAUNCH_DIR': '/launch'})
+            return str(raised.exception), ask, err.getvalue()
+
+    def test_a_refused_prepare_passes_the_apps_real_reason(self):
+        # a player log: every refusal read "Xbox account service is unavailable; sign in again and retry", whatever the cause.
+        reason = 'The Xbox backend made no progress for 90 s while preparing the game (cpu 0.4 s, read 12 MB, 90 s in all)'
+        message, ask, err = self._refused_launch({'ok': False, 'reason': reason, 'error': 'Stalled'})
+        self.assertEqual(message, reason)
+        self.assertNotIn('sign in', message.lower())
+        self.assertIn('not ready', err)
+        self.assertIn('Stalled', err)
+
+    def test_no_answer_and_an_answer_without_a_reason_are_told_apart(self):
+        message, ask, err = self._refused_launch(None)
+        self.assertIn('did not answer', message)
+        self.assertIn('%d s' % xbox['PREPARE_TIMEOUT'], message)
+        self.assertNotIn('sign in', message.lower())
+        message, _, _ = self._refused_launch({'ok': False})
+        self.assertIn('named no reason', message)
+
+    def test_prepare_waits_longer_than_the_apps_own_limit(self):
+        # The app now waits while the backend is still working (up to 600 s); the guest must not give up first.
+        _, ask, _ = self._refused_launch({'ok': False, 'reason': 'x'})
+        self.assertEqual(ask.call_args_list[0].kwargs['timeout'], xbox['PREPARE_TIMEOUT'])
+        self.assertGreaterEqual(xbox['PREPARE_TIMEOUT'], 600 + 30)
+
     def test_bridge_authenticates_before_forwarding(self):
         with tempfile.TemporaryDirectory() as root:
             path = str(Path(root) / 'service.sock')

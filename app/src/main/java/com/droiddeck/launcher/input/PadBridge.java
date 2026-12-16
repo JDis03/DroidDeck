@@ -283,7 +283,13 @@ public final class PadBridge {
         int sources = device.getSources();
         if ((sources & InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD) return true;
         if ((sources & InputDevice.SOURCE_JOYSTICK) != InputDevice.SOURCE_JOYSTICK) return false;
-        if (device.getKeyboardType() != InputDevice.KEYBOARD_TYPE_ALPHABETIC) return true;
+        // A pointer device (mouse, touchpad) with a joystick source but no gamepad bit counts only with a stick/hat/trigger axis or a
+        // controller button below: a 2.4 GHz receiver's mouse node (Logitech 046d:c548: KEYBOARD|DPAD|MOUSE|JOYSTICK, non-alphabetic,
+        // its only joystick axis the consumer-control volume as GENERIC_1) became player 1 on a G925 tablet and Witcher 3
+        // switched to keyboard prompts (11-21).
+        boolean pointer = (sources & InputDevice.SOURCE_MOUSE) == InputDevice.SOURCE_MOUSE
+                || (sources & InputDevice.SOURCE_TOUCHPAD) == InputDevice.SOURCE_TOUCHPAD;
+        if (!pointer && device.getKeyboardType() != InputDevice.KEYBOARD_TYPE_ALPHABETIC) return true;
         for (int axis : JOYSTICK_AXES) {
             InputDevice.MotionRange range = device.getMotionRange(axis, InputDevice.SOURCE_JOYSTICK);
             if (range != null && range.getMax() > range.getMin()) return true;
@@ -1218,10 +1224,36 @@ public final class PadBridge {
         lastDeviceId = device.getId();
         statDevice = device.getName();
         if (seenDevices.add(device.getId())) {
-            Log.i(TAG, String.format(java.util.Locale.ROOT, "first input from \"%s\" (%04x:%04x, id %d, sources 0x%x); slot %d, ring %s, deck pad %b",
+            Log.i(TAG, String.format(java.util.Locale.ROOT, "first input from \"%s\" (%04x:%04x, id %d, sources 0x%x); slot %d, ring %s, deck pad %b; %s",
                     device.getName(), device.getVendorId(), device.getProductId(), device.getId(), device.getSources(),
-                    slot, open ? "open" : "not open yet", SessionState.getDeckPad()));
+                    slot, open ? "open" : "not open yet", SessionState.getDeckPad(), stickAxesNote(device)));
         }
+    }
+
+    private static final int[] NOTED_AXES = {MotionEvent.AXIS_X, MotionEvent.AXIS_Y, MotionEvent.AXIS_Z, MotionEvent.AXIS_RZ,
+            MotionEvent.AXIS_RX, MotionEvent.AXIS_RY, MotionEvent.AXIS_LTRIGGER, MotionEvent.AXIS_RTRIGGER, MotionEvent.AXIS_BRAKE,
+            MotionEvent.AXIS_GAS, MotionEvent.AXIS_HAT_X, MotionEvent.AXIS_HAT_Y};
+    private static final String[] NOTED_AXIS_NAMES = {"X", "Y", "Z", "RZ", "RX", "RY", "LTRIGGER", "RTRIGGER", "BRAKE", "GAS", "HAT_X", "HAT_Y"};
+
+    /* The stick axes a pad has and where its right stick is read from (a pad whose right stick sits on other axes, or rests off
+     * centre, turns a game's camera with nothing touched): 'axes X Y Z RZ RX RY; right stick from Z/RZ'. */
+    static String stickAxesNote(InputDevice device) {
+        StringBuilder b = new StringBuilder("axes");
+        for (int i = 0; i < NOTED_AXES.length; i++)
+            if (device.getMotionRange(NOTED_AXES[i], InputDevice.SOURCE_JOYSTICK) != null) b.append(' ').append(NOTED_AXIS_NAMES[i]);
+        b.append(JoyCon.side(device) >= 0 ? "; one Joy-Con stick" : wiredXboxLayout(device, InputDevice.SOURCE_JOYSTICK)
+                ? "; right stick from RX/RY (wired Xbox layout)" : "; right stick from Z/RZ");
+        return b.toString();
+    }
+
+    /* What the first player's physical sticks send at the end of a stats window (their raw values, and whether the dead zone
+     * holds them back or they reach the game): a stick that rests off centre shows here with nothing touched. */
+    private String sticksNote() {
+        if (retainedSticks[0] == 0) return "";
+        float[] r = rawSticks[0];
+        return String.format(java.util.Locale.ROOT, "; sticks at the window's end (raw): left %.2f,%.2f %s, right %.2f,%.2f %s (dead zone %d %%)",
+                r[0], r[1], inStickDeadZone(r[0], r[1], stickDeadZone) ? "held back" : "to the game",
+                r[2], r[3], inStickDeadZone(r[2], r[3], stickDeadZone) ? "held back" : "to the game", Math.round(stickDeadZone * 100));
     }
 
     private void scheduleStats() {
@@ -1236,7 +1268,8 @@ public final class PadBridge {
                 + (statDevice != null ? " (\"" + statDevice + "\")" : "")
                 + ", on-screen " + statOnScreen
                 + (statDropped > 0 ? ", " + statDropped + " NOT delivered (ring closed)" : "")
-                + "; ring " + (open ? "open" : "closed") + ", deck pad " + SessionState.getDeckPad());
+                + "; ring " + (open ? "open" : "closed") + ", deck pad " + SessionState.getDeckPad()
+                + (statAxes > 0 ? sticksNote() : ""));
         statButtons = statAxes = statOnScreen = statDropped = 0;
     }
 
@@ -1324,6 +1357,31 @@ public final class PadBridge {
                 && device.getMotionRange(MotionEvent.AXIS_RY, source) != null
                 && device.getMotionRange(MotionEvent.AXIS_Z, source) != null
                 && device.getMotionRange(MotionEvent.AXIS_RZ, source) != null;
+    }
+
+    /** The right stick for the controller-as-mouse-and-keyboard mode (PadKbm, ledger row 22866a9c6): dead zone applied. */
+    public static float rightX(MotionEvent event, boolean wired) {
+        return deadZoned(event.getAxisValue(wired ? MotionEvent.AXIS_RX : MotionEvent.AXIS_Z));
+    }
+
+    public static float rightY(MotionEvent event, boolean wired) {
+        return deadZoned(event.getAxisValue(wired ? MotionEvent.AXIS_RY : MotionEvent.AXIS_RZ));
+    }
+
+    private static float deadZoned(float value) {
+        return Math.abs(value) < DEAD_ZONE ? 0f : value;
+    }
+
+    public static float leftTrigger(MotionEvent event, boolean wired) {
+        if (wired) return Math.max(0f, Math.min(1f, (event.getAxisValue(MotionEvent.AXIS_Z) + 1f) / 2f));
+        float value = event.getAxisValue(MotionEvent.AXIS_LTRIGGER);
+        return value != 0f ? value : event.getAxisValue(MotionEvent.AXIS_BRAKE);
+    }
+
+    public static float rightTrigger(MotionEvent event, boolean wired) {
+        if (wired) return Math.max(0f, Math.min(1f, (event.getAxisValue(MotionEvent.AXIS_RZ) + 1f) / 2f));
+        float value = event.getAxisValue(MotionEvent.AXIS_RTRIGGER);
+        return value != 0f ? value : event.getAxisValue(MotionEvent.AXIS_GAS);
     }
 
 }

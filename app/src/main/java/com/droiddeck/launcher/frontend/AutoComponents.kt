@@ -20,6 +20,7 @@ import java.util.concurrent.PriorityBlockingQueue
 
 object AutoComponents {
     private const val TAG = "AutoComponents"
+    private const val D3DCOMPILER_FOR_D3DX = "d3dcompiler_43"
 
     fun appKey(game: Library.SteamGame): String? =
         when {
@@ -37,6 +38,13 @@ object AutoComponents {
             if (WinComponents.support(c, catalog) != WinComponents.Support.READY) continue
             if (id !in out) out[id] = WinComponents.AutoReason(f.origin.name, listOf(f.original) + f.args)
         }
+        // Microsoft's d3dx9 / d3dx11 DLLs compile shaders through d3dcompiler_43, which the d3dx9 component does not place: with
+        // Wine's own compiler under them a player's Trails in the Sky drew a black background until he added it by hand (a player
+        // log). An automatic d3dx pick brings it, with the same reason; only ever an addition.
+        val dx = out.entries.firstOrNull { it.key == "d3dx9" || it.key == "d3dx11" }
+        val compiler = catalog[D3DCOMPILER_FOR_D3DX]
+        if (dx != null && compiler != null && D3DCOMPILER_FOR_D3DX !in out && WinComponents.support(compiler, catalog) == WinComponents.Support.READY)
+            out[D3DCOMPILER_FOR_D3DX] = dx.value
         return out
     }
 
@@ -388,6 +396,7 @@ object AutoComponents {
             SteamAppInfo.appinfoFile(context).lastModified(),
             folder?.let { SteamMatch.get(context, it.path) }?.let { "${it.appId}/${it.certainty}" },
             steamAppOf(context, game)?.let { SteamAppInfo.state(context, it) },
+            WinCompSources.missingDllsFile(context).lastModified(), // the start guard's missing DLLs (WinCompSources.missingDlls)
         )
         return parts.joinToString("|")
     }

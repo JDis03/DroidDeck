@@ -4,6 +4,14 @@
 #include <stdint.h>
 #include <vulkan/vulkan.h>
 
+/* Whether a dma-buf that is not the GPU bridge's may be imported with the DMA_BUF handle type: only on a driver that has
+ * VK_KHR_external_memory_fd and VK_EXT_external_memory_dma_buf. Huawei's Maleoon 910 has neither of the second: what it reads
+ * from such an import is undefined (a picture cut into 128-pixel columns, black; MaliBridge issue #95), so the frame goes the
+ * compositor's CPU copy way instead (DMA_BUF_IOCTL_SYNC around the read). Every driver that has the extension is as before. */
+static inline int vkp_dmabuf_import_possible(int has_dmabuf_ext) {
+    return has_dmabuf_ext != 0;
+}
+
 static inline int vkp_linear_dmabuf_through_buffer(int drm_modifiers, uint64_t modifier, int blit_dst) {
     return !drm_modifiers && modifier == 0 && !blit_dst;
 }

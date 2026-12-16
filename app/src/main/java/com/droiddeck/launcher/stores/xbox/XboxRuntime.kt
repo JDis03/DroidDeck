@@ -58,8 +58,27 @@ internal object XboxRuntime {
                 JSONObject(line.removePrefix("DROIDDECK_LAUNCH_V1 "))
             }
             Thread(result, "xbox-launch-view").start()
-            val view = result.get(90, java.util.concurrent.TimeUnit.SECONDS)
+            val root = com.droiddeck.launcher.core.HostProcess.pidOf(process.process)
+            val ticks = runCatching { android.system.Os.sysconf(android.system.OsConstants._SC_CLK_TCK) }.getOrDefault(100L)
+            val title = game.second.title
+            val started = android.os.SystemClock.elapsedRealtime()
+            val view = XboxPrepareWait(now = { android.os.SystemClock.elapsedRealtime() }).await(
+                poll = { ms ->
+                    try { result.get(ms, java.util.concurrent.TimeUnit.MILLISECONDS) }
+                    catch (e: java.util.concurrent.TimeoutException) { null }
+                    catch (e: java.util.concurrent.ExecutionException) {
+                        val exit = runCatching { if (process.process.waitFor(2, java.util.concurrent.TimeUnit.SECONDS)) process.process.exitValue() else null }.getOrNull()
+                        if (e.cause is java.io.EOFException && exit != null)
+                            throw IllegalStateException("The Xbox backend stopped before the game was ready (exit code $exit)", e.cause)
+                        throw e.cause ?: e
+                    }
+                },
+                sample = { XboxProcessTree.sample(root, ticksPerSecond = ticks) },
+                keepAlive = { renew(app, id, token) && synchronized(state) { generation == current } },
+                report = { StoresState.logLine("Xbox: \"$title\" $it") },
+            )
             check(renew(app, id, token) && synchronized(state) { generation == current }) { "Xbox launch was cancelled" }
+            StoresState.logLine("Xbox: \"$title\" launch prepared in ${(android.os.SystemClock.elapsedRealtime() - started) / 1000} s")
             return JSONObject().put("ok", true).put("socket", socket.path).put("lease", token)
                 .put("exe", view.getString("exe")).put("playfab", view.opt("playfab")).put("mountRoot", view.opt("mountRoot"))
         } catch (e: Exception) { released(token); throw e }

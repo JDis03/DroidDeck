@@ -1,0 +1,6 @@
+libwow64fex.dll in tools/linuxfs/overlay/usr/local/lib/droiddeck-fex/re5/ is built from FEX (https://github.com/FEX-Emu/FEX),
+Copyright (c) the FEX-Emu authors, MIT License (see LICENSE in this folder).
+Source: upstream FEX commit 741e146fdf5a89517e1a67e3c899907cfba6131a plus 0001-fex-malibridge-056.patch in this folder
+(the patch changes code only as built; one source comment differs in wording).
+Built with the DroidDeck-Proton SDK image (proton-sdk-arm64, aarch64 WOW64 target).
+sha256 890ad6f76aee157ed0abfb3e0dabd607a76df1133fe12d487b6e26b15cd880e6

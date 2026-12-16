@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import xml.etree.ElementTree as ElementTree
 
 BIN = Path(__file__).resolve().parent
@@ -29,6 +30,9 @@ CLASSES = {
 }
 CLASS_KEY = 'Software\\Microsoft\\WindowsRuntime\\ActivatableClassId\\'
 VIEW_DRIVES = 'xwvutsrqponmlkjihgfe'
+# The app waits while its Xbox backend is still preparing the launch (up to 600 s: a 160 GB package's metadata alone took
+# longer than the old fixed 90 s, a player log); this side must outlast that, or a slow start reads as "no answer".
+PREPARE_TIMEOUT = 660
 
 
 def bridge(upstream):
@@ -502,9 +506,18 @@ def launch(command, env):
     launch_dir = env.get('DD_LAUNCH_DIR')
     if not launch_dir:
         raise RuntimeError('No Xbox account channel; start the game from DroidDeck')
-    reply = store['ask'](Path(launch_dir) / 'stores', {'op': 'xbox-prepare', 'id': sidecar['id']}, timeout=190)
-    if not reply or not reply.get('ok'):
-        raise RuntimeError((reply or {}).get('reason') or 'Xbox account service is unavailable; sign in again and retry')
+    started = time.monotonic()
+    reply = store['ask'](Path(launch_dir) / 'stores', {'op': 'xbox-prepare', 'id': sidecar['id']}, timeout=PREPARE_TIMEOUT)
+    waited = time.monotonic() - started
+    if reply is None:
+        print('droiddeck-xbox: DroidDeck did not answer the Xbox launch request in %d s' % PREPARE_TIMEOUT, file=sys.stderr)
+        raise RuntimeError('DroidDeck did not answer the Xbox launch request in %d s' % PREPARE_TIMEOUT)
+    if not reply.get('ok'):
+        reason = ' '.join(str(reply.get('reason') or '').split())[:300]
+        print('droiddeck-xbox: DroidDeck answered the Xbox launch request after %.0f s: not ready (%s: %s)'
+              % (waited, reply.get('error') or 'no error class', reason or 'no reason'), file=sys.stderr)
+        raise RuntimeError(reason or 'DroidDeck refused the Xbox launch and named no reason')
+    print('droiddeck-xbox: Xbox launch prepared in %.0f s' % waited, file=sys.stderr)
     stopped = threading.Event()
     close = lambda: None
     try:

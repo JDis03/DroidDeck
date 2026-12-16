@@ -24,4 +24,4 @@ for package in pipewire libpipewire wireplumber libwireplumber; do
 done
 
 mkdir -p "$(dirname "$out")"
-(cd "$b" && find . -type f | LC_ALL=C sort | tar -cf - -T -) | zstd -19 -q -f -o "$out"
+(cd "$b" && find . -type f | LC_ALL=C sort | tar --numeric-owner -cf - -T -) | zstd -19 -q -f -o "$out"

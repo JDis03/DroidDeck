@@ -52,6 +52,10 @@ static struct dmabuf_buffer g_buf;
 
 static int64_t now_ns(void) { return g_now; }
 static void perf_note_release(int64_t since) { (void)since; }
+/* the release queue cap (compositor.c); before it existed the queue had no depth limit */
+#ifndef RELEASE_PACE_DEPTH
+#define RELEASE_PACE_DEPTH 8
+#endif
 static int g_pace_logs;
 static void describe(const struct surface *s, char *out, size_t size) { (void)s; snprintf(out, size, "surface"); }
 static void droiddeck_log(const char *tag, const char *fmt, ...) { (void)tag; (void)fmt; g_pace_logs++; }
@@ -75,6 +79,19 @@ static void send_buffer_release(struct wl_resource *b) {
     else b->errors++;
 }
 
+/* MaliBridge merge: the merged release path (ours' per-site release stats + upstream #2721) calls these. */
+struct { unsigned held, reshown, merged, doubles; } g_buffer_stats;
+static int g_buffer_notes_left;
+static void buffer_note(int *l, const char *f, ...) { (void)l; (void)f; }
+static unsigned wl_resource_get_id(struct wl_resource *r) { (void)r; return 1; }
+static unsigned buffer_surface_id(const struct surface *s) { (void)s; return 1; }
+#ifndef WLOGE
+#define WLOGE(...) ((void)0)
+#endif
+enum { BREL_UNPACED = 1, BREL_PACE_NOMEM, BREL_DROP_DMABUF, BREL_PACED_TIMER };
+static int buffer_release_send(struct surface *s, struct wl_resource *b, const char *site, int brel, int still) {
+    (void)s; (void)site; (void)brel; (void)still; send_buffer_release(b); return 1;
+}
 #include "release.inc"
 
 static void present(struct wl_resource *b) { b->acquired = 1; }
@@ -305,58 +322,64 @@ static void set_desync_frees_held_release(void) {
     check(&d, 0);
 }
 
+/* Upstream DroidDeck #3310: a client under a frame limit that draws into a NEW buffer each frame instead of waiting
+ * for a release got every release one more interval later (latest = now + interval * (pending + 1)): an unbounded
+ * queue of held buffers and a growing delay. At RELEASE_PACE_DEPTH queued releases the next one goes out unpaced. */
 static void never_waits_toplevel(void) {
     struct surface s;
     enum { FRAMES = 40 };
     struct wl_resource b[FRAMES];
     surface_init(&s, ROLE_TOPLEVEL, NULL);
-    g_fps_limit = 60;
-    const int64_t interval = 1000000000LL / 60;
+    g_fps_limit = 30;
+    const int64_t interval = 1000000000LL / 30;
     for (int i = 0; i < FRAMES; i++) {
         buffer_init(&b[i]);
         present(&b[i]);
         commit(&s, &b[i]);
-        assert(s.releases_pending <= RELEASE_PACE_DEPTH);
+        if (s.releases_pending > RELEASE_PACE_DEPTH) { fprintf(stderr, "queue %d deep at frame %d\n", s.releases_pending, i); exit(1); }
         assert(g_armed <= g_now + (RELEASE_PACE_DEPTH + 1) * interval);
     }
     int released = 0;
     for (int i = 0; i < FRAMES; i++) released += b[i].releases;
-    assert(released == FRAMES - 1 - RELEASE_PACE_DEPTH);
-    assert(g_pace_logs == 1);
+    assert(released == FRAMES - 1 - RELEASE_PACE_DEPTH);   /* the ones past the cap went out at once */
+    assert(g_pace_logs == 1);                               /* one line per surface */
     timer_fires(g_now + 1000000000LL);
-    for (int i = 0; i < FRAMES - 1; i++) check(&b[i], 1);
-    check(&b[FRAMES - 1], 0);
+    for (int i = 0; i < FRAMES - 1; i++) check(&b[i], 1);   /* every buffer released exactly once */
+    check(&b[FRAMES - 1], 0);                               /* the shown one stays */
 }
 
+/* the same for a synchronized subsurface (its release also waits for the parent's commit) */
 static void never_waits_sync_child(void) {
     struct surface root, child;
     enum { FRAMES = 40 };
     struct wl_resource b[FRAMES];
     surface_init(&root, ROLE_TOPLEVEL, NULL);
     surface_init(&child, ROLE_SUBSURFACE, &root);
-    g_fps_limit = 60;
+    g_fps_limit = 30;
     for (int i = 0; i < FRAMES; i++) {
         buffer_init(&b[i]);
         present(&b[i]);
         commit(&child, &b[i]);
         commit(&root, NULL);
-        assert(child.releases_pending <= RELEASE_PACE_DEPTH);
+        if (child.releases_pending > RELEASE_PACE_DEPTH) { fprintf(stderr, "queue %d deep at frame %d\n", child.releases_pending, i); exit(1); }
     }
     int released = 0;
     for (int i = 0; i < FRAMES; i++) released += b[i].releases;
     assert(released == FRAMES - 1 - RELEASE_PACE_DEPTH);
-    present(&b[0]);
     check(&b[FRAMES - 1], 0);
 }
 
+/* Working paths: a client with a fixed pool (gamescope, a WSI swapchain) waits for a release before it reuses a
+ * buffer, so its queue never gets as deep as the cap, even with a pool exactly as deep as it: every release stays
+ * paced to the limit and nothing is logged. */
 static void deep_fixed_pool_stays_paced(void) {
     struct surface s;
     enum { POOL = RELEASE_PACE_DEPTH, FRAMES = 120 };
     struct wl_resource b[POOL];
     int used[POOL] = {0};
     surface_init(&s, ROLE_TOPLEVEL, NULL);
-    g_fps_limit = 60;
-    const int64_t interval = 1000000000LL / 60;
+    g_fps_limit = 30;
+    const int64_t interval = 1000000000LL / 30;
     for (int i = 0; i < POOL; i++) buffer_init(&b[i]);
     const int64_t start = g_now;
     for (int i = 0; i < FRAMES; i++) {
@@ -368,7 +391,7 @@ static void deep_fixed_pool_stays_paced(void) {
         assert(s.releases_pending < POOL);
     }
     assert(g_pace_logs == 0);
-    assert(g_now - start >= (FRAMES - POOL) * interval - interval);
+    assert(g_now - start >= (FRAMES - POOL) * interval - interval);   /* still held to 30 fps */
 }
 
 int main(int argc, char **argv) {

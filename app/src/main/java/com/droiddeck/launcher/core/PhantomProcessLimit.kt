@@ -126,6 +126,40 @@ object PhantomProcessLimit {
     fun fixSentence(context: Context, sdk: Int = Build.VERSION.SDK_INT): String =
         context.getString(if (hasDeveloperToggle(sdk)) R.string.phantom_fix_toggle else R.string.phantom_fix_no_toggle)
 
+    private const val PREF_DESKTOP_PROMPT = "desktop-prompt-seen"
+
+    /** Desktop mode runs ~40 processes, past the limit's 32: ask once before a desktop
+     *  start while the limit is not off. [seen] is the status the prompt was last shown for. */
+    fun desktopPromptDue(status: PhantomProcessStatus, seen: String?): Boolean = blocksSteam(status) && seen != status.name
+
+    /** What to keep as "seen" after a start attempt: cleared once the limit is off, so turning it on again asks again. */
+    fun desktopPromptSeen(status: PhantomProcessStatus, seen: String?, shown: Boolean): String? = when {
+        !blocksSteam(status) -> null
+        shown -> status.name
+        else -> seen
+    }
+
+    /** True when the prompt is due now; records it as shown (dismissing it counts) or clears it when the limit is off. */
+    fun takeDesktopPrompt(context: Context, status: PhantomProcessStatus): Boolean {
+        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val seen = prefs.getString(PREF_DESKTOP_PROMPT, null)
+        val due = desktopPromptDue(status, seen)
+        val next = desktopPromptSeen(status, seen, due)
+        if (next != seen) prefs.edit().apply { if (next == null) remove(PREF_DESKTOP_PROMPT) else putString(PREF_DESKTOP_PROMPT, next) }.apply()
+        return due
+    }
+
+    /** The bridge server died by a SIGKILL the app did not send, memory was not low, and the limit is not off:
+     *  the limit's trim kills the oldest child processes first (proot and the server), so it is the likely cause. */
+    fun closedSession(killedBySystem: Boolean, lowMemory: Boolean, status: PhantomProcessStatus): Boolean =
+        killedBySystem && !lowMemory && blocksSteam(status)
+
+    /** Appended to the server log's "killed by the system" line (Send logs) when [closedSession] holds. */
+    fun killNote(status: PhantomProcessStatus): String =
+        "; Android's child-process limit was not off (Phantom proc monitor ${status.name.lowercase()}), and it kills the " +
+            "oldest child processes first (proot, this server): very likely that limit. Fix: Developer options > " +
+            "Disable child process restrictions (Android 14+), or Wireless debugging on Android 12/13"
+
     fun reportValue(status: PhantomProcessStatus): String = when (status) {
         PhantomProcessStatus.DISABLED -> "disabled (good - the OS will not kill the session's children)"
         PhantomProcessStatus.ENABLED -> "ENABLED (the OS may kill the session with no log; turn off Restrict child processes)"

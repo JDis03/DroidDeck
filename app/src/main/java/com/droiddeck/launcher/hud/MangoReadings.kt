@@ -107,7 +107,7 @@ internal class MangoReadings(private val sessionDir: File, private val rootDir: 
         return Memory((total - available) * 1024, total * 1024, (swapTotal - swapFree) * 1024, swapTotal * 1024)
     }
 
-    /** The KGSL total DroidDeck shares with the session (GpuMemComponent). */
+    /** The KGSL total DroidDeck shares with the session (GpuMemComponent); 0 (no KGSL, as on Mali) is no reading. */
     fun vramBytes(): Long? = fresh(File(rootDir, VRAM_FILE), VRAM_FRESH_MS)?.let(::readLong)?.takeIf { it > 0 }
 
     fun battery(): Battery? {

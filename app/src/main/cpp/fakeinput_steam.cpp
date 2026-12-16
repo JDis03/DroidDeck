@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <linux/futex.h>
 #include <iostream>
 #include <memory>
 #include <mutex>
@@ -19,13 +20,14 @@
 #include <unordered_map>
 #include <vector>
 
+#include "fakeinput_pacing.h"
+
 #include <dirent.h>
 #include <dlfcn.h>
 #ifdef __GLIBC__
 #include <gnu/lib-names.h>
 #endif
 #include <fcntl.h>
-#include <linux/futex.h>
 #include <linux/input.h>
 #include <linux/joystick.h>
 #include <linux/uinput.h>
@@ -513,7 +515,11 @@ send_vibration(int strong, int weak, uint16_t duration_ms, uint16_t slot) {
 
   struct sockaddr_un addr = {};
   addr.sun_family = AF_UNIX;
-  const char *name = "droiddeck-rumble";
+  // The app's abstract socket (RumbleComponent.socketName): per package, so builds installed side
+  // by side don't share one.
+  const char *name = getenv("FAKE_EVDEV_RUMBLE_SOCKET");
+  if (!name || !*name || strlen(name) >= sizeof(addr.sun_path) - 1)
+    name = "droiddeck-rumble";
   memcpy(addr.sun_path + 1, name, strlen(name));
   socklen_t addrlen = offsetof(struct sockaddr_un, sun_path) + 1 + strlen(name);
 
@@ -710,19 +716,6 @@ ring_header_is_valid(const FakeInputRingHeader *ring) {
          ring->version == FAKE_INPUT_RING_VERSION &&
          ring->event_size == FAKE_INPUT_EVENT_SIZE &&
          ring->capacity == FAKE_INPUT_RING_CAPACITY;
-}
-
-__attribute__((visibility("hidden"))) static int ring_wait(const FakeInputRingHeader *ring, uint64_t seen, long ns) {
-  struct timespec wait = {0, ns};
-  if (syscall(SYS_futex, &ring->write_seq, FUTEX_WAIT, static_cast<uint32_t>(seen), &wait, nullptr, 0) == 0 ||
-      errno == EAGAIN || errno == ETIMEDOUT)
-    return 0;
-  if (errno == EINTR) return -1;
-  return nanosleep(&wait, nullptr);
-}
-
-__attribute__((visibility("hidden"))) static void ring_wake(const FakeInputRingHeader *ring) {
-  syscall(SYS_futex, &ring->write_seq, FUTEX_WAKE, INT_MAX, nullptr, nullptr, 0);
 }
 
 struct SnapshotState {
@@ -1181,7 +1174,6 @@ __attribute__((visibility("hidden"))) static void flush_uinput(UinputWriter &w) 
   __atomic_thread_fence(__ATOMIC_RELEASE);
   __atomic_store_n(&ring->snapshot_seq, sequence + 2, __ATOMIC_RELEASE);
   __atomic_store_n(&ring->write_seq, write_seq, __ATOMIC_RELEASE);
-  ring_wake(ring);
 }
 
 __attribute__((visibility("hidden"))) static ssize_t
@@ -1371,7 +1363,9 @@ struct DeckImu {
   uint32_t latency;
   uint32_t remote_imu_mode;
   uint32_t remote_imu_pid;
+  uint32_t wake;  // bumped + futex-woken by FakeInputWriter after every publish, see fakeinput_pacing.h
 };
+static_assert(offsetof(DeckImu, wake) == 60, "DeckImu::wake matches FakeInputWriter");
 static_assert(offsetof(DeckImu, pad_type) == FAKE_INPUT_RING_PAD_TYPE_OFFSET,
                 "DeckImu::pad_type matches FakeInputWriter and the ring reader");
 static_assert(offsetof(DeckImu, latency) == 48, "DeckImu::latency matches FakeInputWriter");
@@ -1555,12 +1549,6 @@ __attribute__((visibility("hidden"))) static void sleep_us(int us) {
   nanosleep(&interval, nullptr);
 }
 
-__attribute__((visibility("hidden"))) static void
-report_wait(const FakeInputRingHeader *ring, bool fresh, uint64_t seen, int us) {
-  if (fresh) ring_wait(ring, seen, us * 1000L);
-  else sleep_us(us);
-}
-
 __attribute__((visibility("hidden"))) static uint64_t monotonic_us() {
   struct timespec now;
   clock_gettime(CLOCK_MONOTONIC, &now);
@@ -1610,11 +1598,28 @@ __attribute__((visibility("hidden"))) static bool process_reads_pads() {
   return known == 1;
 }
 
+// Idle pad reports: FAKE_PAD_HEARTBEAT_HZ (default 250) is the rate the report threads keep up while the input is
+// unchanged; 0 = send every interval like before.
+__attribute__((visibility("hidden"))) static uint64_t pad_heartbeat_hz() {
+  static uint64_t hz = [] {
+    const char *value = getenv("FAKE_PAD_HEARTBEAT_HZ");
+    if (!value || !*value) return fakepad::kDefaultHeartbeatHz;
+    long parsed = strtol(value, nullptr, 10);
+    return parsed < 0 ? fakepad::kDefaultHeartbeatHz : static_cast<uint64_t>(std::min(parsed, 1000L));
+  }();
+  return hz;
+}
+
 __attribute__((constructor)) static void log_client_start() {
   config();
-  if (process_is_steam_client())
+  if (process_is_steam_client()) {
     Logger::log("loaded in the Steam client: deck %s, ring slot 0 %s\n", fake_deck_enabled() ? "on" : "off",
                 get_ring_path_for_slot(0).empty() ? "(none configured)" : get_ring_path_for_slot(0).c_str());
+    if (pad_heartbeat_hz())
+      Logger::log("pad reports: on change, heartbeat %llu Hz\n", (unsigned long long)pad_heartbeat_hz());
+    else
+      Logger::log("pad reports: every interval (heartbeat 0)\n");
+  }
 }
 
 __attribute__((visibility("hidden"))) static bool is_deck_hidraw_path(const char *pathname) {
@@ -1723,34 +1728,6 @@ build_deck_report(uint8_t *report, uint32_t packet, uint32_t buttons, const int3
   put16(report + 54, stick(-axes[3]));
 }
 
-__attribute__((visibility("hidden"))) static void *deck_report_thread(void *arg) {
-  auto *deck = static_cast<std::shared_ptr<DeckHidraw> *>(arg);
-  std::shared_ptr<DeckHidraw> self = *deck;
-  delete deck;
-  uint32_t packet = 0;
-  SnapshotState snap;
-  uint32_t buttons = 0;
-  int32_t axes[8] = {};
-  DeckExtras extras;
-  while (live_pad_type() == PAD_TYPE_DECK) {
-    bool fresh = read_snapshot(self->ring, snap);
-    if (fresh && snap.generation == ring_generation(self->ring)) {
-      buttons = snap.buttons;
-      memcpy(axes, snap.axes, sizeof(axes));
-    }
-    read_deck_extras(*self, extras);
-    uint8_t report[DECK_REPORT_BYTES];
-    build_deck_report(report, ++packet, buttons, axes, extras);
-    if (send(self->peer, report, sizeof(report), MSG_DONTWAIT | MSG_NOSIGNAL) < 0 &&
-        errno != EAGAIN && errno != EWOULDBLOCK)
-      break;
-    report_wait(self->ring, fresh, snap.write_seq, controller_report_interval_us(DECK_REPORT_INTERVAL_US));
-  }
-  syscall(SYS_close, self->peer);
-  munmap(self->ring, self->mapping_size);
-  return nullptr;
-}
-
 static constexpr int SONY_REPORT_BYTES = 64;
 static constexpr int SONY_TOUCH_WIDTH = 1920;
 static constexpr int SONY_TOUCH_HEIGHT_DS4 = 942, SONY_TOUCH_HEIGHT_DUALSENSE = 1080;
@@ -1837,36 +1814,8 @@ build_sony_report(uint8_t *report, uint8_t model, uint32_t packet, uint64_t elap
   }
 }
 
-__attribute__((visibility("hidden"))) static void *sony_report_thread(void *arg) {
-  auto *holder = static_cast<std::shared_ptr<DeckHidraw> *>(arg);
-  std::shared_ptr<DeckHidraw> self = *holder;
-  delete holder;
-  uint32_t type = self->sony == 4 ? PAD_TYPE_DS4 : PAD_TYPE_DUALSENSE;
-  uint32_t packet = 0;
-  SnapshotState snap;
-  uint32_t buttons = 0;
-  int32_t axes[8] = {};
-  DeckExtras extras;
-  SonyTouch touch;
-  const uint64_t start_us = monotonic_us();
-  while (live_pad_type() == type) {
-    bool fresh = read_snapshot(self->ring, snap);
-    if (fresh && snap.generation == ring_generation(self->ring)) {
-      buttons = snap.buttons;
-      memcpy(axes, snap.axes, sizeof(axes));
-    }
-    read_deck_extras(*self, extras);
-    uint8_t report[SONY_REPORT_BYTES];
-    build_sony_report(report, self->sony, ++packet, monotonic_us() - start_us, buttons, axes, extras, touch);
-    if (send(self->peer, report, sizeof(report), MSG_DONTWAIT | MSG_NOSIGNAL) < 0 &&
-        errno != EAGAIN && errno != EWOULDBLOCK)
-      break;
-    report_wait(self->ring, fresh, snap.write_seq, controller_report_interval_us(DECK_REPORT_INTERVAL_US));
-  }
-  syscall(SYS_close, self->peer);
-  munmap(self->ring, self->mapping_size);
-  return nullptr;
-}
+__attribute__((visibility("hidden"))) static void *deck_report_thread(void *arg);
+__attribute__((visibility("hidden"))) static void *sony_report_thread(void *arg);
 
 __attribute__((visibility("hidden"))) static int open_deck_hidraw(int flags, uint8_t sony = 0) {
   const char *path = sony == 4 ? DS4_HIDRAW_PATH : sony == 5 ? DUALSENSE_HIDRAW_PATH : DECK_HIDRAW_PATH;
@@ -1961,27 +1910,6 @@ __attribute__((visibility("hidden"))) static bool read_triton_state(const DeckHi
   return false;
 }
 
-__attribute__((visibility("hidden"))) static void *triton_report_thread(void *arg) {
-  auto *holder = static_cast<std::shared_ptr<DeckHidraw> *>(arg);
-  std::shared_ptr<DeckHidraw> self = *holder;
-  delete holder;
-  uint8_t report[TRITON_REPORT_ID_BYTES + 64] = {};
-  uint8_t report_id = 0x45;
-  size_t length = TRITON_STATE_BYTES;
-  while (triton_connected()) {
-    if (read_triton_state(*self, report_id, report + 1, length)) {
-      report[0] = report_id;
-      if (send(self->peer, report, length + 1, MSG_DONTWAIT | MSG_NOSIGNAL) < 0 &&
-          errno != EAGAIN && errno != EWOULDBLOCK)
-        break;
-    }
-    sleep_us(controller_report_interval_us(TRITON_REPORT_INTERVAL_US));
-  }
-  syscall(SYS_close, self->peer);
-  munmap(self->ring, self->mapping_size);
-  return nullptr;
-}
-
 static constexpr uint32_t TRITON_A = 0x00000001, TRITON_B = 0x00000002, TRITON_X = 0x00000004,
                           TRITON_Y = 0x00000008, TRITON_QAM = 0x00000010, TRITON_R3 = 0x00000020,
                           TRITON_VIEW = 0x00000040, TRITON_R4 = 0x00000080, TRITON_R5 = 0x00000100,
@@ -2049,33 +1977,180 @@ build_triton_report(uint8_t *report, uint32_t packet, uint64_t elapsed_us, uint3
   }
 }
 
-__attribute__((visibility("hidden"))) static void *triton_pad_thread(void *arg) {
-  auto *holder = static_cast<std::shared_ptr<DeckHidraw> *>(arg);
-  std::shared_ptr<DeckHidraw> self = *holder;
-  delete holder;
-  uint32_t packet = 0;
-  SnapshotState snap;
+// ---- paced report loops (fakeinput_pacing.h) ----
+
+// The futex word the report threads sleep on while the pad is idle, and the check that the writer really wakes it.
+struct PadWake {
+  const uint32_t *word = nullptr;
+  uint32_t waited_on = 0;
+  bool timed_out = false;
+  int unwoken = 0;  // changes seen after a timeout although the word never moved
+  bool logged = false;
+
+  uint32_t load() const { return word ? __atomic_load_n(word, __ATOMIC_ACQUIRE) : 0; }
+  bool degraded() const { return unwoken >= 3; }
+  void changed_seen(bool changed) {
+    if (!changed || !word || !timed_out || load() != waited_on) return;
+    if (++unwoken >= 3 && !logged) {
+      logged = true;
+      Logger::log("pad reports: the writer does not wake the wake word, polling at the report interval\n");
+    }
+  }
+  void wait(uint32_t expected, uint64_t timeout_us, uint64_t interval_us) {
+    waited_on = expected;
+    if (!word || degraded()) {
+      timed_out = false;
+      sleep_us(static_cast<int>(std::min(timeout_us, interval_us)));
+      return;
+    }
+    struct timespec limit = {static_cast<time_t>(timeout_us / 1000000), static_cast<long>(timeout_us % 1000000 * 1000)};
+    long rc = syscall(SYS_futex, word, FUTEX_WAIT, expected, &limit, nullptr, 0);  // shared: the app writes the word
+    timed_out = rc < 0 && errno == ETIMEDOUT;
+  }
+};
+
+struct PadInput {
   uint32_t buttons = 0;
   int32_t axes[8] = {};
   DeckExtras extras;
-  const uint64_t start_us = monotonic_us();
-  while (live_pad_type() == PAD_TYPE_STEAM) {
-    bool fresh = read_snapshot(self->ring, snap);
-    if (fresh && snap.generation == ring_generation(self->ring)) {
-      buttons = snap.buttons;
-      memcpy(axes, snap.axes, sizeof(axes));
+  bool operator==(const PadInput &o) const {
+    return buttons == o.buttons && !memcmp(axes, o.axes, sizeof(axes)) && !memcmp(&extras, &o.extras, sizeof(extras));
+  }
+};
+static_assert(sizeof(DeckExtras) == 28, "DeckExtras is compared bytewise");
+
+__attribute__((visibility("hidden"))) static const uint32_t *deck_wake_word(const DeckHidraw &deck) {
+  if (!pad_heartbeat_hz() || deck.mapping_size < FAKE_INPUT_RING_SIZE + DECK_IMU_BLOCK_SIZE) return nullptr;
+  return &reinterpret_cast<const DeckImu *>(reinterpret_cast<const uint8_t *>(deck.ring) + FAKE_INPUT_RING_SIZE)->wake;
+}
+
+// Deck, DualShock/DualSense and the emulated Steam Controller: one snapshot + extras -> one report per pass.
+struct PadLoopEnv {
+  enum Kind { DECK, SONY, TRITON_PAD } kind;
+  DeckHidraw &self;
+  PadWake wake;
+  uint32_t packet = 0;
+  SnapshotState snap;
+  PadInput cur, last;
+  bool have_last = false;
+  SonyTouch touch;
+  uint32_t type = PAD_TYPE_DECK;
+  uint64_t start_us = monotonic_us();
+
+  PadLoopEnv(Kind k, DeckHidraw &deck) : kind(k), self(deck) {
+    wake.word = deck_wake_word(deck);
+    if (k == SONY) type = deck.sony == 4 ? PAD_TYPE_DS4 : PAD_TYPE_DUALSENSE;
+    if (k == TRITON_PAD) type = PAD_TYPE_STEAM;
+  }
+  bool alive() { return live_pad_type() == type; }
+  uint32_t wake_word() { return wake.load(); }
+  bool can_wait() { return wake.word != nullptr; }
+  bool read() {
+    if (read_snapshot(self.ring, snap) && snap.generation == ring_generation(self.ring)) {
+      cur.buttons = snap.buttons;
+      memcpy(cur.axes, snap.axes, sizeof(cur.axes));
     }
-    read_deck_extras(*self, extras);
-    uint8_t report[TRITON_REPORT_ID_BYTES + TRITON_STATE_BYTES];
-    report[0] = TRITON_STATE_WIRED;
-    build_triton_report(report + 1, ++packet, monotonic_us() - start_us, buttons, axes, extras);
-    if (send(self->peer, report, sizeof(report), MSG_DONTWAIT | MSG_NOSIGNAL) < 0 &&
-        errno != EAGAIN && errno != EWOULDBLOCK)
-      break;
-    report_wait(self->ring, fresh, snap.write_seq, controller_report_interval_us(TRITON_REPORT_INTERVAL_US));
+    read_deck_extras(self, cur.extras);
+    bool changed = !have_last || !(cur == last);
+    last = cur;
+    have_last = true;
+    wake.changed_seen(changed);
+    return changed;
+  }
+  uint64_t now_us() { return monotonic_us(); }
+  uint64_t interval_us() {
+    return controller_report_interval_us(kind == TRITON_PAD ? TRITON_REPORT_INTERVAL_US : DECK_REPORT_INTERVAL_US);
+  }
+  void sleep_us(uint64_t us) { ::sleep_us(static_cast<int>(us)); }
+  void wait_wake(uint32_t expected, uint64_t timeout_us) { wake.wait(expected, timeout_us, interval_us()); }
+  bool send() {
+    ssize_t sent;
+    if (kind == DECK) {
+      uint8_t report[DECK_REPORT_BYTES];
+      build_deck_report(report, ++packet, cur.buttons, cur.axes, cur.extras);
+      sent = ::send(self.peer, report, sizeof(report), MSG_DONTWAIT | MSG_NOSIGNAL);
+    } else if (kind == SONY) {
+      uint8_t report[SONY_REPORT_BYTES];
+      build_sony_report(report, self.sony, ++packet, monotonic_us() - start_us, cur.buttons, cur.axes, cur.extras, touch);
+      sent = ::send(self.peer, report, sizeof(report), MSG_DONTWAIT | MSG_NOSIGNAL);
+    } else {
+      uint8_t report[TRITON_REPORT_ID_BYTES + TRITON_STATE_BYTES];
+      report[0] = TRITON_STATE_WIRED;
+      build_triton_report(report + 1, ++packet, monotonic_us() - start_us, cur.buttons, cur.axes, cur.extras);
+      sent = ::send(self.peer, report, sizeof(report), MSG_DONTWAIT | MSG_NOSIGNAL);
+    }
+    return !(sent < 0 && errno != EAGAIN && errno != EWOULDBLOCK);
+  }
+};
+
+// The real Steam Controller behind us (remote state block): forward its own reports, only when it published one.
+struct TritonRemoteEnv {
+  DeckHidraw &self;
+  PadWake wake;
+  uint8_t report[TRITON_REPORT_ID_BYTES + 64] = {};
+  uint8_t last[TRITON_REPORT_ID_BYTES + 64] = {};
+  size_t last_length = 0;
+  uint8_t report_id = 0x45;
+  size_t length = TRITON_STATE_BYTES;
+  bool valid = false;
+
+  explicit TritonRemoteEnv(DeckHidraw &deck) : self(deck) { wake.word = deck_wake_word(deck); }
+  bool alive() { return triton_connected(); }
+  uint32_t wake_word() { return wake.load(); }
+  bool can_wait() { return wake.word != nullptr; }
+  bool read() {
+    valid = read_triton_state(self, report_id, report + 1, length);
+    if (!valid) return false;
+    report[0] = report_id;
+    bool changed = length + 1 != last_length || memcmp(report, last, length + 1);
+    memcpy(last, report, length + 1);
+    last_length = length + 1;
+    wake.changed_seen(changed);
+    return changed;
+  }
+  uint64_t now_us() { return monotonic_us(); }
+  uint64_t interval_us() { return controller_report_interval_us(TRITON_REPORT_INTERVAL_US); }
+  void sleep_us(uint64_t us) { ::sleep_us(static_cast<int>(us)); }
+  void wait_wake(uint32_t expected, uint64_t timeout_us) { wake.wait(expected, timeout_us, interval_us()); }
+  bool send() {
+    if (!valid) return true;
+    ssize_t sent = ::send(self.peer, report, length + 1, MSG_DONTWAIT | MSG_NOSIGNAL);
+    return !(sent < 0 && errno != EAGAIN && errno != EWOULDBLOCK);
+  }
+};
+
+__attribute__((visibility("hidden"))) static void run_pad_thread(int kind, void *arg) {
+  auto *holder = static_cast<std::shared_ptr<DeckHidraw> *>(arg);
+  std::shared_ptr<DeckHidraw> self = *holder;
+  delete holder;
+  if (kind < 0) {
+    TritonRemoteEnv env(*self);
+    fakepad::run_paced_loop(env, fakepad::Pacer(pad_heartbeat_hz()));
+  } else {
+    PadLoopEnv env(static_cast<PadLoopEnv::Kind>(kind), *self);
+    fakepad::run_paced_loop(env, fakepad::Pacer(pad_heartbeat_hz()));
   }
   syscall(SYS_close, self->peer);
   munmap(self->ring, self->mapping_size);
+}
+
+__attribute__((visibility("hidden"))) static void *deck_report_thread(void *arg) {
+  run_pad_thread(PadLoopEnv::DECK, arg);
+  return nullptr;
+}
+
+__attribute__((visibility("hidden"))) static void *sony_report_thread(void *arg) {
+  run_pad_thread(PadLoopEnv::SONY, arg);
+  return nullptr;
+}
+
+__attribute__((visibility("hidden"))) static void *triton_pad_thread(void *arg) {
+  run_pad_thread(PadLoopEnv::TRITON_PAD, arg);
+  return nullptr;
+}
+
+__attribute__((visibility("hidden"))) static void *triton_report_thread(void *arg) {
+  run_pad_thread(-1, arg);
   return nullptr;
 }
 
@@ -2304,18 +2379,48 @@ __attribute__((visibility("hidden"))) static bool read_touch_report(TouchRingFil
   return false;
 }
 
+// The touch controller: the app writes a whole report to the touch ring (report_seq is the futex word).
+struct TouchEnv {
+  DeckHidraw &self;
+  TouchRingFile *ring;
+  PadWake wake;
+  uint8_t report[TOUCH_REPORT_BYTES] = {};
+  uint8_t last[TOUCH_REPORT_BYTES] = {};
+  bool have_last = false;
+
+  TouchEnv(DeckHidraw &deck, TouchRingFile *touch) : self(deck), ring(touch) {
+    // report_seq is a little-endian u64 at offset 8: its low half is the 4-byte aligned word the app changes last
+    if (touch && pad_heartbeat_hz()) wake.word = reinterpret_cast<const uint32_t *>(&touch->report_seq);
+  }
+  bool alive() { return touch_plugged(); }
+  uint32_t wake_word() { return wake.load(); }
+  bool can_wait() { return wake.word != nullptr; }
+  bool read() {
+    read_touch_report(ring, report);
+    bool changed = !have_last || memcmp(report, last, sizeof(report));
+    memcpy(last, report, sizeof(report));
+    have_last = true;
+    wake.changed_seen(changed);
+    return changed;
+  }
+  uint64_t now_us() { return monotonic_us(); }
+  uint64_t interval_us() { return low_latency(LATENCY_TOUCH) ? LOW_LATENCY_REPORT_INTERVAL_US : TOUCH_REPORT_INTERVAL_US; }
+  void sleep_us(uint64_t us) { ::sleep_us(static_cast<int>(us)); }
+  void wait_wake(uint32_t expected, uint64_t timeout_us) { wake.wait(expected, timeout_us, interval_us()); }
+  bool send() {
+    ssize_t sent = ::send(self.peer, report, sizeof(report), MSG_DONTWAIT | MSG_NOSIGNAL);
+    return !(sent < 0 && errno != EAGAIN && errno != EWOULDBLOCK);
+  }
+};
+
 __attribute__((visibility("hidden"))) static void *touch_report_thread(void *arg) {
   auto *holder = static_cast<std::shared_ptr<DeckHidraw> *>(arg);
   std::shared_ptr<DeckHidraw> self = *holder;
   delete holder;
   TouchRingFile *ring = touch_ring();
-  uint8_t report[TOUCH_REPORT_BYTES] = {};
-  while (touch_plugged()) {
-    read_touch_report(ring, report);
-    if (send(self->peer, report, sizeof(report), MSG_DONTWAIT | MSG_NOSIGNAL) < 0 &&
-        errno != EAGAIN && errno != EWOULDBLOCK)
-      break;
-    sleep_us(low_latency(LATENCY_TOUCH) ? LOW_LATENCY_REPORT_INTERVAL_US : TOUCH_REPORT_INTERVAL_US);
+  {
+    TouchEnv env(*self, ring);
+    fakepad::run_paced_loop(env, fakepad::Pacer(pad_heartbeat_hz()));
   }
   syscall(SYS_close, self->peer);
   touch_state([](TouchRingFile &r) { if (r.opened) r.opened--; });
@@ -3999,6 +4104,32 @@ EXPORT int close(int fd) {
 static constexpr int kMaxRingWaitMs = 2;
 static constexpr int kLowLatencyRingWaitUs = 250;
 
+// The wake word FakeInputWriter bumps and futex-wakes after every publish to a controller ring (DeckImu::wake), or
+// nullptr for a virtual pad (written in-process, no wake word) or FAKE_EVDEV_READ_WAKE=0 (sleep the backoff as before).
+__attribute__((visibility("hidden"))) static const uint32_t *read_wake_word(const FakeController &fake) {
+  static const bool enabled = [] {
+    const char *value = getenv("FAKE_EVDEV_READ_WAKE");
+    return !(value && value[0] == '0');
+  }();
+  if (!enabled || fake.uinput || !fake.ring || fake.mapping_size < FAKE_INPUT_RING_SIZE + DECK_IMU_BLOCK_SIZE)
+    return nullptr;
+  return &reinterpret_cast<const DeckImu *>(reinterpret_cast<const uint8_t *>(fake.ring) + FAKE_INPUT_RING_SIZE)->wake;
+}
+
+// An idle blocking read: sleep up to the backoff, or less when the writer moves the wake word away from [seen].
+// Same return as nanosleep (-1 + EINTR on a signal); a futex the kernel refuses falls back to nanosleep.
+__attribute__((visibility("hidden"))) static int read_wait(const uint32_t *word, uint32_t seen, long ns) {
+  struct timespec wait = {0, ns};
+  if (!word) return nanosleep(&wait, nullptr);
+#ifdef __GLIBC__
+  pthread_testcancel();  // nanosleep was a cancellation point, the raw futex is not
+#endif
+  long rc = syscall(SYS_futex, word, FUTEX_WAIT, seen, &wait, nullptr, 0);  // shared: the app writes the word
+  if (rc == 0 || errno == EAGAIN || errno == ETIMEDOUT) return 0;
+  if (errno == EINTR) return -1;
+  return nanosleep(&wait, nullptr);
+}
+
 static ssize_t copy_input_events(void *buf, const struct input_event *events, size_t count) {
   size_t bytes = count * sizeof(struct input_event);
   struct iovec local = {const_cast<struct input_event *>(events), bytes};
@@ -4040,6 +4171,9 @@ static ssize_t read_input(int fd, void *buf, size_t count) {
       errno = ENODEV;
       return -1;
     }
+    // Read the wake word before the ring: a publish after this load moves the word, so the wait below cannot miss it.
+    const uint32_t *wake = read_wake_word(fake);
+    const uint32_t wake_seen = wake ? __atomic_load_n(wake, __ATOMIC_ACQUIRE) : 0;
     bool idle = false;
     for (int attempt = 0; attempt < 8; ++attempt) {
       size_t requested = count / sizeof(struct input_event);
@@ -4111,14 +4245,8 @@ static ssize_t read_input(int fd, void *buf, size_t count) {
       errno = EAGAIN;
       return -1;
     }
-    const FakeInputRingHeader *ring = fake.ring;
-    uint64_t seen = fake.read_seq;
     guard.unlock();
-#ifdef __GLIBC__
-    pthread_testcancel();
-#endif
-    struct timespec sleep_time = {0, backoff_ns};
-    int result = idle ? ring_wait(ring, seen, backoff_ns) : nanosleep(&sleep_time, nullptr);
+    int result = read_wait(idle ? wake : nullptr, wake_seen, backoff_ns);
     guard.lock();
     if (result < 0) return -1;
     if (low_latency(LATENCY_CONTROLLER)) backoff_ns = kLowLatencyRingWaitUs * 1000;

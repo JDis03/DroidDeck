@@ -45,6 +45,9 @@ ls -l *.pkg.tar.*
 cd "$WORK"
 g++ -std=c++17 -Wall -Wextra -Werror -UNDEBUG -I pkg/arch/src/gamescope/src \
   tools/gamescope/tests/nested-swapchain.cpp -o pkg/test-nested-swapchain
+g++ -std=c++17 -Wall -Wextra -Werror -UNDEBUG -I pkg/arch/src/gamescope/src \
+  tools/gamescope/tests/nested-composite.cpp -o pkg/test-nested-composite
+pkg/test-nested-composite
 pkg/test-nested-swapchain
 rm -rf out && mkdir -p out/usr/local/bin
 PKG=$(ls pkg/arch/gamescope-*.pkg.tar.* | grep -v -- '-debug-' | head -1)

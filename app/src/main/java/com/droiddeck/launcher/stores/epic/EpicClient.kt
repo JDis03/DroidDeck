@@ -414,8 +414,11 @@ object EpicClient {
         override fun isRedirect(url: String): Boolean =
             url == redirect || url.startsWith("$redirect?") || url.startsWith("$redirect#")
 
-        override fun finish(activity: StoreLoginActivity, view: android.webkit.WebView, url: String): String? =
-            if (deliver(url)) null else activity.getString(R.string.epic_client_sign_in_failed)
+        override fun finish(activity: StoreLoginActivity, view: android.webkit.WebView, url: String): String? {
+            if (deliver(url)) return null
+            activity.failureReason = "the Epic launcher did not take the sign-in"
+            return activity.getString(R.string.epic_client_sign_in_failed)
+        }
     }
 
     private val SIGN_IN_HOSTS = setOf("www.epicgames.com", "epicgames.com")

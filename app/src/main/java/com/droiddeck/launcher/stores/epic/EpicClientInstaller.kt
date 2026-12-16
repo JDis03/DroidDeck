@@ -77,11 +77,48 @@ internal object EpicClientSources {
         Package("pool/main/liby/libyuv/libyuv0_0.0.1904.20250204-1_amd64.deb", "1a6827fe94fa5572a032332df7313ed408e9c0ad78f3a1248391bddc6d920ef2", 173700L),
     )
 
-    fun launcher(): Source? {
-        val location = redirect(LAUNCHER_URL) ?: return null
-        val version = launcherVersion(location) ?: return null
-        return Source(location, version)
+    /** What Epic's launcher endpoint said. [Gone] = Epic answered but does not offer the Linux launcher (404/410). */
+    sealed class Lookup {
+        class Found(val source: Source) : Lookup()
+        class Gone(val status: Int, val epicError: String?) : Lookup()
+        class Failed(val why: String) : Lookup()
+
+        fun describe(): String = when (this) {
+            is Found -> "found ${source.version}"
+            is Gone -> "Epic answered HTTP $status" + (epicError?.let { " ($it)" } ?: "") + ": it does not offer the Linux launcher right now"
+            is Failed -> "could not read Epic's answer: $why"
+        }
     }
+
+    fun messageFor(lookup: Lookup): Int =
+        if (lookup is Lookup.Gone) R.string.epic_client_not_offered else R.string.epic_client_unreachable
+
+    fun interpretLauncherAnswer(url: String, status: Int, location: String?, epicError: String?): Lookup {
+        if (status == 404 || status == 410) return Lookup.Gone(status, epicError)
+        if (status !in 300..399 || location == null) return Lookup.Failed("HTTP $status" + (epicError?.let { " ($it)" } ?: ""))
+        val target = runCatching { URI(url).resolve(location).toString() }.getOrNull() ?: return Lookup.Failed("HTTP $status with an unreadable redirect")
+        val version = launcherVersion(target) ?: return Lookup.Failed("HTTP $status redirected to an address without a launcher version")
+        return Lookup.Found(Source(target, version))
+    }
+
+    fun launcherLookup(): Lookup {
+        var conn: HttpURLConnection? = null
+        return try {
+            conn = (URL(LAUNCHER_URL).openConnection() as HttpURLConnection).apply {
+                instanceFollowRedirects = false
+                connectTimeout = 20_000
+                readTimeout = 20_000
+                setRequestProperty("User-Agent", USER_AGENT)
+            }
+            interpretLauncherAnswer(LAUNCHER_URL, conn.responseCode, conn.getHeaderField("Location"), conn.getHeaderField("x-epic-error-name"))
+        } catch (e: Exception) {
+            Lookup.Failed(e.javaClass.simpleName)
+        } finally {
+            runCatching { conn?.disconnect() }
+        }
+    }
+
+    fun launcher(): Source? = (launcherLookup() as? Lookup.Found)?.source
 
     fun launcherVersion(location: String): String? {
         val uri = runCatching { URI(location) }.getOrNull() ?: return null
@@ -104,25 +141,6 @@ internal object EpicClientSources {
         .mapNotNull { SUM.find(it.trim()) }
         .firstOrNull { it.groupValues[2].trim() == file }
         ?.groupValues?.get(1)?.lowercase()
-
-    private fun redirect(url: String): String? {
-        var conn: HttpURLConnection? = null
-        return try {
-            conn = (URL(url).openConnection() as HttpURLConnection).apply {
-                instanceFollowRedirects = false
-                connectTimeout = 20_000
-                readTimeout = 20_000
-                setRequestProperty("User-Agent", USER_AGENT)
-            }
-            val code = conn.responseCode
-            val location = conn.getHeaderField("Location")
-            if (code in 300..399 && location != null) URI(url).resolve(location).toString() else null
-        } catch (e: Exception) {
-            null
-        } finally {
-            runCatching { conn?.disconnect() }
-        }
-    }
 
     private fun text(url: String): String? {
         var conn: HttpURLConnection? = null
@@ -209,7 +227,12 @@ internal class EpicClientInstaller(private val app: Context) : DownloadQueue.Dow
     override fun run(handle: DownloadQueue.JobHandle): String? {
         handle.stage(DownloadStage.MANIFEST, app.getString(R.string.epic_client_checking))
         if (!LinuxRuntime.isInstalled(app)) throw IllegalStateException(app.getString(R.string.epic_client_no_runtime))
-        val launcher = EpicClientSources.launcher() ?: throw IllegalStateException(app.getString(R.string.epic_client_unreachable))
+        val lookup = EpicClientSources.launcherLookup()
+        if (lookup !is EpicClientSources.Lookup.Found) {
+            handle.log("Epic Games Launcher: ${lookup.describe()}")
+            throw IllegalStateException(app.getString(EpicClientSources.messageFor(lookup)))
+        }
+        val launcher = lookup.source
         val runtime = EpicClientSources.runtime() ?: throw IllegalStateException(app.getString(R.string.epic_client_unreachable))
         if (cancelled.get()) return null
         val state = EpicClient.stateDir(app)

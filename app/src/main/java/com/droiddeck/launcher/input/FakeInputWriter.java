@@ -88,6 +88,9 @@ public class FakeInputWriter {
     private static final int LATENCY_OFFSET = IMU_OFFSET + 48;
     private static final int REMOTE_IMU_MODE_OFFSET = IMU_OFFSET + 52;
     private static final int REMOTE_IMU_PID_OFFSET = IMU_OFFSET + 56;
+    // Wake word the report threads in the Steam client block on while the pad is idle (fakeinput_pacing.h). Every
+    // publish below bumps it and futex-wakes it, so a change reaches Steam at once instead of at the next heartbeat.
+    private static final int WAKE_OFFSET = IMU_OFFSET + 60;
     public static final int LATENCY_CONTROLLER = 1;
     public static final int LATENCY_TOUCH = 2;
     private static volatile int latency = 0;
@@ -149,7 +152,12 @@ public class FakeInputWriter {
 
     private static native void nativeStoreFence();
 
-    private static native void nativeWake(ByteBuffer ring, int offset);
+    /** Futex-wakes the 32-bit word at offset in a direct buffer (shared futex); bump adds 1 to it first. */
+    public static native void nativeWake(ByteBuffer buffer, int offset, boolean bump);
+
+    private static void wake(ByteBuffer ring) {
+        nativeWake(ring, WAKE_OFFSET, true);
+    }
 
     public static void storeFence() {
         nativeStoreFence();
@@ -402,6 +410,7 @@ public class FakeInputWriter {
                 ringSlot.data.putLong(RING_WRITE_SEQ_OFFSET, 0L);
                 clearSnapshotLocked(ringSlot.data);
                 ringSlot.data.putLong(RING_GENERATION_OFFSET, ringSlot.generation);
+                wake(ringSlot.data);
                 ringSlot.active = true;
                 Log.d(TAG, "Activated fake input ring for slot " + this.slot
                         + " generation=" + ringSlot.generation);
@@ -424,6 +433,7 @@ public class FakeInputWriter {
                 ringSlot.data.putLong(RING_WRITE_SEQ_OFFSET, 0L);
                 clearSnapshotLocked(ringSlot.data);
                 ringSlot.data.putLong(RING_GENERATION_OFFSET, ringSlot.generation);
+                wake(ringSlot.data);
                 Log.i(TAG, "Deactivated fake input ring for slot " + this.slot
                         + " generation=" + ringSlot.generation);
             }
@@ -457,7 +467,7 @@ public class FakeInputWriter {
             writeSnapshotLocked(ring);
             nativeStoreFence();
             ring.putLong(RING_WRITE_SEQ_OFFSET, writeSeq);
-            nativeWake(ring, RING_WRITE_SEQ_OFFSET);
+            wake(ring);
         }
         return true;
     }
@@ -507,6 +517,7 @@ public class FakeInputWriter {
             ring.putInt(IMU_OFFSET, IMU_MAGIC);
             nativeStoreFence();
             ring.putLong(IMU_SEQ_OFFSET, seq + 2);
+            wake(ring);
         }
     }
 
@@ -544,6 +555,7 @@ public class FakeInputWriter {
             ring.putInt(IMU_OFFSET, IMU_MAGIC);
             nativeStoreFence();
             ring.putLong(IMU_SEQ_OFFSET, seq + 2);
+            wake(ring);
         }
     }
 
@@ -564,6 +576,7 @@ public class FakeInputWriter {
             if (ring == null) return;
             nativeStoreFence();
             ring.putInt(PAD_TYPE_OFFSET, PAD_TYPE_SET | type);
+            wake(ring);
         }
     }
 
@@ -580,6 +593,7 @@ public class FakeInputWriter {
             if (ring == null) return;
             nativeStoreFence();
             ring.putInt(LATENCY_OFFSET, flags);
+            wake(ring);
         }
     }
 
@@ -592,6 +606,7 @@ public class FakeInputWriter {
             if (ring == null || ring.getInt(TRITON_OFFSET) != TRITON_MAGIC) return;
             nativeStoreFence();
             ring.putInt(TRITON_CONNECTED_OFFSET, connected ? 1 : 0);
+            wake(ring);
         }
     }
 
@@ -616,6 +631,7 @@ public class FakeInputWriter {
             }
             nativeStoreFence();
             ring.putLong(TRITON_INPUT_SEQ_OFFSET, seq + 2);
+            wake(ring);
         }
     }
 

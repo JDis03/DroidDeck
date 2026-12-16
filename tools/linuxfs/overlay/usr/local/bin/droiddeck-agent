@@ -30,8 +30,11 @@ FOCUS_PROPS = (
 )
 WINDOW_PROPS = (
     "STEAM_GAME", "WM_STATE", "_NET_WM_PID", "WM_CLASS", "_NET_WM_WINDOW_OPACITY", "STEAM_OVERLAY",
-    "GAMESCOPE_EXTERNAL_OVERLAY", "STEAM_INPUT_FOCUS", "_NET_WM_STATE",
+    "GAMESCOPE_EXTERNAL_OVERLAY", "STEAM_INPUT_FOCUS", "_NET_WM_STATE", "_NET_WM_NAME", "WM_NAME",
 )
+# What Steam's overlay window changes to show or hide itself over a game: gamescope draws the window
+# carrying STEAM_OVERLAY while its opacity is not 0, and gives it input with STEAM_INPUT_FOCUS.
+OVERLAY_PROPS = ("_NET_WM_WINDOW_OPACITY", "STEAM_INPUT_FOCUS", "STEAM_OVERLAY")
 MAP_STATE = ("unmapped", "unviewable", "viewable")
 WM_STATES = {0: "withdrawn", 1: "normal", 3: "iconic"}
 
@@ -133,6 +136,17 @@ class X:
     def select(self, window, mask):
         self.s.sendall(struct.pack("<BxHIII", 2, 4, window, 0x800, mask))
 
+    def select_synced(self, window, mask):
+        """select, then a round trip, so a window that went cannot leave an X error to be read as
+        some later request's answer."""
+        self.s.sendall(struct.pack("<BxHIII", 2, 4, window, 0x800, mask) + struct.pack("<BxH", 43, 1))
+        while True:
+            head = self._read(32)
+            if head[0] == 1:
+                return
+            if head[0] > 1:
+                self.events.append(head)
+
     def children(self, window):
         r = self.request(struct.pack("<BxHI", 15, 2, window))
         if not r:
@@ -166,6 +180,35 @@ class X:
                                   self.atom(name), self.atom("CARDINAL"), 32, len(values))
                        + struct.pack("<%dI" % len(values), *values))
 
+    def client_message(self, destination, mask, window, kind, data):
+        """SendEvent of a 32-bit ClientMessage about [window] (WM_DELETE_WINDOW, _NET_WM_PING), then a round
+        trip so an X error for a window that went is read here, not as some later request's answer."""
+        data = (list(data) + [0] * 5)[:5]
+        event = struct.pack("<BBHII5I", 33, 32, 0, window, self.atom(kind), *data)
+        self.s.sendall(struct.pack("<BBHII", 25, 0, 11, destination, mask) + event + struct.pack("<BxH", 43, 1))
+        while True:
+            head = self._read(32)
+            if head[0] == 1:
+                self._read(struct.unpack_from("<I", head, 4)[0] * 4)
+                return
+            if head[0] > 1:
+                self.events.append(head)
+
+    def event_within(self, seconds):
+        """The next event, or None when none came within [seconds]."""
+        if self.events:
+            return self.events.pop(0)
+        self.s.settimeout(max(seconds, 0.001))
+        try:
+            while True:
+                head = self._read(32)
+                if head[0] > 1:
+                    return head
+        except socket.timeout:
+            return None
+        finally:
+            self.s.settimeout(3)
+
 
 def windows(x):
     out = []
@@ -190,6 +233,10 @@ def windows(x):
             "pid": props["_NET_WM_PID"][0] if props["_NET_WM_PID"] else None,
             "class": cls.split(b"\0")[-2].decode(errors="replace") if cls and b"\0" in cls else None,
         }
+        # its title, for the app's diagnostics (DiagShots: the game window's title and size at its last picture)
+        name = props["_NET_WM_NAME"] or props["WM_NAME"]
+        if isinstance(name, (bytes, bytearray)) and name:
+            entry["name"] = bytes(name).split(b"\0")[0][:240].decode("utf-8", "replace")
         if props["_NET_WM_WINDOW_OPACITY"]:
             entry["opacity"] = props["_NET_WM_WINDOW_OPACITY"][0]
         for key, name in (("overlay", "STEAM_OVERLAY"), ("externalOverlay", "GAMESCOPE_EXTERNAL_OVERLAY"),
@@ -200,6 +247,28 @@ def windows(x):
             entry["netState"] = [x.atom_name(a).replace("_NET_WM_STATE_", "") for a in props["_NET_WM_STATE"]]
         out.append(entry)
     return out
+
+
+def steam_overlay_shown(wins):
+    """True while gamescope draws Steam's overlay window over the game: the guide button / Shift+Tab
+    menu, the quick-access menu, a toast or the keyboard. Steam's web helper draws all of them, so
+    droiddeck-cpu-placement gives it its own priority back meanwhile. gamescope draws the mapped window
+    carrying STEAM_OVERLAY unless its opacity is 0 (Steam's hidden state); no opacity property reads as
+    opaque. GAMESCOPE_EXTERNAL_OVERLAY windows (mangoapp, the HUD) are not Steam's."""
+    return any(w.get("overlay") and w.get("map") == "viewable" and w.get("opacity", 1) != 0 for w in wins)
+
+
+def focus_event_kind(event, root, focus_atoms, overlay_windows, overlay_atoms):
+    """'focus' for one of gamescope's focus properties on the root, 'overlay' for Steam's overlay window
+    showing, hiding or taking input, 'windows' for a top-level window created, destroyed, mapped or
+    unmapped (which windows are overlays may have changed), else None."""
+    code = event[0] & 0x7F
+    if code == 28:
+        window, atom = struct.unpack_from("<II", event, 4)
+        if window == root:
+            return "focus" if atom in focus_atoms else None
+        return "overlay" if window in overlay_windows and atom in overlay_atoms else None
+    return "windows" if code in (16, 17, 18, 19) else None
 
 
 def displays():
@@ -229,6 +298,8 @@ def focus_snapshot():
                 ]
                 snap["baselayerAppIds"] = values["GAMESCOPECTRL_BASELAYER_APPID"] or []
             snap["displays"][d] = windows(x)
+            if i == 0:
+                snap["steamOverlay"] = steam_overlay_shown(snap["displays"][d])
         finally:
             x.close()
     return snap
@@ -367,6 +438,7 @@ class FocusWatcher(threading.Thread):
         super().__init__(daemon=True, name="focus")
         self.path = path
         self.changed = threading.Event()
+        self.urgent = threading.Event()  # Steam's overlay: no settling wait, the web helper's priority waits on it
         self.last = None
         self.seq = 0
         self.vr_focus = VrSceneFocus()
@@ -381,7 +453,9 @@ class FocusWatcher(threading.Thread):
             if not notified and app == last_app and time.monotonic() - last_snapshot < 5:
                 continue
             last_app, last_snapshot = app, time.monotonic()
-            time.sleep(0.2)
+            if not self.urgent.is_set():
+                time.sleep(0.2)
+            self.urgent.clear()
             try:
                 snap = focus_snapshot()
                 order = self.vr_focus.order(snap.get('baselayerAppIds', []), snap.get('focusableApps', []), app)
@@ -419,16 +493,43 @@ class FocusWatcher(threading.Thread):
             try:
                 x = X(os.environ["DISPLAY"])
                 wanted = {x.atom(name) for name in FOCUS_PROPS}
-                x.select(x.root, 0x400000)
+                overlay_atoms = {x.atom(name) for name in OVERLAY_PROPS}
+                # PropertyChange on the root (focus), SubstructureNotify for windows coming and going.
+                x.select(x.root, 0x400000 | 0x80000)
+                overlays = self.watch_overlays(x, set())
                 x.s.settimeout(None)
                 self.changed.set()
                 while True:
                     event = x.next_event()
-                    if event[0] & 0x7F == 28 and struct.unpack_from("<I", event, 8)[0] in wanted:
+                    kind = focus_event_kind(event, x.root, wanted, overlays, overlay_atoms)
+                    if kind == "focus":
                         self.changed.set()
+                    elif kind == "overlay":
+                        self.urgent.set()
+                        self.changed.set()
+                    elif kind == "windows":
+                        window = struct.unpack_from("<I", event, 8)[0]
+                        before = overlays
+                        overlays = self.watch_overlays(x, overlays)
+                        if window in before or window in overlays:
+                            self.urgent.set()
+                            self.changed.set()
             except OSError as e:
                 log("focus events: %s; reconnecting" % e)
                 time.sleep(2)
+
+    @staticmethod
+    def watch_overlays(x, watched):
+        """Steam's overlay windows (STEAM_OVERLAY), each newly found one selected for PropertyChange so
+        its opacity and input focus wake the watcher. A handful of requests, only when a top-level
+        window comes or goes."""
+        found = set()
+        for win in x.children(x.root):
+            if x.prop(win, "STEAM_OVERLAY"):
+                found.add(win)
+                if win not in watched:
+                    x.select_synced(win, 0x400000)
+        return found
 
 
 
@@ -717,6 +818,146 @@ KEYBOARD_ROUTE_JS = r"""
   return true;
 })(__ROUTE__)
 """.replace("__BINDING__", KEYBOARD_BINDING)
+
+
+# Steam dialogs that block a launch (cloud conflict, pending cloud sessions, cloud sync failed) are sometimes
+# created by Steam's UI but never on screen (a G720 tablet: 'showing cloud conflict dialog 1196590' while the launch splash stayed
+# up 9 min; players waited 3.5-8.6 min and gave up). The agent finds them in Steam's console_log and lets our app ask the player.
+STEAM_DIALOG_WAIT = re.compile(r'^\[(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)\] GameAction \[AppID (\d+), ActionID (\d+)\] : (.*)$')
+STEAM_DIALOG_KINDS = {  # what Steam's own dialog offers for each (steamui sp.js: keepLocal/keepRemote/onOK; onCancel = CancelGameAction)
+    "cloudconflict": ("KeepLocal", "KeepRemote", "IgnoreCloud"),
+    "pendingcloudsessions": ("IgnorePendingCloudSessions",),
+    "syncfailed": ("IgnoreCloud",),
+}
+STEAM_DIALOG_GRACE_S = 5
+STEAM_INTERSTITIAL_WAIT_S = 8  # an information notice the player sees is answered or still showing; past this the agent continues it  # a dialog the player sees is mostly answered within seconds; past this, ask from our side too
+
+
+def steam_dialog_waits(lines, now):
+    """Unanswered launch dialogs in Steam's console_log lines (oldest first): [{"appid", "actionId", "kind", "since"}]. A later line of
+    the same GameAction (an answer, a new task) or a newer GameAction of the same app clears it; shown only after the grace time."""
+    pending = {}
+    for line in lines:
+        m = STEAM_DIALOG_WAIT.match(line)
+        if not m:
+            continue
+        app, act, rest = m.group(2), int(m.group(3)), m.group(4)
+        old = pending.get(app)
+        if old and old["actionId"] <= act:
+            del pending[app]
+        w = re.match(r'LaunchApp waiting for user response to (?:SynchronizingCloud "([a-z]+)"|(ShowInterstitials) "")$', rest)
+        kind = w and ("interstitials" if w.group(2) else w.group(1))
+        if kind in STEAM_DIALOG_KINDS or kind == "interstitials":
+            try:
+                since = time.mktime(time.strptime(m.group(1), "%Y-%m-%d %H:%M:%S"))
+            except ValueError:
+                continue
+            pending[app] = {"appid": app, "actionId": act, "kind": kind, "since": since}
+    return [w for w in pending.values() if now - w["since"] >= STEAM_DIALOG_GRACE_S]
+
+
+def steam_dialog_answer_js(kind, action_id, answer):
+    """The SharedJSContext call answering one, or None when it is not an answer Steam offers for that kind (never invented)"""
+    if not isinstance(action_id, int) or isinstance(action_id, bool) or action_id < 0 or kind not in STEAM_DIALOG_KINDS:
+        return None
+    if answer == "cancel":
+        return "SteamClient.Apps.CancelGameAction(%d)" % action_id
+    if answer not in STEAM_DIALOG_KINDS[kind]:
+        return None
+    return "SteamClient.Apps.ContinueGameAction(%d, %s)" % (action_id, json.dumps(answer))
+
+
+STEAM_DIALOG_LOCK = threading.Lock()
+STEAM_DIALOG_NOW = []  # the waits the watcher last published (the only ones a 'steam-dialog' request may answer)
+
+
+class SteamDialogWatcher(threading.Thread):
+    """Reads what Steam appends to its console_log (never what was there before the agent started), publishes the unanswered launch
+    dialogs to steam-dialog.json for the app, and logs each one once"""
+
+    def __init__(self, agent_dir, log_path=None):
+        super().__init__(daemon=True, name="steam-dialog")
+        self.agent_dir = agent_dir
+        self.continued = set()
+        self.path = agent_dir / "steam-dialog.json"
+        self.log_path = Path(log_path) if log_path else Path(os.path.expanduser("~/.local/share/Steam/logs/console_log.txt"))
+        try:
+            self.pos = self.log_path.stat().st_size
+        except OSError:
+            self.pos = 0
+        self.lines, self.partial, self.seq, self.last, self.said = [], "", 0, None, set()
+
+    def read_new(self):
+        try:
+            size = self.log_path.stat().st_size
+        except OSError:
+            return
+        if size < self.pos:  # Steam started a new log
+            self.pos, self.lines, self.partial = 0, [], ""
+        if size == self.pos:
+            return
+        with self.log_path.open("rb") as f:
+            f.seek(self.pos)
+            data = f.read(min(size - self.pos, 4 << 20))
+        self.pos += len(data)
+        text = self.partial + data.decode("utf-8", "replace")
+        parts = text.split("\n")
+        self.partial = parts.pop()
+        self.lines.extend(l for l in parts if "GameAction [" in l)
+        del self.lines[:-2000]
+
+    def step(self, now=None):
+        self.read_new()
+        now = time.time() if now is None else now
+        waits = steam_dialog_waits(self.lines, now)
+        # an information notice (ShowInterstitials: Steam's keyboard tip ...) that nobody answered for 8 s: the UI most likely never got
+        # the request (a launch sent while it was loading); continue it as its own OK button would, once. Real choices are never answered.
+        for w in waits:
+            k = (w["appid"], w["actionId"])
+            # DD_STEAM_NOTICE_FIX=0 (droiddeck-env) = never continue it (as in the RC)
+            if w["kind"] == "interstitials" and now - w["since"] >= STEAM_INTERSTITIAL_WAIT_S and k not in self.continued \
+                    and os.environ.get("DD_STEAM_NOTICE_FIX") != "0":
+                self.continued.add(k)
+                try:
+                    done = steam_clear_pending_interstitial(self.agent_dir, w["appid"])
+                except Exception as e:
+                    done = "failed (%s)" % e
+                log("Steam waited %d s on an information notice for app %s nobody answered: continued it (%s)"
+                    % (now - w["since"], w["appid"], done))
+        with STEAM_DIALOG_LOCK:
+            STEAM_DIALOG_NOW[:] = waits
+        key = [(w["appid"], w["actionId"], w["kind"]) for w in waits]
+        if key == self.last:
+            return
+        self.last = key
+        self.seq += 1
+        write_json(self.path, {"seq": self.seq, "waits": waits})
+        for k in key:
+            if k not in self.said:
+                self.said.add(k)
+                log("Steam is waiting for an answer before app %s starts: %s (action %d); the app asks the player" % (k[0], k[2], k[1]))
+
+    def run(self):
+        while True:
+            try:
+                self.step()
+            except Exception as e:
+                log("Steam dialogs: %s" % e)
+            time.sleep(1)
+
+
+def steam_dialog_answer(agent_dir, req):
+    appid, action, answer = str(req.get("appid")), req.get("actionId"), req.get("answer")
+    with STEAM_DIALOG_LOCK:
+        wait = next((w for w in STEAM_DIALOG_NOW if w["appid"] == appid and w["actionId"] == action), None)
+    if wait is None:
+        raise AgentError("NOT_WAITING", "Steam is not waiting on action %r of app %s" % (action, appid))
+    js = steam_dialog_answer_js(wait["kind"], action, answer)
+    if js is None:
+        raise AgentError("INVALID_REQUEST", "'%s' is not an answer Steam offers for %s" % (answer, wait["kind"]))
+    result = cdp_eval(agent_dir, js, None, True, 15)
+    log("Steam dialog %s for app %s answered by the player: %s" % (wait["kind"], appid, answer))
+    return {"answered": answer, "result": result}
 
 
 class KeyboardWatcher(threading.Thread):
@@ -1020,10 +1261,269 @@ def game_pids(app_id):
     return pids
 
 
-def quit_game(agent_dir, app_id, timeout):
+STEAM_UI_APP = 769
+# Wine's own processes and Steam's: never a game window to close (explorer.exe is the Wine desktop).
+CLOSE_SKIP_COMMS = frozenset(("explorer.exe", "conhost.exe", "wineconsole", "services.exe", "winedevice.exe",
+                              "plugplay.exe", "svchost.exe", "rpcss.exe", "tabtip.exe", "steam.exe", "steam",
+                              "steamwebhelper", "wineserver", "gamescope", "mangoapp"))
+CLOSE_WAIT_S = 60.0  # OW2 needed 19-25 s to save and exit on a G720 tablet; slower phones more. DD_GAME_CLOSE_WAIT, 0 = off
+CLOSE_PING_S = 3.0   # a game whose window does not answer _NET_WM_PING in this long is hung: no close request
+CLOSE_REPING_S = 3.0  # while it closes, its windows are pinged again this often...
+CLOSE_STATUS_PING_S = 2.0  # ...each ping waiting this long for the answer...
+CLOSE_HANG_S = 10.0  # ...and a game that answered none for this long has stopped pumping: hung, no more waiting
+
+
+def close_wait_default(env=None):
+    raw = (os.environ if env is None else env).get("DD_GAME_CLOSE_WAIT", "")
+    try:
+        value = float(raw)
+    except ValueError:
+        return CLOSE_WAIT_S
+    return min(max(value, 0.0), 120.0) if math.isfinite(value) else CLOSE_WAIT_S
+
+
+def proc_app_id(pid, proc=Path("/proc")):
+    """The Steam app id a process runs for (SteamAppId/SteamGameId), None for none, 0 or Steam's own UI."""
+    try:
+        env = (proc / str(pid) / "environ").read_bytes().split(b"\0")
+    except OSError:
+        return None
+    for entry in env:
+        for key in (b"SteamAppId=", b"SteamGameId="):
+            if entry.startswith(key):
+                value = entry[len(key):]
+                if value.isdigit() and int(value) not in (0, STEAM_UI_APP):
+                    return int(value)
+    return None
+
+
+def proc_state(pid, proc=Path("/proc")):
+    """The process's state letter (R, S, D, T, Z...), None once it is gone."""
+    try:
+        stat = (proc / str(pid) / "stat").read_text()
+    except OSError:
+        return None
+    close = stat.rfind(")")
+    return stat[close + 2:close + 3] if close >= 0 else None
+
+
+def proc_comm(pid, proc=Path("/proc")):
+    try:
+        return (proc / str(pid) / "comm").read_text().strip()
+    except OSError:
+        return ""
+
+
+def close_candidates(wins, app_id=None, proc=Path("/proc")):
+    """The running game's own shown top-level windows: owned by a process that runs for a Steam app (that app when
+    [app_id] is given) or by a Windows program (comm *.exe) that is not one of Wine's own; never Steam's windows,
+    its overlay or the HUD."""
+    out = []
+    for w in wins:
+        if w.get("map") != "viewable" or w.get("inputOnly") or w.get("overlay") or w.get("externalOverlay"):
+            continue
+        tag, pid = w.get("appId"), w.get("pid")
+        if tag == STEAM_UI_APP:
+            continue
+        comm = proc_comm(pid, proc).lower() if pid else ""
+        if comm in CLOSE_SKIP_COMMS:
+            continue
+        owner = proc_app_id(pid, proc) if pid else None
+        if app_id is not None:
+            wanted = owner == app_id or (owner is None and tag == app_id)
+        else:
+            wanted = owner is not None or comm.endswith(".exe")
+        if wanted:
+            out.append(w)
+    return out
+
+
+def ping_windows(pairs, seconds, clock=time.monotonic):
+    """Pings [(x, window)] that take _NET_WM_PING (Wine answers from the game's message loop). True when any
+    answered within [seconds], False when none did, None when none takes the ping (nothing to ask)."""
+    pinged = {}
+    for x, wid in pairs:
+        try:
+            if x.atom("_NET_WM_PING") not in set(x.prop(wid, "WM_PROTOCOLS") or []):
+                continue
+            x.select(x.root, 0x80000)  # SubstructureNotify on the root: where Wine sends its answer
+            x.client_message(wid, 0, wid, "WM_PROTOCOLS", [x.atom("_NET_WM_PING"), wid, wid])
+            pinged[wid] = x
+        except OSError:
+            pass
+    if not pinged:
+        return None
+    end = clock() + seconds
+    while clock() < end:
+        for wid, x in list(pinged.items()):
+            try:
+                event = x.event_within(min(0.1, max(end - clock(), 0.001)))
+            except OSError:
+                continue
+            if event is None or event[0] & 0x7F != 33:
+                continue
+            kind, data = struct.unpack_from("<I", event, 8)[0], struct.unpack_from("<5I", event, 12)
+            if kind == x.atom("WM_PROTOCOLS") and data[0] == x.atom("_NET_WM_PING") and data[2] in pinged:
+                return True
+    return False
+
+
+def close_game(app_id=None, wait=None, ping=CLOSE_PING_S, proc=Path("/proc"), shown=None, connect=None,
+               list_windows=None, clock=time.monotonic, sleep=time.sleep, detach=False):
+    """Asks the running game to close the way the window manager's close button does (WM_DELETE_WINDOW: Wine
+    posts WM_SYSCOMMAND SC_CLOSE, the game gets WM_CLOSE, as with Alt+F4) and waits up to [wait] s for its
+    processes to exit, so a game that saves settings or progress on its own exit gets to (Overwatch 2 keeps
+    changed settings only then). A game whose windows answer no _NET_WM_PING within [ping] s, or whose
+    process is stopped, is hung: it is not asked and the caller stops it at once.
+
+    While it closes, its windows are pinged again every CLOSE_REPING_S; when none answered for CLOSE_HANG_S
+    it has stopped pumping (hung while closing) and the wait ends. With [detach] it answers right after the
+    close request ("asked", with the pids and windows) and the app follows it with close-status requests.
+
+    result: closed (its processes exited), timeout, hung, no-window (no game window shown), no-close (its
+    windows take no WM_DELETE_WINDOW), off (wait 0), asked (detach)."""
+    started = clock()
+    wait = close_wait_default() if wait is None else wait
+    connect = connect or X
+    list_windows = list_windows or windows
+    out = {"asked": 0, "pids": [], "windows": []}
+
+    def done(result):
+        out["result"] = result
+        out["seconds"] = round(clock() - started, 3)
+        return out
+
+    if wait <= 0:
+        return done("off")
+    servers, targets = [], []
+    try:
+        for d in (displays() if shown is None else shown):
+            try:
+                x = connect(d)
+            except OSError:
+                continue
+            servers.append(x)
+            try:
+                found = close_candidates(list_windows(x), app_id, proc)
+            except OSError:
+                continue
+            targets += [(x, w) for w in found]
+        if not targets:
+            return done("no-window")
+        pids = sorted({w["pid"] for _, w in targets if w.get("pid")})
+        out["pids"] = pids
+        out["windows"] = [w["window"] for _, w in targets]
+        if any(proc_state(pid, proc) == "T" for pid in pids):
+            return done("hung")
+        protocols = {}
+        for x, w in targets:
+            try:
+                protocols[w["window"]] = set(x.prop(w["window"], "WM_PROTOCOLS") or [])
+            except OSError:
+                protocols[w["window"]] = set()
+        # The ping: Wine answers it from the game's message loop, so a game that stopped pumping its messages
+        # (hung, or not presenting) does not; such a game would not act on WM_CLOSE either.
+        if ping_windows([(x, w["window"]) for x, w in targets], ping, clock) is False:
+            return done("hung")
+        for x, w in targets:
+            if x.atom("WM_DELETE_WINDOW") not in protocols[w["window"]]:
+                continue
+            try:
+                x.client_message(w["window"], 0, w["window"], "WM_PROTOCOLS", [x.atom("WM_DELETE_WINDOW"), 0])
+                out["asked"] += 1
+            except OSError:
+                pass
+        if not out["asked"]:
+            return done("no-close")
+        if detach:
+            return done("asked")
+        deadline = started + wait
+        last_pump = next_ping = clock()
+        next_ping += CLOSE_REPING_S
+
+        def running():
+            if pids:
+                return any(proc_state(pid, proc) not in (None, "Z") for pid in pids)
+            return any(close_candidates(list_windows(x), app_id, proc) for x in servers)
+
+        while clock() < deadline:
+            try:
+                if not running():
+                    return done("closed")
+            except OSError:
+                pass
+            if clock() >= next_ping:
+                shown_now = []
+                for x in servers:
+                    try:
+                        ids = {w["window"] for w in list_windows(x)}
+                    except OSError:
+                        continue
+                    shown_now += [(x, w["window"]) for sx, w in targets if sx is x and w["window"] in ids]
+                pumping = ping_windows(shown_now, CLOSE_STATUS_PING_S, clock)
+                if pumping is not False:  # answered, or no window left to ask (it is saving): not a hang
+                    last_pump = clock()
+                next_ping = clock() + CLOSE_REPING_S
+                if clock() - last_pump >= CLOSE_HANG_S:
+                    return done("hung")
+                continue
+            sleep(0.2)
+        return done("closed" if not running() else "timeout")
+    finally:
+        for x in servers:
+            x.close()
+
+
+def close_status(pids, wins, ping=CLOSE_STATUS_PING_S, proc=Path("/proc"), shown=None, connect=None,
+                 list_windows=None, clock=time.monotonic):
+    """One step of the app's wait after close-game detach: whether the game still runs (its pids; its windows when
+    no pid was known) and whether it still pumps its messages (a ping of its windows still shown: True/False, None
+    when none is left to ask). Answers within [ping] s plus the X round trips."""
+    started = clock()
+    connect = connect or X
+    list_windows = list_windows or windows
+    wanted = set(wins)
+    pairs, servers, left = [], [], False
+    try:
+        for d in (displays() if shown is None else shown):
+            try:
+                x = connect(d)
+            except OSError:
+                continue
+            servers.append(x)
+            try:
+                present = [w["window"] for w in list_windows(x) if w["window"] in wanted]
+            except OSError:
+                continue
+            left = left or bool(present)
+            pairs += [(x, wid) for wid in present]
+        if pids:
+            states = [proc_state(pid, proc) for pid in pids]
+            running = any(st not in (None, "Z") for st in states)
+        else:
+            states, running = [], left
+        if "T" in states:
+            pumping = False
+        else:
+            pumping = ping_windows(pairs, ping, clock) if running else None
+        return {"running": running, "pumping": pumping, "seconds": round(clock() - started, 3)}
+    finally:
+        for x in servers:
+            x.close()
+
+
+def quit_game(agent_dir, app_id, timeout, close_wait=None):
     if not str(app_id).isdigit():
         raise AgentError("INVALID_APP_ID", "appId must be a decimal Steam app id")
     steps = []
+    if game_pids(app_id):
+        # The game's own close first (its settings and progress are saved on its own exit); the client's
+        # TerminateApp and the signals below only for what is still running after it.
+        try:
+            closed = close_game(int(app_id), wait=close_wait)
+            steps.append("close: %s after %.1f s" % (closed["result"], closed["seconds"]))
+        except Exception as e:
+            steps.append("close failed: %s" % e)
     if game_pids(app_id):
         try:
             cdp_eval(agent_dir, "SteamClient.Apps.TerminateApp(%s, false)" % json.dumps(str(app_id)), timeout=5)
@@ -1183,6 +1683,19 @@ def request_timeout(req, default):
     return timeout
 
 
+def close_wait_of(req):
+    """The request's closeWait in seconds (0 = no close request, at most 120), else DD_GAME_CLOSE_WAIT / 30 s."""
+    if "closeWait" not in req:
+        return None
+    try:
+        wait = float(req.get("closeWait"))
+    except (TypeError, ValueError):
+        raise AgentError("INVALID_REQUEST", "closeWait must be a number of seconds from 0 to 120")
+    if not math.isfinite(wait) or not 0 <= wait <= 120:
+        raise AgentError("INVALID_REQUEST", "closeWait must be a number of seconds from 0 to 120")
+    return wait
+
+
 def handle(agent_dir, req):
     kind = req.get("kind")
     if kind == "ping":
@@ -1202,9 +1715,22 @@ def handle(agent_dir, req):
     if kind == "steam-selection":
         return steam_selection(agent_dir, request_timeout(req, 5))
     if kind == "quit":
-        return quit_game(agent_dir, req.get("appId"), request_timeout(req, 15))
+        return quit_game(agent_dir, req.get("appId"), request_timeout(req, 15), close_wait_of(req))
+    if kind == "close-game":
+        app_id = req.get("appId")
+        if app_id is not None and not str(app_id).isdigit():
+            raise AgentError("INVALID_APP_ID", "appId must be a decimal Steam app id")
+        return close_game(int(app_id) if app_id is not None else None, close_wait_of(req), detach=req.get("detach") is True)
+    if kind == "close-status":
+        pids, wins = req.get("pids"), req.get("windows")
+        if not isinstance(pids, list) or not isinstance(wins, list) or not all(
+                isinstance(v, int) and not isinstance(v, bool) and v > 0 for v in pids + wins):
+            raise AgentError("INVALID_REQUEST", "close-status needs pids and windows, lists of positive integers")
+        return close_status(pids, wins)
     if kind == "vr":
         return steamvr(req)
+    if kind == "steam-dialog":  # the player's answer to a launch dialog Steam waits on
+        return steam_dialog_answer(agent_dir, req)
     raise AgentError("UNKNOWN_REQUEST", "Unknown agent request '%s'" % kind)
 
 
@@ -1258,6 +1784,7 @@ def serve(agent_dir, focus=True, poll=0.1):
         FocusWatcher(agent_dir / "focus.json").start()
     if focus:
         KeyboardWatcher(agent_dir).start()
+        SteamDialogWatcher(agent_dir).start()  # launch dialogs Steam waits on
     write_json(agent_dir / "hello.json", {"pid": os.getpid(), "version": VERSION, "started": int(time.time() * 1000),
                                           "displays": displays(), "focus": can_focus})
     log("serving %s (focus %s)" % (agent_dir, "on" if can_focus else "off"))

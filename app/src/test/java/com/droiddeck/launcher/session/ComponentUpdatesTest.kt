@@ -242,6 +242,17 @@ class ComponentUpdatesTest {
     private fun proton(dir: String, valve: Boolean = false, version: String = "$dir-1") =
         ComponentsManager.Proton(dir, dir, File("/steam/compatibilitytools.d/$dir"), "/p/$dir", version, valve)
 
+    // The nightly swap has no version gate: a build that is not on the validated list (11-12.1) follows Auto like 11-11.10,
+    // and only the ARM64X guard (needsArm64x) decides per Proton.
+    @Test fun autoFollowsAnUnvalidatedDroidDeckProtonLikeTheValidatedOne() {
+        for (name in listOf("DroidDeck-Proton-11-11.10", "DroidDeck-Proton 11-11.10", "DroidDeck-Proton-11-12.1", "DroidDeck-Proton 11-12.1")) {
+            assertTrue(name, ComponentUpdates.follows(proton(name)))
+        }
+        assertEquals(ComponentUpdates.line("vkd3d", true), ComponentUpdates.line("vkd3d", true))
+        assertTrue(ComponentUpdates.needsArm64x(ComponentUpdates.line("vkd3d", true), listOf(true)))
+        assertFalse(ComponentUpdates.needsArm64x(ComponentUpdates.line("vkd3d", false), listOf(true)))
+    }
+
     @Test fun autoFollowsOnlyDroidDeckProton() {
         assertTrue(ComponentUpdates.follows(proton("DroidDeck-Proton-10.0-7")))
         assertFalse(ComponentUpdates.follows(proton("DroidDeck-Proton-10.0-7", valve = true)))
@@ -361,6 +372,34 @@ class ComponentUpdatesTest {
         assertFalse(ComponentUpdates.manual(choice("original 11-7.4"), null, auto))
         assertFalse(ComponentUpdates.manual(choice("dxvk-2.6.2-linux.wcp", auto = true), null, auto))
         assertFalse(ComponentUpdates.manual(null, null, auto))
+    }
+
+    // 12-01: a component line moves to a newer nightly only at an APP UPDATE (each new DD nightly made DXVK discard its
+    // shader cache for every game: a test tablet's RE2 'Discarding old cache' after Auto moved DXVK 3.2 -> 3.2+11 at the app's start).
+    @Test fun aLineMovesOnlyAtAnAppUpdate() {
+        assertFalse(ComponentUpdates.checkDue(false, "5070:100", "5070:100"))   // same app: no check, however long ago
+        assertTrue(ComponentUpdates.checkDue(false, "5070:100", "5070:200"))    // the app was updated
+        assertTrue(ComponentUpdates.checkDue(false, "5069:100", "5070:100"))
+        assertTrue(ComponentUpdates.checkDue(true, "5070:100", "5070:100"))     // the player asked (Refresh, Auto switched on)
+        assertFalse(ComponentUpdates.checkDue(false, null, "5070:100"))         // the first run of this rule keeps what the player has
+    }
+
+    // 12-01: a build picked by hand stays, even when it is the line's newest (a hand pick of DD-3.2-nightly 11-30 when
+    // it was the newest; Auto took it for its own and moved it to 3.2+11).
+    @Test fun aBuildPickedByHandIsNeverMovedEvenWhenItWasTheNewest() {
+        val auto = setOf("DD-dxvk-3.1.1+188-nightly.wcp", "DD-dxvk-3.1.1+190-nightly.wcp")
+        val hand = ComponentsManager.Choice("DD-dxvk-3.1.1+190-nightly.wcp", false, "1", hand = true)
+        assertTrue(ComponentUpdates.manual(hand, "DD-dxvk-3.1.1+190-nightly.wcp", auto, "DD-dxvk-3.1.1+190-nightly.wcp"))
+        assertTrue(ComponentUpdates.manual(hand, null, auto))
+        assertFalse(ComponentUpdates.manual(choice("DD-dxvk-3.1.1+190-nightly.wcp"), "DD-dxvk-3.1.1+190-nightly.wcp", auto)) // no mark: as before
+    }
+
+    // 12-01: a new install starts with component updates off; a player who had the app keeps the mode the
+    // picks they have give (as before).
+    @Test fun aNewInstallStartsManual() {
+        assertEquals(ComponentUpdates.MANUAL, ComponentUpdates.initialMode(freshInstall = true, manualPick = false))
+        assertEquals(ComponentUpdates.MANUAL, ComponentUpdates.initialMode(freshInstall = false, manualPick = true))
+        assertEquals(ComponentUpdates.AUTO, ComponentUpdates.initialMode(freshInstall = false, manualPick = false))
     }
 
     @Test fun aQueuedSwapThatNeverRanLeavesTheOldAutoBuildToAuto() {
@@ -500,10 +539,9 @@ class ComponentUpdatesTest {
             .put("dxvk", JSONObject().put("current", "DD-dxvk-3.1.1+190-nightly.wcp").put("owned", JSONArray(listOf(name))))).toString())
         wcp(context, "source.wcp", mapOf("profile.json" to JSONObject().put("type", "DXVK-Linux").put("versionName", "3.1.1+194").toString().toByteArray()))
         val source = File(context.filesDir, "source.wcp").also { File(context.filesDir, "components/packages/source.wcp").renameTo(it) }
-        val lock = ComponentUpdater::class.java.getDeclaredField("lock").apply { isAccessible = true }.get(ComponentUpdater)
         val held = java.util.concurrent.CountDownLatch(1)
         val release = java.util.concurrent.CountDownLatch(1)
-        val pruning = Thread { synchronized(lock) { held.countDown(); release.await() } }.apply { start() }
+        val pruning = Thread { ComponentUpdater.underLockForTest { held.countDown(); release.await() } }.apply { start() }
         held.await()
         val importing = Thread { ComponentUpdater.importPackage(context, source, name) }.apply { start() }
         importing.join(300)

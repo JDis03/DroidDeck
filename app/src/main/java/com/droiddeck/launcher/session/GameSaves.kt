@@ -1,5 +1,7 @@
 package com.droiddeck.launcher.session
 
+import com.droiddeck.launcher.files.guestFiles
+import com.droiddeck.launcher.files.guestWalk
 import android.content.Context
 import android.os.Environment
 import com.droiddeck.launcher.R
@@ -55,7 +57,7 @@ object GameSaves {
     private fun ubisoft(game: Library.SteamGame) = game.source == com.droiddeck.launcher.stores.Store.UBISOFT.id
 
     private fun ubisoftSaves(prefix: File, rel: String): List<SaveDir> {
-        val files = File(profile(prefix), rel).walkTopDown().filter { it.isFile }.toList()
+        val files = File(profile(prefix), rel).guestWalk().filter { it.isFile }.toList()
         return if (files.isEmpty()) emptyList() else listOf(SaveDir(rel, files.size, files.sumOf { it.length() }))
     }
 
@@ -80,9 +82,9 @@ object GameSaves {
             if ((hits[rel] ?: -1) < s) hits[rel] = s
         }
         for (root in SAVE_ROOTS) {
-            File(profile, root).listFiles()?.filter { it.isDirectory }?.forEach { d1 ->
+            File(profile, root).guestFiles()?.filter { it.isDirectory }?.forEach { d1 ->
                 consider(d1)
-                d1.listFiles()?.filter { it.isDirectory }?.forEach(::consider)
+                d1.guestFiles()?.filter { it.isDirectory }?.forEach(::consider)
             }
         }
         val kept = ArrayList<String>()
@@ -92,7 +94,7 @@ object GameSaves {
         return kept.map { rel ->
             var files = 0
             var bytes = 0L
-            File(profile, rel).walkTopDown().filter { it.isFile }.forEach { files++; bytes += it.length() }
+            File(profile, rel).guestWalk().filter { it.isFile }.forEach { files++; bytes += it.length() }
             SaveDir(rel, files, bytes)
         }.filter { it.files > 0 }
     }
@@ -144,8 +146,7 @@ object GameSaves {
         val scope = roots?.map { File(profile, it) }?.filter { it.exists() } ?: listOf(profile)
         var count = 0
         ZipOutputStream(BufferedOutputStream(FileOutputStream(out))).use { zos ->
-            for (top in scope) top.walkTopDown()
-                .onEnter { d -> d.relativeTo(profile).path.replace(File.separatorChar, '/').let { !it.equals("AppData/Local/Temp", true) && !it.equals("AppData/Local/CrashDumps", true) } }
+            for (top in scope) top.guestWalk { d -> d.relativeTo(profile).path.replace(File.separatorChar, '/').let { !it.equals("AppData/Local/Temp", true) && !it.equals("AppData/Local/CrashDumps", true) } }
                 .filter { it.isFile }
                 .forEach { f ->
                     val rel = f.relativeTo(profile).path.replace(File.separatorChar, '/')
@@ -175,7 +176,7 @@ object GameSaves {
         }
         backupsDir().mkdirs()
         val backup = File(backupsDir(), "${safe(game.game.name)}_${stamp()}_${System.currentTimeMillis()}.zip")
-        val backedUp = if (scoped != null && File(profile(prefix), scoped).walkTopDown().none { it.isFile }) 0
+        val backedUp = if (scoped != null && File(profile(prefix), scoped).guestWalk().none { it.isFile }) 0
             else zipProfile(profile(prefix), scoped?.let(::listOf), Layout.GAMEHUB, backup)
         if (backedUp == 0) backup.delete()
 

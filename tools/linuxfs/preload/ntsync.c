@@ -7,6 +7,7 @@
 #include <pthread.h>
 #include <signal.h>
 #include <stddef.h>
+#include <stdio.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -19,6 +20,18 @@
 #include <time.h>
 #include <ucontext.h>
 #include <unistd.h>
+
+/* LSE-atomics emulation hooks (lse_atomics.c, same libddsession). On CPUs with atomics these are inert:
+ * lse_active() returns 0, so SIGILL takes the normal path below. */
+#if defined(__aarch64__)
+int lse_active(void);
+int lse_set_app_sigill(const struct sigaction *act, struct sigaction *old);
+void lse_fix_sigaction_mask(struct sigaction *act);
+#else
+static inline int lse_active(void) { return 0; }
+static inline int lse_set_app_sigill(const struct sigaction *a, struct sigaction *o) { (void)a; (void)o; return 0; }
+static inline void lse_fix_sigaction_mask(struct sigaction *a) { (void)a; }
+#endif
 
 struct ns_sem_args {
   uint32_t count;
@@ -377,6 +390,12 @@ int sigaction(int sig, const struct sigaction *act, struct sigaction *old) {
     errno = ENOSYS;
     return -1;
   }
+  /* LSE-atomics emulation (lse_atomics.c) must stay the primary SIGILL handler on no-atomics CPUs, or the
+   * client's crash handler would displace it and real LSE traps would crash. Record the app's handler for
+   * non-LSE faults and keep ours installed. */
+  struct sigaction lse_fixed;
+  if (act && lse_active()) { lse_fixed = *act; lse_fix_sigaction_mask(&lse_fixed); act = &lse_fixed; }
+  if (sig == SIGILL && lse_active()) return lse_set_app_sigill(act, old);
   if (!ns_deferrable(sig) || !ns_on()) return real(sig, act, old);
   uintptr_t prev = __atomic_load_n(&ns_handlers[sig], __ATOMIC_ACQUIRE);
   uint8_t prev_info = __atomic_load_n(&ns_siginfo[sig], __ATOMIC_RELAXED);
@@ -1050,6 +1069,58 @@ static void ns_spin(struct ns_q *q) {
   }
 }
 
+/* DD_NTSYNC_STATS=1 (off by default): how long waits that are not met at once really take, so a longer spin before the futex can
+ * be judged on numbers (Sekiro on a test tablet, 11-21: its main thread slept ~2,850 times a second in here). Totals since the last line;
+ * one line on stderr every DD_NTSYNC_STATS_S seconds (10) and one at exit. Relaxed atomics: counts, not ordering. */
+enum { NS_B20, NS_B50, NS_B200, NS_B1M, NS_B5M, NS_BLONG, NS_NB };
+static int ns_stats_on = -1;
+static uint64_t ns_st_waits, ns_st_spin, ns_st_slept, ns_st_to, ns_st_b[NS_NB], ns_st_last, ns_st_period;
+
+static int ns_stats(void) {
+  if (ns_stats_on < 0) {
+    const char *e = getenv("DD_NTSYNC_STATS"), *p = getenv("DD_NTSYNC_STATS_S");
+    ns_st_period = (p && atoi(p) > 0 ? (uint64_t)atoi(p) : 10) * 1000000000ull;
+    __atomic_store_n(&ns_stats_on, e && e[0] == '1', __ATOMIC_RELAXED);
+  }
+  return ns_stats_on;
+}
+
+static void ns_stats_print(void) {
+  char line[400];
+  uint64_t b[NS_NB];
+  for (int i = 0; i < NS_NB; i++) b[i] = __atomic_exchange_n(&ns_st_b[i], 0, __ATOMIC_RELAXED);
+  int n = snprintf(line, sizeof(line),
+                   "droiddeck-ntsync: waits %llu, met in the spin %llu, slept %llu (<20us %llu <50us %llu <200us %llu <1ms %llu "
+                   "<5ms %llu longer %llu), timeouts %llu\n",
+                   (unsigned long long)__atomic_exchange_n(&ns_st_waits, 0, __ATOMIC_RELAXED),
+                   (unsigned long long)__atomic_exchange_n(&ns_st_spin, 0, __ATOMIC_RELAXED),
+                   (unsigned long long)__atomic_exchange_n(&ns_st_slept, 0, __ATOMIC_RELAXED), (unsigned long long)b[NS_B20],
+                   (unsigned long long)b[NS_B50], (unsigned long long)b[NS_B200], (unsigned long long)b[NS_B1M],
+                   (unsigned long long)b[NS_B5M], (unsigned long long)b[NS_BLONG],
+                   (unsigned long long)__atomic_exchange_n(&ns_st_to, 0, __ATOMIC_RELAXED));
+  if (n > 0) {
+    ssize_t w = write(2, line, (size_t)n < sizeof(line) ? (size_t)n : sizeof(line) - 1);
+    (void)w;
+  }
+}
+
+static uint64_t ns_now(void);
+
+static void ns_stats_tick(void) {
+  uint64_t now = ns_now(), last = __atomic_load_n(&ns_st_last, __ATOMIC_RELAXED);
+  if (!last) {
+    __atomic_compare_exchange_n(&ns_st_last, &last, now, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+    return;
+  }
+  if (now - last >= ns_st_period && __atomic_compare_exchange_n(&ns_st_last, &last, now, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+    ns_stats_print();
+}
+
+__attribute__((destructor)) static void ns_stats_exit(void) {
+  if (ns_stats_on == 1 && (__atomic_load_n(&ns_st_waits, __ATOMIC_RELAXED) || __atomic_load_n(&ns_st_slept, __ATOMIC_RELAXED)))
+    ns_stats_print();
+}
+
 static int ns_sleep(struct ns_q *q, const struct ns_wait_args *args) {
   struct timespec ts, *tsp = NULL;
   int op = FUTEX_WAIT_BITSET | ((args->flags & NS_WAIT_REALTIME) ? FUTEX_CLOCK_REALTIME : 0);
@@ -1058,7 +1129,11 @@ static int ns_sleep(struct ns_q *q, const struct ns_wait_args *args) {
     ts.tv_nsec = (long)(args->timeout % 1000000000ull);
     tsp = &ts;
   }
+  int st = ns_stats();
+  uint64_t t0 = st ? ns_now() : 0;
   ns_spin(q);
+  int spun = st && __atomic_load_n(&q->signaled, __ATOMIC_ACQUIRE) != -1; /* met in the spin: counted, not a sleep */
+  if (spun) __atomic_add_fetch(&ns_st_spin, 1, __ATOMIC_RELAXED);
   int ret = 0;
   __atomic_store_n(&q->sleeping, 1, __ATOMIC_SEQ_CST);
   while (!ret && __atomic_load_n(&q->signaled, __ATOMIC_SEQ_CST) == -1) {
@@ -1067,6 +1142,13 @@ static int ns_sleep(struct ns_q *q, const struct ns_wait_args *args) {
       ret = errno;
   }
   __atomic_store_n(&q->sleeping, 0, __ATOMIC_RELAXED);
+  if (st && !spun) {
+    uint64_t us = (ns_now() - t0) / 1000;
+    int b = us < 20 ? NS_B20 : us < 50 ? NS_B50 : us < 200 ? NS_B200 : us < 1000 ? NS_B1M : us < 5000 ? NS_B5M : NS_BLONG;
+    __atomic_add_fetch(&ns_st_slept, 1, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&ns_st_b[b], 1, __ATOMIC_RELAXED);
+    if (ret == ETIMEDOUT) __atomic_add_fetch(&ns_st_to, 1, __ATOMIC_RELAXED);
+  }
   return ret;
 }
 
@@ -1097,6 +1179,128 @@ static int ns_try_any(struct ns_head *h, const uint32_t *slots, const uint32_t *
     if (busy) return -1;
   }
   return -2;
+}
+
+/* Lost-wakeup detector. A waiter asleep (q->signaled == -1, sleeping) while its wait reads satisfiable (ANY or the alert: one
+ * object signaled for it; ALL: every object) for >= DD_NTSYNC_LOST_MS (default 5000) gets one stderr line, once per waiter,
+ * at most NS_LOST_LINES a process. It runs at most once a second per process from ns_wait (not nested: never from a wait
+ * inside a signal handler, never from a wake path), reads the region without locks (a set and its wake happen under the
+ * object's lock, so a reading seen across scans >= 1 s apart is not that window), keeps its state in a fixed static table
+ * (no malloc, no TLS key) and prints from a stack buffer with one raw write(). Resident Evil Village's castle load stalls
+ * with 37 threads in INFINITE waits here; this line says whether a wakeup was lost, and on which object. */
+#define NS_LOST_TRACK 64
+#define NS_LOST_LINES 8
+struct ns_lost {
+  uint64_t since;
+  uint32_t qi, tid, slot, gen, told, seen;
+};
+static struct ns_lost ns_lost_t[NS_LOST_TRACK];
+static uint64_t ns_lost_at, ns_lost_ns;
+static uint32_t ns_lost_lines;
+
+static void ns_put_s(char *b, size_t *n, size_t cap, const char *s) {
+  while (*s && *n + 1 < cap) b[(*n)++] = *s++;
+}
+
+static void ns_put_u(char *b, size_t *n, size_t cap, uint64_t v) {
+  char t[24];
+  int k = 0;
+  do { t[k++] = (char)('0' + v % 10); v /= 10; } while (v && k < 24);
+  while (k && *n + 1 < cap) b[(*n)++] = t[--k];
+}
+
+static void ns_lost_print(const struct ns_q *q, uint32_t slot, const struct ns_obj *o, uint64_t ms) {
+  static const char *names[] = {"free", "sem", "mutex", "event"};
+  char b[256];
+  size_t n = 0;
+  ns_put_s(b, &n, sizeof(b), "droiddeck-ntsync: lost wakeup? waiter tid ");
+  ns_put_u(b, &n, sizeof(b), q->tid);
+  ns_put_s(b, &n, sizeof(b), " (pid ");
+  ns_put_u(b, &n, sizeof(b), q->pid);
+  ns_put_s(b, &n, sizeof(b), ") asleep ");
+  ns_put_u(b, &n, sizeof(b), ms);
+  ns_put_s(b, &n, sizeof(b), " ms on ");
+  ns_put_s(b, &n, sizeof(b), o->type < 4 ? names[o->type] : "?");
+  ns_put_s(b, &n, sizeof(b), "#");
+  ns_put_u(b, &n, sizeof(b), slot);
+  ns_put_s(b, &n, sizeof(b), " (a=");
+  ns_put_u(b, &n, sizeof(b), o->a);
+  ns_put_s(b, &n, sizeof(b), " b=");
+  ns_put_u(b, &n, sizeof(b), o->b);
+  ns_put_s(b, &n, sizeof(b), " gen ");
+  ns_put_u(b, &n, sizeof(b), o->gen);
+  ns_put_s(b, &n, sizeof(b), ", queue head ");
+  ns_put_u(b, &n, sizeof(b), q->all ? o->all_head : o->any_head);
+  ns_put_s(b, &n, sizeof(b), q->all ? "), wait all " : "), wait any ");
+  ns_put_u(b, &n, sizeof(b), q->count);
+  ns_put_s(b, &n, sizeof(b), "/");
+  ns_put_u(b, &n, sizeof(b), q->total);
+  b[n++] = '\n';
+  int saved = errno;
+  (void)syscall(SYS_write, 2, b, n);
+  errno = saved;
+}
+
+static void ns_lost_scan(struct ns_head *h) {
+  uint64_t now = ns_now(), last = __atomic_load_n(&ns_lost_at, __ATOMIC_RELAXED);
+  if (now - last < 1000000000ull || __atomic_load_n(&ns_lost_lines, __ATOMIC_RELAXED) >= NS_LOST_LINES) return;
+  if (!__atomic_compare_exchange_n(&ns_lost_at, &last, now, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) return;
+  if (!ns_lost_ns) {
+    const char *e = getenv("DD_NTSYNC_LOST_MS");
+    long ms = e && *e ? atol(e) : 5000;
+    ns_lost_ns = (uint64_t)(ms > 0 ? ms : 5000) * 1000000ull;
+  }
+  for (uint32_t j = 0; j < NS_LOST_TRACK; j++) ns_lost_t[j].seen = 0;
+  uint32_t qn = __atomic_load_n(&h->q_hwm, __ATOMIC_ACQUIRE);
+  if (qn > NS_QS) qn = NS_QS;
+  for (uint32_t qi = 0; qi < qn; qi++) {
+    const struct ns_q *q = ns_q(h, qi);
+    if (!__atomic_load_n(&q->inuse, __ATOMIC_ACQUIRE) || !__atomic_load_n(&q->waiting, __ATOMIC_ACQUIRE)
+        || !__atomic_load_n(&q->sleeping, __ATOMIC_ACQUIRE) || __atomic_load_n(&q->signaled, __ATOMIC_ACQUIRE) != -1)
+      continue;
+    uint32_t total = q->total, count = q->count, hit = UINT32_MAX, need = 0, have = 0;
+    if (total > NS_ENTS) total = NS_ENTS;
+    for (uint32_t i = 0; i < total; i++) {
+      uint32_t s = q->ent[i].obj;
+      if (s >= NS_SLOTS) continue;
+      const struct ns_obj *o = ns_obj(h, s);
+      if (o->type == NS_FREE) continue;
+      int sig = ns_signaled(o, q->owner);
+      if (q->all && i < count) {
+        need++;
+        if (sig) {
+          have++;
+          if (hit == UINT32_MAX) hit = s;
+        }
+      } else if (sig) {
+        hit = s;
+        need = have = 0;
+        break;
+      }
+    }
+    if (hit == UINT32_MAX || have != need) continue;
+    const struct ns_obj *o = ns_obj(h, hit);
+    uint32_t free_j = UINT32_MAX, j;
+    for (j = 0; j < NS_LOST_TRACK; j++) {
+      struct ns_lost *l = &ns_lost_t[j];
+      if (l->since && l->qi == qi && l->tid == q->tid && l->slot == hit && l->gen == o->gen) break;
+      if (!l->since && free_j == UINT32_MAX) free_j = j;
+    }
+    if (j == NS_LOST_TRACK) {
+      if (free_j == UINT32_MAX) continue;
+      j = free_j;
+      ns_lost_t[j] = (struct ns_lost){now, qi, q->tid, hit, o->gen, 0, 0};
+    }
+    struct ns_lost *l = &ns_lost_t[j];
+    l->seen = 1;
+    if (!l->told && now - l->since >= ns_lost_ns && ns_lost_lines < NS_LOST_LINES) {
+      l->told = 1;
+      ns_lost_lines++;
+      ns_lost_print(q, hit, o, (now - l->since) / 1000000ull);
+    }
+  }
+  for (uint32_t j = 0; j < NS_LOST_TRACK; j++)
+    if (!ns_lost_t[j].seen) ns_lost_t[j].since = 0;
 }
 
 static int ns_wait(struct ns_dev *d, struct ns_wait_args *ua, int all) {
@@ -1139,6 +1343,7 @@ static int ns_wait(struct ns_dev *d, struct ns_wait_args *ua, int all) {
     return ENOMEM;
   }
   ns_maybe_sweep(h);
+  if (!nested) ns_lost_scan(h);
   __atomic_store_n(&q->signaled, -1, __ATOMIC_RELAXED);
   q->owner = args.owner;
   q->tid = ns_self();
@@ -1206,6 +1411,10 @@ static int ns_wait(struct ns_dev *d, struct ns_wait_args *ua, int all) {
     }
   }
   int ret = 0;
+  if (ns_stats()) {
+    __atomic_add_fetch(&ns_st_waits, 1, __ATOMIC_RELAXED);
+    ns_stats_tick();
+  }
   if (!bad && __atomic_load_n(&q->signaled, __ATOMIC_ACQUIRE) == -1) {
     ns_tq.sleep++;
     ns_restore();

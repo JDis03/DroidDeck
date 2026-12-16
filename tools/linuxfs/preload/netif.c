@@ -611,9 +611,12 @@ static FILE *synthesize(int table) {
 
 int dd_status_without_tracer(const char *path, int flags, const void *caller) __attribute__((visibility("hidden")));
 
-const char *dd_oom_adj_redirect(const char *path, int writing) __attribute__((visibility("hidden")));
+// oomadj.c: Steam's oom_score_adj 900 goes to /dev/null while DD_OOM_ADJ is on (one call: dd_oomadj_path covers upstream's
+// dd_oom_adj_redirect too, and calling that as well would drop the write even with DD_OOM_ADJ=0).
+const char *dd_oomadj_path(const char *path, int writable) __attribute__((visibility("hidden")));
 
 static FILE *open_stream(fopen_fn real, const char *path, const char *mode, const void *caller) {
+    path = dd_oomadj_path(path, mode && (mode[0] != 'r' || strchr(mode, '+')));
     int status = mode && mode[0] == 'r' && !strchr(mode, '+')
             ? dd_status_without_tracer(path, O_RDONLY | O_CLOEXEC, caller) : -1;
     if (status >= 0) {
@@ -621,7 +624,6 @@ static FILE *open_stream(fopen_fn real, const char *path, const char *mode, cons
         if (copy == NULL) close(status);
         return copy;
     }
-    path = dd_oom_adj_redirect(path, mode && (mode[0] == 'w' || mode[0] == 'a' || strchr(mode, '+')));
     int table = path && mode && mode[0] == 'r' ? denied_table(path) : -1;
     FILE *f;
     if (table >= 0 && denied_recently(table, path) && (f = synthesize(table)) != NULL) return f;

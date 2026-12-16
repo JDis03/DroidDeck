@@ -4,6 +4,13 @@
 
     <queries>
         <package android:name="cn.nubia.gamelauncher" />
+        <!-- MaliBridge: no QUERY_ALL_PACKAGES (upstream #2683 added it with targetSdk 34); these give the same visibility the
+             targetSdk 28 builds had for what the app looks up: RivalClients, HomePins' pinned-shortcut apps. -->
+        <package android:name="com.xiaoji.egggame" />
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
         <intent>
             <action android:name="android.speech.RecognitionService" />
         </intent>
@@ -29,13 +36,9 @@
         </intent>
     </queries>
 
-    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
     <uses-permission android:name="android.permission.REORDER_TASKS" />
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
-    <!-- Granted only with adb shell pm grant; lets the agent turn Wireless debugging on where Settings hides it (Quest). -->
-    <uses-permission android:name="android.permission.WRITE_SECURE_SETTINGS"
-        tools:ignore="ProtectedPermissions" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" />
     <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" />
@@ -46,8 +49,6 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
-    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
-    <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
@@ -59,8 +60,11 @@
     <uses-permission android:name="android.permission.WRITE_SETTINGS" />
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <uses-permission android:name="android.permission.REQUEST_DELETE_PACKAGES" />
-    <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />
-    <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
+    <!-- MaliBridge (targetSdk 28): legacy BLUETOOTH on every Android, as test85 and v0.5.6 declared it (upstream #2683's maxSdkVersion 30 is for target 31+). -->
+    <uses-permission android:name="android.permission.BLUETOOTH" />
+    <!-- MaliBridge (targetSdk 28): no BLUETOOTH_CONNECT here. Declaring it makes Android revoke the grant a target-28 app gets
+         with BLUETOOTH on Android 12+ (seen on an upgrade from test84: granted -> denied, never asked again); test85/v0.5.6 did not
+         declare it. It comes back with targetSdk 31+ and the runtime ask (test88). -->
     <uses-permission android:name="android.permission.CAMERA" />
 
     <uses-feature android:name="android.hardware.vulkan.version" android:version="0x401000" android:required="true" />
@@ -102,11 +106,12 @@
             android:label="@string/steam_wall_label"
             android:theme="@android:style/Theme.Translucent.NoTitleBar"
             android:exported="true" />
-        <service android:name=".input.ShortcutsRelay" android:exported="true">
-            <intent-filter>
-                <action android:name="com.droiddeck.shortcuts.RELAY" />
-            </intent-filter>
-        </service>
+        <!-- MaliBridge build: no accessibility service in this APK (upstream's old .input.HomeButtonService). Play Protect
+             blocked installs of the build that declared one (v0.5.5.0); v0.5.5.1 removed it and this build keeps it out.
+             Its package-replaced receiver (.core.ShortcutsListingReceiver, ':shortcuts_sync') stays out too. Upstream #2654
+             moved the accessibility service into the optional separate companion app (shortcuts/ module).
+             MaliBridge drops that companion too, and with it the exported relay the companion binds (.input.ShortcutsRelay):
+             it trusted the package name com.droiddeck.shortcuts only, which any app could take. -->
         <meta-data android:name="com.oculus.supportedDevices" android:value="quest2|quest3|quest3s" />
         <activity android:name=".QuestXrActivity" android:exported="true" android:launchMode="singleTask"
             android:permission="android.permission.DUMP"
@@ -365,17 +370,18 @@
             android:exported="false"
             android:foregroundServiceType="dataSync" />
         <service
+            android:name=".session.LogUploadService"
+            android:exported="false"
+            android:stopWithTask="false"
+            android:foregroundServiceType="dataSync" />
+        <receiver
+            android:name=".session.LogUpload$CopyReceiver"
+            android:exported="false" />
+        <service
             android:name=".sync.SyncthingService"
             android:exported="false"
             android:foregroundServiceType="dataSync" />
-        <service
-            android:name=".playback.SoundtrackService"
-            android:exported="true"
-            android:foregroundServiceType="mediaPlayback">
-            <intent-filter>
-                <action android:name="androidx.media3.session.MediaSessionService" />
-            </intent-filter>
-        </service>
+        <!-- MaliBridge: no soundtrack mode, so its media-session service is not declared here. -->
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.logs"

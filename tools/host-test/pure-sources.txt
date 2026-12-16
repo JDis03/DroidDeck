@@ -1,0 +1,5 @@
+# android-free main sources under test
+app/src/main/java/com/droiddeck/launcher/input/KeyLayouts.kt
+app/src/main/java/com/droiddeck/launcher/input/LayoutKeys.kt
+app/src/main/java/com/droiddeck/launcher/input/KeyboardPolicy.kt
+app/src/main/java/com/droiddeck/launcher/input/TouchToggle.kt

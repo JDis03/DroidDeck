@@ -32,6 +32,7 @@
 #include "relative-pointer-unstable-v1-server-protocol.h"
 #include "vk_present.h"
 #include "framegen_bridge.h"
+#include "buffer_release.h"
 #include <pthread.h>
 #include "effects_chain.h"
 #include "cardboard.h"
@@ -73,6 +74,36 @@ void droiddeck_log(const char *tag, const char *fmt, ...) {
     pthread_mutex_unlock(&g_log_lock);
 }
 
+static char g_log_path[256];
+
+/* Opens PATH with the log's header; NULL when it cannot be written. */
+static FILE *session_log_file(const char *path, const char *continued_from) {
+    char stamp[32];
+    time_t now = time(NULL);
+    struct tm tm;
+    FILE *f = fopen(path, "w");
+    if (!f) {
+        WLOGE("can't open session log %s: %s", path, strerror(errno));
+        return NULL;
+    }
+    setvbuf(f, NULL, _IOLBF, 0);
+    localtime_r(&now, &tm);
+    strftime(stamp, sizeof(stamp), "%Y-%m-%d %H:%M:%S", &tm);
+    fprintf(f,
+            "DroidDeck Wayland session\n"
+            "=========================\n"
+            "Started   %s\n"
+            "Display   Wayland: programs draw through the DroidDeck compositor.\n"
+            "          gamescope and the desktop start their own Xwayland for X11 programs.\n"
+            "Log       %s\n",
+            stamp, path);
+    if (continued_from)
+        fprintf(f, "          The compositor kept running from an earlier session; its log until now: %s\n", continued_from);
+    fprintf(f, "\nTime          Area      Event\n"
+               "------------  --------  -----------------------------------------------------\n");
+    return f;
+}
+
 static void open_session_log(void) {
     char path[256], stamp[32];
     time_t now = time(NULL);
@@ -90,28 +121,39 @@ static void open_session_log(void) {
             WLOGE("can't create %s: %s", SESSION_LOG_DIR, strerror(errno));
         snprintf(path, sizeof(path), "%s/wayland-%s.log", SESSION_LOG_DIR, stamp);
     }
-    if (!(f = fopen(path, "w"))) {
-        WLOGE("can't open session log %s: %s", path, strerror(errno));
-        return;
-    }
-    setvbuf(f, NULL, _IOLBF, 0);
-    strftime(stamp, sizeof(stamp), "%Y-%m-%d %H:%M:%S", &tm);
-    fprintf(f,
-            "DroidDeck Wayland session\n"
-            "=========================\n"
-            "Started   %s\n"
-            "Display   Wayland: programs draw through the DroidDeck compositor.\n"
-            "          gamescope and the desktop start their own Xwayland for X11 programs.\n"
-            "Log       %s\n\n"
-            "Time          Area      Event\n"
-            "------------  --------  -----------------------------------------------------\n",
-            stamp, path);
+    if (!(f = session_log_file(path, NULL))) return;
     pthread_mutex_lock(&g_log_lock);
     for (int i = 0; i < g_prelog_n; i++) { fputs(g_prelog[i], f); free(g_prelog[i]); g_prelog[i] = NULL; }
     g_prelog_n = 0;
     g_log = f;
+    snprintf(g_log_path, sizeof(g_log_path), "%s", path);
     pthread_mutex_unlock(&g_log_lock);
     WLOGI("session log: %s", path);
+}
+
+/* A new session while the compositor keeps running in the same app process (it is started once per
+ * process): the log moves to that session's directory instead of growing in the first session's.
+ * Before the compositor has started this does nothing; it opens DD_WAYLAND_LOG itself then. */
+void droiddeck_session_log_follow(const char *path) {
+    if (!path || !*path) return;
+    pthread_mutex_lock(&g_log_lock);
+    const int open_now = g_log != NULL && strcmp(path, g_log_path) != 0;
+    char was[256];
+    snprintf(was, sizeof(was), "%s", g_log_path);
+    pthread_mutex_unlock(&g_log_lock);
+    if (!open_now) return;
+    FILE *f = session_log_file(path, was);
+    if (!f) return;
+    pthread_mutex_lock(&g_log_lock);
+    FILE *old = g_log;
+    g_log = f;
+    snprintf(g_log_path, sizeof(g_log_path), "%s", path);
+    pthread_mutex_unlock(&g_log_lock);
+    if (old) {
+        fprintf(old, "(the log continues in %s for the next session)\n", path);
+        fclose(old);
+    }
+    WLOGI("session log: %s (was %s)", path, was);
 }
 
 static int log_budget(void) {
@@ -154,6 +196,7 @@ static const char *client_name(struct wl_client *client) {
 static void on_client_destroyed(struct wl_listener *l, void *data) {
     struct client_info *ci = wl_container_of(l, ci, destroy), **pp;
     droiddeck_log("program", "disconnected: %s (pid %d)", ci->name, (int)ci->pid);
+    ff_client(ci->name, 0);
     droiddeck_color_client_gone(ci->client);
     for (pp = &g_clients; *pp; pp = &(*pp)->next)
         if (*pp == ci) { *pp = ci->next; break; }
@@ -197,6 +240,7 @@ static void on_client_created(struct wl_listener *l, void *data) {
     ci->next = g_clients;
     g_clients = ci;
     droiddeck_log("program", "connected over Wayland: %s (pid %d)", ci->name, (int)ci->pid);
+    ff_client(ci->name, 1);
 }
 
 
@@ -237,7 +281,7 @@ struct surface {
     int drawn;
     int64_t next_release_ns;
     int releases_pending;
-    int release_pace_open;
+    int release_pace_open;     /* said once: this surface's releases went past RELEASE_PACE_DEPTH */
 
     enum surface_role role;
     struct wl_resource *idle_buffer;
@@ -286,13 +330,16 @@ static struct wl_event_source *g_render_idle, *g_frame_timer;
 
 static int g_dirty;
 static int64_t g_dirty_since_ns;
-volatile int g_render_on_commit = 1;
+volatile int g_render_on_commit; /* SessionPrefs.renderOnCommit, off unless asked for */
 static int64_t g_rendered_tick_ns;
 static int g_tick_spare;
 static int g_scene_queues;
 static int g_tick_held;
 static int64_t g_hold_missed_ns;
 #define HOLD_RETRY_NS 1000000000LL
+/* Paced releases one surface may have queued (upstream DroidDeck #3310 had the idea). A client that waits for a release before it
+ * reuses a buffer (gamescope, a WSI swapchain: a fixed pool) never has this many queued; one that draws into a new buffer every
+ * frame got each release one more interval later, without end (held buffers, growing delay). Past this depth they go out unpaced. */
 #define RELEASE_PACE_DEPTH 8
 #define PACE_BUFFERS 32
 static struct {
@@ -373,6 +420,7 @@ static unsigned g_stat_frames, g_stat_dmabuf, g_stat_shm;
 static struct {
     unsigned ticks;
     unsigned scenes;
+    unsigned held; /* vsyncs whose changes waited for the game's next frame (scene_waits_for_game) */
     int64_t scene_ns, scene_max_ns;
     unsigned copy_scenes;
     unsigned releases, releases_held;
@@ -389,6 +437,43 @@ static int64_t now_ns(void) {
     return (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
 }
 
+static struct dmabuf_buffer *get_dmabuf(struct wl_resource *buffer);
+static void describe(const struct surface *s, char *out, size_t size);
+
+/* Every wl_buffer.release the compositor sends, with the place that sends it (buffer_release.h): a second release of
+ * a buffer with no attach in between, or a paced release of a buffer shown again, is logged with both places (nested
+ * gamescope's "Compositor released us but we were not acquired" names neither). Nothing about the release changes. */
+static int buffer_release_blocked(struct wl_resource *buffer);
+static void buf_trace_release(struct wl_resource *buffer, int line);
+static void send_release(struct surface *s, struct wl_resource *buffer, int site, int still_shown) {
+    /* Upstream 0.7.0: a dma-buf whose GPU completion is unknown (device lost) is never released (buffer_release_blocked);
+     * every release goes through here, so this one gate covers them all. */
+    if (buffer_release_blocked(buffer)) return;
+    buf_trace_release(buffer, site);
+    int prev = -1;
+    int64_t ago = 0;
+    const int ev = brel_release(buffer, site, still_shown, now_ns(), &prev, &ago);
+    if (ev != BREL_OK && buffer && brel_line_allowed()) {
+        char name[160], kind[48];
+        if (s) describe(s, name, sizeof(name));
+        else {
+            const struct client_info *ci = client_info_of(wl_resource_get_client(buffer));
+            snprintf(name, sizeof(name), "%s (no surface)", ci ? ci->name : "a client");
+        }
+        const struct dmabuf_buffer *db = get_dmabuf(buffer);
+        if (db) snprintf(kind, sizeof(kind), "dma-buf %dx%d", db->width, db->height);
+        else snprintf(kind, sizeof(kind), "%s", wl_shm_buffer_get(buffer) ? "shm" : "other");
+        if (ev == BREL_SECOND)
+            droiddeck_log("buffer", "%s: buffer %u (%s) released by %s with no attach since its release by %s %.1f ms before: the client "
+                          "sees a second release (gamescope: 'Compositor released us but we were not acquired')",
+                          name, wl_resource_get_id(buffer), kind, brel_site_name(site), brel_site_name(prev), (double)ago / 1e6);
+        else
+            droiddeck_log("buffer", "%s: buffer %u (%s) released by %s while it is shown again (re-attached while its release waited)",
+                          name, wl_resource_get_id(buffer), kind, brel_site_name(site));
+    }
+    wl_buffer_send_release(buffer);
+}
+
 static void perf_note_release(int64_t since_ns) {
     if (since_ns <= 0) return;
     int64_t d = now_ns() - since_ns;
@@ -397,6 +482,103 @@ static void perf_note_release(int64_t since_ns) {
     g_perf.release_ns += d;
     if (d > g_perf.release_max_ns) g_perf.release_max_ns = d;
     if (d >= 1000000LL) g_perf.releases_held++;
+}
+
+/* One wl_buffer.release per commit of a dma-buf, sent once no surface shows the buffer any more.
+ * gamescope's nested Wayland backend shows one buffer on two of its surfaces at times: the game's
+ * frame moves from its window to a subsurface above a black backing while a Steam notification is
+ * up, and back. Releasing when the first surface let go told gamescope a buffer still on screen was
+ * free (it may draw into it), and the second surface's release then hit a buffer it had not
+ * acquired: "Compositor released us but we were not acquired" (122 of 294 player sessions, some
+ * ending in "IWaitable hung up. Aborting."). Whether a buffer is shown is read from the live surface
+ * list each time, so no count can drift and leave a buffer unreleased. */
+static struct dmabuf_buffer *get_dmabuf(struct wl_resource *buffer);
+#define BUFFER_TRACE_EVENTS 240
+#define BUFFER_NOTES 40
+static int g_buffer_trace_left = BUFFER_TRACE_EVENTS, g_buffer_notes_left = BUFFER_NOTES, g_buffer_warns_left = BUFFER_NOTES;
+static struct buffer_stats { unsigned held, reshown, merged, doubles; } g_buffer_stats, g_buffer_stats_said;
+
+static uint32_t buffer_surface_id(const struct surface *s) {
+    return s && s->resource ? wl_resource_get_id(s->resource) : 0;
+}
+
+static void buffer_note(int *left, const char *fmt, ...) {
+    char msg[256];
+    va_list ap;
+    if (*left <= 0) return;
+    (*left)--;
+    va_start(ap, fmt);
+    vsnprintf(msg, sizeof(msg), fmt, ap);
+    va_end(ap);
+    droiddeck_log("buffer", "%s", msg);
+}
+
+/* The surface other than `except` that shows this buffer now, or NULL. */
+static struct surface *buffer_shown_on(struct wl_resource *buffer, const struct surface *except) {
+    struct surface *o;
+    if (!buffer) return NULL;
+    wl_list_for_each(o, &g_surfaces, link)
+        if (o != except && o->dmabuf == buffer) return o;
+    return NULL;
+}
+
+/* A commit of a dma-buf: the client counts it as ours again until we release it. */
+static void buffer_committed(struct surface *s, struct wl_resource *buffer) {
+    struct dmabuf_buffer *db = get_dmabuf(buffer);
+    if (!db) return;
+    db->release_sent = 0;
+    if (s->dmabuf != buffer && g_buffer_trace_left > 0) {
+        g_buffer_trace_left--;
+        droiddeck_log("buffer", "#%u committed on @%u", wl_resource_get_id(buffer), buffer_surface_id(s));
+    }
+}
+
+static int buffer_release_blocked(struct wl_resource *buffer);
+
+/* Sends the release unless this buffer was already released and not committed since. Sent through
+ * send_release with the diagnostics' site (buffer_release.h); a blocked second release never reaches it. */
+static int buffer_release_send(struct surface *s, struct wl_resource *buffer, const char *site, int brel_site, int still_shown) {
+    struct dmabuf_buffer *db = get_dmabuf(buffer);
+    if (buffer_release_blocked(buffer)) return 0;  /* quarantined: not sent, so not marked sent */
+    if (db && db->release_sent) {
+        g_buffer_stats.doubles++;
+        if (g_buffer_warns_left > 0) WLOGE("DOUBLE release of wl_buffer #%u blocked (%s)", wl_resource_get_id(buffer), site);
+        buffer_note(&g_buffer_warns_left, "WARN DOUBLE release of #%u blocked (%s): released before and not committed since",
+                    wl_resource_get_id(buffer), site);
+        return 0;
+    }
+    if (db) db->release_sent = 1;
+    if (g_buffer_trace_left > 0) {
+        g_buffer_trace_left--;
+        droiddeck_log("buffer", "#%u released (%s)", wl_resource_get_id(buffer), site);
+    }
+    send_release(s, buffer, brel_site, still_shown);
+    return 1;
+}
+
+static struct pending_release *pending_release_of(struct wl_resource *buffer) {
+    struct pending_release *pr;
+    wl_list_for_each(pr, &g_pending_releases, link)
+        if (pr->buffer == buffer) return pr;
+    return NULL;
+}
+
+static void pending_release_free(struct pending_release *pr);
+
+/* A release sent now: a paced one still queued for the same buffer would be a second release. */
+static int buffer_release_now(struct surface *s, struct wl_resource *buffer, const char *site, int brel_site) {
+    struct pending_release *pr = pending_release_of(buffer);
+    if (pr) { g_buffer_stats.merged++; pending_release_free(pr); }
+    return buffer_release_send(s, buffer, site, brel_site, 0);
+}
+
+/* At most one line per stats period, only when something happened since the last one. */
+static void buffer_stats_log(void) {
+    if (!memcmp(&g_buffer_stats, &g_buffer_stats_said, sizeof(g_buffer_stats))) return;
+    g_buffer_stats_said = g_buffer_stats;
+    droiddeck_log("buffer", "so far: %u releases waited for a second surface, %u queued releases dropped (shown again), "
+               "%u merged, %u double releases blocked", g_buffer_stats.held, g_buffer_stats.reshown,
+               g_buffer_stats.merged, g_buffer_stats.doubles);
 }
 
 
@@ -433,28 +615,32 @@ static void buf_trace_release(struct wl_resource *buffer, int line) {
         if (g_released_ids[i] == id) twice = 1;
         if (slot < 0 && g_released_ids[i] == 0) slot = i;
     }
-    if (twice) droiddeck_log("buffer", "DOUBLE release id %u (line %d): released again without an attach", id, line);
+    if (twice) {
+        /* a few one by one, then one line per 10 s with the count (player logs: 4,700 a minute filled app.log's cap) */
+        static int g_buf_double_said;
+        static unsigned g_buf_double_more, g_buf_double_first;
+        static int64_t g_buf_double_at;
+        int64_t t = now_ns();
+        if (g_buf_double_said < 5) {
+            g_buf_double_said++;
+            droiddeck_log("buffer", "DOUBLE release id %u (site %d): released again without an attach", id, line);
+        } else {
+            if (!g_buf_double_more) g_buf_double_first = id;
+            g_buf_double_more++;
+            if (t - g_buf_double_at >= 10000000000LL) {
+                droiddeck_log("buffer", "%u more DOUBLE release(s) in the trace since the last line (first id %u); one line per 10 s",
+                              g_buf_double_more, g_buf_double_first);
+                g_buf_double_more = 0;
+                g_buf_double_at = t;
+            }
+        }
+    }
     else if (slot >= 0) g_released_ids[slot] = id;
-    if (g_buf_trace_left > 0) { g_buf_trace_left--; droiddeck_log("buffer", "release id %u (line %d)", id, line); }
+    if (g_buf_trace_left > 0) { g_buf_trace_left--; droiddeck_log("buffer", "release id %u (site %d)", id, line); }
 }
 
-#define send_buffer_release(b) send_buffer_release_at((b), __LINE__)
-static void send_buffer_release_at(struct wl_resource *buffer, int line) {
-    if (!buffer_release_blocked(buffer)) { buf_trace_release(buffer, line); wl_buffer_send_release(buffer); }
-}
-
-/* Whether a surface other than `except` is showing this buffer right now. gamescope's Wayland
- * backend moves one buffer between its planes (the game's frame goes from the window to a
- * subsurface above a black backing while a Steam notification is up): releasing it when the first
- * surface lets go handed gamescope a buffer still on screen ("Compositor released us but we were
- * not acquired"). Only the last surface to let go releases it. */
-static int buffer_shown_elsewhere(struct wl_resource *buffer, const struct surface *except) {
-    struct surface *o;
-    if (!buffer) return 0;
-    wl_list_for_each(o, &g_surfaces, link)
-        if (o != except && o->dmabuf == buffer) return 1;
-    return 0;
-}
+/* Upstream's send_buffer_release()/buffer_shown_elsewhere() are send_release()/buffer_shown_on() here (the release
+ * diagnostics and the quarantine gate live in send_release). */
 
 static void pending_release_free(struct pending_release *pr) {
     if (pr->surface && pr->surface->releases_pending > 0) pr->surface->releases_pending--;
@@ -535,14 +721,19 @@ static void release_due_buffers(void) {
     int64_t now = now_ns() + 300000;
     wl_list_for_each_safe(pr, tmp, &g_pending_releases, link) {
         if (!pr->held_by && pr->at_ns <= now && !buffer_release_blocked(pr->buffer)) {
-            /* Attached again since (to its surface or another): that surface releases it later. */
-            if (buffer_shown_elsewhere(pr->buffer, NULL)) {
-                pending_release_free(pr);
+            struct wl_resource *buffer = pr->buffer;
+            struct surface *ps = pr->surface;
+            const int64_t since_ns = pr->since_ns;
+            struct surface *again = buffer_shown_on(buffer, NULL);
+            pending_release_free(pr);
+            if (again) {
+                /* Committed again since (to its surface or another): that surface releases it. */
+                g_buffer_stats.reshown++;
+                buffer_note(&g_buffer_notes_left, "#%u shown again on @%u before its paced release: that surface releases it later",
+                            wl_resource_get_id(buffer), buffer_surface_id(again));
                 continue;
             }
-            send_buffer_release(pr->buffer);
-            perf_note_release(pr->since_ns);
-            pending_release_free(pr);
+            if (buffer_release_send(ps, buffer, "paced", BREL_PACED_TIMER, ps && ps->dmabuf == buffer)) perf_note_release(since_ns);
         }
     }
 }
@@ -564,18 +755,31 @@ static void release_buffer(struct surface *s, struct wl_resource *buffer, int64_
     if (buffer_release_blocked(buffer)) return;
     const int limit = g_fps_limit;
     const int64_t interval = limit > 0 ? 1000000000LL / limit : g_refresh_ns;
+    /* holder: the parent of a synchronized subsurface (#2721); the release waits for its commit, paced or not. */
     int paced = !g_release_unpaced && interval > 0 && g_release_timer_fd >= 0;
     if (paced && s->releases_pending >= RELEASE_PACE_DEPTH) {
-        paced = 0;
+        paced = 0;   /* the client is not waiting for releases: holding more only piles them up */
         if (!s->release_pace_open) {
+            s->release_pace_open = 1;
             char name[160];
             describe(s, name, sizeof(name));
-            droiddeck_log("pace", "%s keeps drawing into new buffers instead of waiting for releases: "
-                       "its releases beyond %d are no longer held for the frame limit", name, RELEASE_PACE_DEPTH);
-            s->release_pace_open = 1;
+            droiddeck_log("pace", "%s draws into new buffers without waiting for releases: past %d queued, its releases are no "
+                          "longer held for the frame limit", name, RELEASE_PACE_DEPTH);
         }
     }
-    if (!paced && !holder) { send_buffer_release(buffer); perf_note_release(since_ns); return; }
+    if (!paced && !holder) {
+        if (buffer_release_now(s, buffer, "unpaced", BREL_UNPACED)) perf_note_release(since_ns);
+        return;
+    }
+    struct pending_release *queued = pending_release_of(buffer);
+    if (queued) {
+        /* Already queued from an earlier drop: one release covers both (it waits for this drop's sync parent too). */
+        if (holder && !queued->held_by) queued->held_by = holder;
+        g_buffer_stats.merged++;
+        buffer_note(&g_buffer_notes_left, "#%u already waits for its paced release: @%u's drop adds none",
+                    wl_resource_get_id(buffer), buffer_surface_id(s));
+        return;
+    }
     int64_t now = now_ns();
     int64_t at = now;
     if (paced) {
@@ -586,7 +790,11 @@ static void release_buffer(struct surface *s, struct wl_resource *buffer, int64_
         s->next_release_ns = at;
     }
     struct pending_release *pr = calloc(1, sizeof(*pr));
-    if (!pr) { send_buffer_release(buffer); perf_note_release(since_ns); return; }
+    if (!pr) {
+        WLOGE("release queue: out of memory, releasing wl_buffer #%u now", wl_resource_get_id(buffer));
+        if (buffer_release_now(s, buffer, "unpaced, out of memory", BREL_PACE_NOMEM)) perf_note_release(since_ns);
+        return;
+    }
     pr->buffer = buffer;
     pr->surface = s;
     pr->held_by = holder;
@@ -719,6 +927,7 @@ void dmabuf_buffer_unref(struct dmabuf_buffer *b) {
      * reference without allocating a quarantine node; process exit reclaims it. */
     if (!b || vkp_completion_unknown() || --b->refs > 0) return;
     vkp_image_destroy(b->img);
+    dmabuf_cpu_release(&b->cpu);
     for (int i = 0; i < b->n_planes; i++)
         if (b->fd[i] >= 0) close(b->fd[i]);
     free(b);
@@ -828,10 +1037,15 @@ static void unmap_toplevel(struct surface *s) {
 static void drop_dmabuf(struct surface *s, int paced) {
     if (s->dmabuf) {
         wl_list_remove(&s->dmabuf_destroy.link);
-        if (buffer_shown_elsewhere(s->dmabuf, s)) {
+        struct surface *other = buffer_shown_on(s->dmabuf, s);
+        if (other) {
+            /* Still on screen on another surface: the last one to let go releases it. */
+            g_buffer_stats.held++;
+            buffer_note(&g_buffer_notes_left, "#%u still shown on @%u after @%u let go: released when the last surface lets go",
+                        wl_resource_get_id(s->dmabuf), buffer_surface_id(other), buffer_surface_id(s));
         } else if (!ahb_swapchain_defer_release(s->dmabuf_buf, s->dmabuf, s, paced)) {
             if (paced) release_buffer(s, s->dmabuf, now_ns(), sync_holder(s));
-            else send_buffer_release(s->dmabuf);
+            else buffer_release_now(s, s->dmabuf, "surface gone", BREL_DROP_DMABUF);
         }
         s->dmabuf = NULL;
     }
@@ -994,13 +1208,14 @@ static void take_shm(struct surface *s, struct wl_shm_buffer *shm, struct wl_res
         vkp_image_upload_shm(s->shm_img, wl_shm_buffer_get_data(shm), stride);
         wl_shm_buffer_end_access(shm);
     }
-    send_buffer_release(buffer);
+    send_release(s, buffer, BREL_SHM_COPIED, 0);
     s->buf_w = w;
     s->buf_h = h;
     s->buf_alpha = wl_shm_buffer_get_format(shm) == WL_SHM_FORMAT_ARGB8888;
     s->black_fill = 0;
     s->has_content = s->shm_img != NULL;
     g_stat_shm++;
+    ff_add(FF_SHM);
     struct client_info *ci = client_info_of(wl_resource_get_client(s->resource));
     if (ci && ci->asked_feedback) ci->shm_frames++;
     int local_w, local_h;
@@ -1040,7 +1255,7 @@ static void take_pixel(struct surface *s, const uint8_t bgra[4], struct wl_resou
     }
     if (!s->shm_img) s->shm_img = vkp_image_create_shm(1, 1);
     if (s->shm_img) vkp_image_upload_shm(s->shm_img, bgra, 4);
-    send_buffer_release(buffer);
+    send_release(s, buffer, BREL_PIXEL_COPIED, 0);
     s->buf_w = 1;
     s->buf_h = 1;
     s->buf_alpha = bgra[3] != 0xff;
@@ -1071,7 +1286,28 @@ static void take_dmabuf(struct surface *s, struct dmabuf_buffer *b, struct wl_re
                   b->format, (unsigned long long)b->modifier);
         }
     }
-    if (s->shm_img) { vkp_image_destroy(s->shm_img); s->shm_img = NULL; }
+    /* Refused by the compositor's driver: a LINEAR 32-bit frame is copied by the CPU into the
+     * surface's shared-memory image (slower, but a picture; DroidDeck #1655: Mali-G615 r44p1
+     * refused every frame of gamescope's and the screen stayed on the loading screen). */
+    int cpu_copied = 0;
+    if (!b->img && !ahb_swapchain_has_ahb(b) &&
+        dmabuf_cpu_copyable(b->format, b->modifier, b->n_planes, b->width, b->height, b->stride[0])) {
+        const void *px = dmabuf_cpu_pixels(&b->cpu, b->fd[0], b->offset[0], b->stride[0], b->width, b->height);
+        if (px) {
+            if (s->shm_img && (vkp_image_width(s->shm_img) != b->width || vkp_image_height(s->shm_img) != b->height)) {
+                vkp_image_destroy(s->shm_img);
+                s->shm_img = NULL;
+            }
+            if (!s->shm_img) s->shm_img = vkp_image_create_shm(b->width, b->height);
+            if (s->shm_img) {
+                dmabuf_cpu_begin(b->fd[0]);
+                vkp_image_upload_shm(s->shm_img, px, (int)b->stride[0]);
+                dmabuf_cpu_end(b->fd[0]);
+                cpu_copied = 1;
+            }
+        }
+    }
+    if (!cpu_copied && s->shm_img) { vkp_image_destroy(s->shm_img); s->shm_img = NULL; }
     if (s->announced_vulkan && s->buf_w && s->buf_h &&
         (s->buf_w != b->width || s->buf_h != b->height)) {
         char name[160];
@@ -1082,8 +1318,12 @@ static void take_dmabuf(struct surface *s, struct dmabuf_buffer *b, struct wl_re
     s->buf_w = b->width;
     s->buf_h = b->height;
     s->buf_alpha = (b->format & 0xff) == 'A';
-    s->has_content = b->img != NULL;
-    if (!repeat) g_stat_dmabuf++;
+    s->has_content = b->img != NULL || cpu_copied;
+    if (!repeat) {
+        g_stat_dmabuf++;
+        ff_add(FF_DMABUF);
+        if (!b->img && !ahb_swapchain_has_ahb(b)) ff_add(cpu_copied ? FF_CPU_COPIES : FF_IMPORT_FAILED);
+    }
     const int announced_now = !s->announced_vulkan;
     if (!s->announced_vulkan) {
         char name[160];
@@ -1096,6 +1336,11 @@ static void take_dmabuf(struct surface *s, struct dmabuf_buffer *b, struct wl_re
                        vkp_modifier_name(b->modifier),
                        ahb_swapchain_has_ahb(b) ? "gralloc buffers: can go on the display layer without a copy"
                                                 : "dma-buf: copied into the screen swapchain");
+        else if (cpu_copied)
+            droiddeck_log("vulkan", "%s is presenting GPU frames through Wayland: %dx%d, format %c%c%c%c, linear "
+                       "(the compositor's driver refused the dma-buf: copied by the CPU)",
+                       name, b->width, b->height, b->format & 0xff, (b->format >> 8) & 0xff,
+                       (b->format >> 16) & 0xff, (b->format >> 24) & 0xff);
         else if (ahb_swapchain_has_ahb(b))
             droiddeck_log("vulkan", "%s is presenting GPU frames through Wayland: %dx%d on its own display layer only "
                        "(gralloc buffers the compositor cannot import for the copy path)",
@@ -1105,7 +1350,7 @@ static void take_dmabuf(struct surface *s, struct dmabuf_buffer *b, struct wl_re
                        name, b->width, b->height, (unsigned long long)b->modifier);
     }
     if (s != g_hud_surface && !is_steam_client_surface(s) &&
-        (b->img || ahb_swapchain_has_ahb(b)) &&
+        (b->img || cpu_copied || ahb_swapchain_has_ahb(b)) &&
         (!g_hud_surface || now_ns() - g_hud_alive_ns > 1000000000LL || (!repeat && below_surface(s, g_hud_surface)) ||
          (announced_now && !below_surface(g_hud_surface, s) &&
           (int64_t)b->width * b->height >= (int64_t)g_hud_surface->buf_w * g_hud_surface->buf_h))) {
@@ -1162,13 +1407,29 @@ uint64_t droiddeck_game_frames(void) { return g_game_frames; }
 struct dmabuf_buffer *droiddeck_dmabuf_from_resource(struct wl_resource *buffer) { return get_dmabuf(buffer); }
 int droiddeck_dmabuf_fd(const struct dmabuf_buffer *b) { return b && b->n_planes > 0 ? b->fd[0] : -1; }
 void droiddeck_dmabuf_size(const struct dmabuf_buffer *b, int *w, int *h) { *w = b->width; *h = b->height; }
+void droiddeck_dmabuf_plane(const struct dmabuf_buffer *b, int *n_planes, uint32_t *offset, uint32_t *stride,
+                            uint32_t *format, uint64_t *modifier) {
+    *n_planes = b->n_planes;
+    *offset = b->n_planes > 0 ? b->offset[0] : 0;
+    *stride = b->n_planes > 0 ? b->stride[0] : 0;
+    *format = b->format;
+    *modifier = b->modifier;
+}
 void **droiddeck_dmabuf_ahb_slot(struct dmabuf_buffer *b) { return &b->ahb_state; }
 void droiddeck_dmabuf_ref(struct dmabuf_buffer *b) { b->refs++; }
 void droiddeck_dmabuf_unref(struct dmabuf_buffer *b) { dmabuf_buffer_unref(b); }
 void droiddeck_release_buffer(struct surface *s, struct wl_resource *buffer, int paced, int64_t since_ns) {
     if (buffer_release_blocked(buffer)) return;
+    struct surface *again = buffer_shown_on(buffer, NULL);
+    if (again) {
+        /* The display layer let go of a buffer a surface shows again: that surface releases it. */
+        g_buffer_stats.reshown++;
+        buffer_note(&g_buffer_notes_left, "#%u shown again on @%u before the display layer let go: that surface releases it later",
+                    wl_resource_get_id(buffer), buffer_surface_id(again));
+        return;
+    }
     if (paced && s) release_buffer(s, buffer, since_ns, NULL);
-    else { send_buffer_release(buffer); perf_note_release(since_ns); }
+    else if (buffer_release_now(s, buffer, "layer", BREL_OTHER)) perf_note_release(since_ns);
 }
 void droiddeck_surface_describe(const struct surface *s, char *out, size_t size) { describe(s, out, size); }
 const struct droiddeck_color *droiddeck_surface_color(const struct surface *s) {
@@ -1397,7 +1658,7 @@ static void surface_hold_idle(struct surface *s, struct wl_resource *buffer) {
     struct wl_shm_buffer *shm = db ? NULL : wl_shm_buffer_get(buffer);
     int64_t px = db ? (int64_t)db->width * db->height
                : shm ? (int64_t)wl_shm_buffer_get_width(shm) * wl_shm_buffer_get_height(shm) : 0;
-    if (px <= 0 || px > CURSOR_MAX_PX) { send_buffer_release(buffer); return; }
+    if (px <= 0 || px > CURSOR_MAX_PX) { send_release(s, buffer, BREL_IDLE_TOO_BIG, 0); return; }
     s->idle_buffer = buffer;
     s->idle_buffer_destroy.notify = on_idle_buffer_destroyed;
     wl_resource_add_destroy_listener(buffer, &s->idle_buffer_destroy);
@@ -1415,7 +1676,7 @@ static struct wl_resource *surface_take_idle(struct surface *s) {
 static void surface_drop_idle(struct surface *s) {
     surface_forget_idle_px(s);
     struct wl_resource *buffer = surface_take_idle(s);
-    if (buffer) send_buffer_release(buffer);
+    if (buffer) send_release(s, buffer, BREL_IDLE_DROPPED, 0);
 }
 
 static void surface_state_apply(struct surface *s, struct surface_state *st) {
@@ -1443,19 +1704,26 @@ static void surface_state_apply(struct surface *s, struct surface_state *st) {
         if (!buffer) g_pace.null_attaches++;
         else if (!db) s->last_dmabuf = NULL;
 
+        if (buffer) {
+            /* on the main window, a release within one refresh before this attach is counted for the 10 s line (a buffer moved
+             * from a sync subsurface to its toplevel was released early: the G1-Ultra flicker model) */
+            brel_note_reattach(buffer, wl_resource_get_id(buffer), s->role == ROLE_TOPLEVEL, now_ns(), g_refresh_ns);
+            brel_attached(buffer, now_ns()); /* the release bookkeeping (send_release) */
+            buf_trace_attach(buffer); /* every kind: a single-pixel or shm re-commit is a new attach too */
+        }
         wl_list_remove(&st->buffer_destroy.link);
         wl_list_init(&st->buffer_destroy.link);
         st->buffer = NULL;
         st->attach = 0;
+        if (db) buffer_committed(s, buffer);
 
         surface_drop_idle(s);
-        buf_trace_attach(buffer);
         if (s->role == ROLE_CURSOR) {
             if (!buffer) {
                 cursor_publish_hidden();
             } else {
                 cursor_publish_buffer(s, buffer);
-                send_buffer_release(buffer);
+                send_release(s, buffer, BREL_CURSOR, 0);
             }
         } else if (s->role == ROLE_NONE) {
             if (buffer) surface_hold_idle(s, buffer);
@@ -1470,7 +1738,7 @@ static void surface_state_apply(struct surface *s, struct surface_state *st) {
         } else {
             drop_dmabuf(s, 1);
             s->has_content = 0;
-            if (buffer) send_buffer_release(buffer);
+            if (buffer) send_release(s, buffer, BREL_UNKNOWN_BUFFER, 0);
         }
     }
     pending_releases_apply(s);
@@ -1557,7 +1825,7 @@ static void surface_state_merge(struct surface_state *older, struct surface_stat
         wl_list_insert_list(&newer->feedback, &older->feedback);
         wl_list_init(&older->feedback);
     } else if (older->attach) {
-        if (older->buffer && older->buffer != newer->buffer) send_buffer_release(older->buffer);
+        if (older->buffer && older->buffer != newer->buffer) send_release(NULL, older->buffer, BREL_STATE_REPLACED, 0);
         g_pace.replaced += feedback_discard_all(&older->feedback);
     }
     if (older->src_set && !newer->src_set) {
@@ -2429,6 +2697,97 @@ static struct surface *surface_for_image(const struct vkp_image *img) {
     return NULL;
 }
 
+/* The auto mode's candidate (see render_scene): the top draw, fullscreen, opaque, imported, with an
+ * AHardwareBuffer of its own; -1 otherwise. Says when the game moves on or off the layer. */
+static int auto_layer_candidate(const struct draw_list *dl, int scene_w, int scene_h) {
+    static int was = -1;
+    static unsigned said;
+    int li = layer_candidate(dl, scene_w, scene_h);
+    struct surface *s = li >= 0 ? surface_for_image(dl->d[li].img) : NULL;
+    const int has = s && s->dmabuf_buf && ahb_swapchain_has_ahb(s->dmabuf_buf);
+    const int ok = has && li == dl->n - 1;
+    if (has && ok != was && said < 40) {
+        said++;
+        if (ok) droiddeck_log("layer", "zero-copy: the game's own buffers go on the display layer");
+        else droiddeck_log("layer", "zero-copy: a window is above the game: the scene is composed and copied until it goes");
+    }
+    if (has) was = ok;
+    return ok ? li : -1;
+}
+
+/* Why the auto mode put a scene on the copy path (counted per 10 s, the perf line's zero-copy note),
+ * and each distinct scene shape described once in the log, to find what keeps a game off its layer. */
+enum { ZC_ON, ZC_EMPTY, ZC_TOP_BLEND, ZC_TOP_NOT_DMABUF, ZC_TOP_NOT_FULL, ZC_NOT_OFFERED, ZC_UNDER, ZC_N };
+static const char *const zc_why_name[ZC_N] = {
+    "on the layer", "nothing drawn", "top draw blended", "top draw not a dma-buf", "top draw not fullscreen",
+    "fullscreen buffer not the game's own", "game under other draws",
+};
+static unsigned g_zc_why[ZC_N];
+
+static struct surface *surface_for_draw(const struct vkp_image *img) {
+    struct surface *s;
+    wl_list_for_each(s, &g_surfaces, link)
+        if (s->shm_img == img || (s->dmabuf_buf && s->dmabuf_buf->img == img)) return s;
+    return NULL;
+}
+
+static int zc_classify(const struct draw_list *dl, int scene_w, int scene_h) {
+    if (dl->n <= 0) return ZC_EMPTY;
+    int li = layer_candidate(dl, scene_w, scene_h);
+    if (li < 0) {
+        const struct vkp_draw *d = &dl->d[dl->n - 1];
+        if (!vkp_image_is_dmabuf(d->img)) return ZC_TOP_NOT_DMABUF;
+        if (d->blend) return ZC_TOP_BLEND;
+        return ZC_TOP_NOT_FULL;
+    }
+    struct surface *s = surface_for_image(dl->d[li].img);
+    if (!s || !s->dmabuf_buf || !ahb_swapchain_has_ahb(s->dmabuf_buf)) return ZC_NOT_OFFERED;
+    return li == dl->n - 1 ? ZC_ON : ZC_UNDER;
+}
+
+static void zc_scene_note(const struct draw_list *dl, int scene_w, int scene_h) {
+    static uint64_t seen[48];
+    static int n_seen;
+    const int why = zc_classify(dl, scene_w, scene_h);
+    g_zc_why[why]++;
+    uint64_t sig = 1469598103934665603ull ^ (uint64_t)why;
+    for (int i = 0; i < dl->n; i++) {
+        const struct vkp_draw *d = &dl->d[i];
+        struct surface *s = surface_for_draw(d->img);
+        const int offered = s && s->dmabuf_buf && ahb_swapchain_has_ahb(s->dmabuf_buf);
+        const uint64_t v[] = {(uintptr_t)s, (uint64_t)vkp_image_is_dmabuf(d->img), (uint64_t)offered,
+                              (uint64_t)(uint32_t)d->dx, (uint64_t)(uint32_t)d->dy, (uint64_t)(uint32_t)d->dw,
+                              (uint64_t)(uint32_t)d->dh, (uint64_t)d->blend,
+                              s ? (uint64_t)(uint32_t)s->buf_w << 32 | (uint32_t)s->buf_h : 0};
+        for (size_t k = 0; k < sizeof(v) / sizeof(v[0]); k++) sig = (sig ^ v[k]) * 1099511628211ull;
+    }
+    for (int i = 0; i < n_seen; i++) if (seen[i] == sig) return;
+    if (n_seen >= (int)(sizeof(seen) / sizeof(seen[0]))) return;
+    seen[n_seen++] = sig;
+    droiddeck_log("layer", "zero-copy scene %d (%s): %d draws on %dx%d", n_seen, zc_why_name[why], dl->n, scene_w, scene_h);
+    for (int i = 0; i < dl->n && i < 12; i++) {
+        const struct vkp_draw *d = &dl->d[i];
+        struct surface *s = surface_for_draw(d->img);
+        char kind[64] = "unknown";
+        if (s && s->dmabuf_buf && s->dmabuf_buf->img == d->img) {
+            const uint32_t f = s->dmabuf_buf->format;
+            snprintf(kind, sizeof(kind), "dma-buf %c%c%c%c%s", (char)(f & 0xff), (char)(f >> 8 & 0xff),
+                     (char)(f >> 16 & 0xff), (char)(f >> 24 & 0xff),
+                     ahb_swapchain_has_ahb(s->dmabuf_buf) ? " offered" : "");
+        } else if (s) {
+            snprintf(kind, sizeof(kind), "%s", s->buf_w == 1 && s->buf_h == 1 ? "single pixel" : "shm");
+        }
+        int depth = 0;
+        for (struct surface *p = s ? s->parent : NULL; p && depth < 9; p = p->parent) depth++;
+        droiddeck_log("layer", "zero-copy scene %d #%d: %s %s depth %d, %s %dx%d%s%s, src %.0f,%.0f %.0fx%.0f -> %d,%d %dx%d%s",
+                      n_seen, i, s ? client_name(wl_resource_get_client(s->resource)) : "?",
+                      !s ? "?" : s->role == ROLE_TOPLEVEL ? "toplevel" : s->role == ROLE_SUBSURFACE ? "subsurface" : "other",
+                      depth, kind, s ? s->buf_w : 0, s ? s->buf_h : 0, s && s->buf_alpha ? " alpha" : "",
+                      s && s->buf_alpha && s->opaque[2] > 0 ? " opaque-region" : "",
+                      d->sx, d->sy, d->sw, d->sh, d->dx, d->dy, d->dw, d->dh, d->blend ? " blended" : "");
+    }
+}
+
 static struct surface *ahb_layer_only_candidate(int scene_w, int scene_h) {
     struct surface *s;
     int w, h;
@@ -2685,6 +3044,7 @@ static void render_stream(void) {
     int r = vkp_render(w, h, &d, 1);
     if (r == 0) {
         g_stat_frames++;
+        ff_add(FF_FRAMES);
         static int first;
         if (!first) { first = 1; droiddeck_log("stream", "first stream frame presented"); }
     } else {
@@ -2854,6 +3214,15 @@ static void render_scene(void) {
     const int fg_layer = framegen && hdr_route == 0 && framegen_fits_layer();
     g_framegen_layer = fg_layer;
     int li = (g_zero_copy && (!framegen || fg_layer) && !bfi && !cardboard && !cursor_on) ? layer_candidate(&dl, w, h) : -1;
+    /* SDR sessions (the full switch off): a game frame that is its own gralloc buffer, the one
+     * fullscreen window with nothing above it and no effects or frame generation, goes on the display
+     * layer as it is; any other scene takes the copy path exactly as with zero-copy off. */
+    const int auto_li = li < 0 && ahb_swapchain_auto() && !pass_on && !bfi && !cardboard && !cursor_on ? auto_layer_candidate(&dl, w, h) : -1;
+    /* Off unless DD_ZC_SCENES is set: the per-scene dump is for finding what keeps a game off its layer. */
+    static int zc_scenes = -1;
+    if (zc_scenes < 0) zc_scenes = getenv("DD_ZC_SCENES") != NULL;
+    if (zc_scenes && li < 0 && ahb_swapchain_auto() && !pass_on && !bfi && !cardboard && !cursor_on) zc_scene_note(&dl, w, h);
+    if (auto_li >= 0) li = auto_li;
     int over = li >= 0 ? dl.n - 1 - li : 0;
     const int fx_blocks = (li >= 0 && fx_on && over > 0);
     if (fx_blocks) { li = -1; over = 0; }
@@ -2912,7 +3281,8 @@ static void render_scene(void) {
             r = ahb_swapchain_present(ls->dmabuf_buf, ls, w, h, ld);
         if (r == 0 && !fg_pass) g_zero_copy_shown = ls;
         else settle_unwaited();
-        if (!fg_pass && generated >= 0 && r != 0 && li >= 0)
+        /* auto mode (auto_li): only the game's own gralloc buffer goes on the layer, never an import. */
+        if (!fg_pass && generated >= 0 && r != 0 && li >= 0 && auto_li < 0)
             r = fx_on ? sc_layer_present_pass(&dl.d[li], 1, w, h)
                       : sc_layer_present(dl.d[li].img, w, h, ld, ls ? droiddeck_surface_color(ls) : NULL);
         if (r == 0) {
@@ -2933,7 +3303,7 @@ static void render_scene(void) {
             }
         } else {
             settle_unwaited();
-            sc_layer_hide();
+            sc_layer_hide(); /* the copy below must not stay under an older layer frame */
             rendered = vkp_render(w, h, dl.d, dl.n) == 0;
             copy = 1;
             hdr_copy = "its display layer was unavailable this frame";
@@ -2956,6 +3326,7 @@ static void render_scene(void) {
     if (rendered) {
         int64_t t = presented_ns(t_scene);
         g_stat_frames++;
+        ff_add(FF_FRAMES);
         if (g_hud_new) {
             g_hud_new = 0;
             hud_frame_shown(t);
@@ -3020,13 +3391,22 @@ static void schedule_render(void) {
     wl_event_source_timer_update(g_fallback_timer, 8);
 }
 
-static int scene_waits_for_game(int64_t now) {
-    return g_hud_surface && !g_hud_fresh && now - g_hud_last_ns < 100000000LL && vkp_framegen_active();
+/* Whether this scene waits for the game's next frame: the game presented within the last 100 ms and
+ * nothing new of its own has come since the last scene, so what changed is another surface.
+ * gamescope sends a second plane with every frame of its performance overlay (mangoapp), which
+ * presents at the game's rate even while hidden, at another moment than the game: drawn as they
+ * came, the screen got two scenes per game frame (99-120 a second for a 60 fps game). Held, such a
+ * change goes to the screen with the game's next frame. With frame generation every scene waits;
+ * without it a change of the compositor's own (the window, screen effects, Cardboard's head pose:
+ * forced) does not, and a game that stops presenting for 100 ms lets everything through. */
+static int scene_waits_for_game(int64_t now, int forced) {
+    if (!g_hud_surface || g_hud_fresh || now - g_hud_last_ns >= 100000000LL) return 0;
+    return vkp_framegen_active() || !forced;
 }
 
 static void on_commit_idle(void *data) {
     g_render_idle = NULL;
-    if (!g_dirty || !commit_renders_on() || !tick_takes_scene() || scene_waits_for_game(now_ns())) return;
+    if (!g_dirty || !commit_renders_on() || !tick_takes_scene() || scene_waits_for_game(now_ns(), 0)) return;
     g_pace.commit_renders++;
     render_scene();
 }
@@ -3121,8 +3501,18 @@ static void on_vsync(int64_t frame_time_ns) {
         g_tick_held = 1;
         return;
     }
-    if (g_dirty && scene_held_for_limit(now, g_scene_due_ns, g_fps_limit, g_release_unpaced)) return;
-    if (g_dirty && !scene_waits_for_game(now)) render_scene();
+    if (!g_dirty) return;
+    if (scene_held_for_limit(now, g_scene_due_ns, g_fps_limit, g_release_unpaced)) return;
+    if (!scene_waits_for_game(now, tick_change)) {
+        render_scene();
+    } else if (!vkp_framegen_active()) {
+        /* Held for the game's frame: the programs still get their frame callbacks at the display's
+         * rate, so none of them (gamescope's overlay plane among them) waits on a scene that is
+         * itself waiting for the game. */
+        g_perf.held++;
+        fire_all_frames();
+        wl_display_flush_clients(g_display);
+    }
 }
 
 
@@ -3151,7 +3541,7 @@ static void pointer_set_cursor(struct wl_client *c, struct wl_resource *r, uint3
     struct wl_resource *buffer = surface_take_idle(s);
     if (buffer) {
         cursor_publish_buffer(s, buffer);
-        send_buffer_release(buffer);
+        send_release(s, buffer, BREL_CURSOR_SET, 0);
     } else if (g_cursor_shown == s) {
         cursor_publish_shown();
     } else if (s->idle_px) {
@@ -4581,34 +4971,52 @@ static int on_stats_timer(void *data) {
         droiddeck_log("stats", "last 10 s: %u frames on screen (%.1f fps) | %u GPU frames from games | %u window redraws | %d windows open%s",
                    g_stat_frames + generated, (g_stat_frames + generated) / 10.0, g_stat_dmabuf, g_stat_shm, windows, extra);
     }
+    buffer_stats_log();
+    unsigned long_waits = 0;
     {
         struct vkp_perf vp;
         vkp_perf_take(&vp);
+        long_waits = vp.long_waits;
         const unsigned drops = sc_layer_drops_take();
         unsigned aimed_next, aimed_later, aimed_even;
         sc_layer_aim_take(&aimed_next, &aimed_later, &aimed_even);
 #define PERF_MS(sum, n) ((n) ? (double)(sum) / 1e6 / (double)(n) : 0.0)
         if (g_perf.scenes || vp.presents || g_perf.releases || drops || g_perf.commit_waits)
-            droiddeck_log("perf", "last 10 s: %u ticks, %u scenes, %u on screen (copy %u, zero-copy %u, layer copy %u) | "
+            droiddeck_log("perf", "last 10 s: %u ticks, %u scenes, %u on screen (copy %u, zero-copy %u, layer copy %u), "
+                       "%u held for the game's frame | "
                        "render_scene %.2f/%.2f ms | base %u black kept, %u presented | acquire %.2f/%.2f ms | "
-                       "present %.2f/%.2f ms (%u) | fence wait %.2f/%.2f ms (%u, %u GPU release waits) | "
-                       "release %.2f/%.2f ms (%u, %u held) | commits held for client writes %.2f/%.2f ms (%u, %u past the limit) | "
-                       "%u pool drops | layer frames timed for the next refresh %u, "
-                       "the one after %u, held to an even step %u",
-                       g_perf.ticks, g_perf.scenes, g_stat_frames, g_perf.copy_scenes, zero_copy, layer_frames,
+                       "present %.2f/%.2f ms (%u) | fence wait %.2f/%.2f ms (%u, %u GPU release waits, %u ended early, %u over 25 ms) | "
+                       "release %.2f/%.2f ms (%u, %u held) | %u pool drops | layer frames timed for the next refresh %u, "
+                       "the one after %u, held to an even step %u | commits held for client writes %.2f/%.2f ms (%u, %u past the limit)",
+                       g_perf.ticks, g_perf.scenes, g_stat_frames, g_perf.copy_scenes, zero_copy, layer_frames, g_perf.held,
                        PERF_MS(g_perf.scene_ns, g_perf.scenes), (double)g_perf.scene_max_ns / 1e6,
                        vp.base_kept, vp.base_presents,
                        PERF_MS(vp.acquire_ns, vp.acquires), (double)vp.acquire_max_ns / 1e6,
                        PERF_MS(vp.present_ns, vp.presents), (double)vp.present_max_ns / 1e6, vp.presents,
-                       PERF_MS(vp.wait_ns, vp.waits), (double)vp.wait_max_ns / 1e6, vp.waits, vp.gpu_release_waits,
+                       PERF_MS(vp.wait_ns, vp.waits), (double)vp.wait_max_ns / 1e6, vp.waits, vp.gpu_release_waits, vp.early_waits,
+                       vp.long_waits,
                        PERF_MS(g_perf.release_ns, g_perf.releases), (double)g_perf.release_max_ns / 1e6,
-                       g_perf.releases, g_perf.releases_held,
+                       g_perf.releases, g_perf.releases_held, drops, aimed_next, aimed_later, aimed_even,
                        PERF_MS(g_perf.commit_wait_ns, g_perf.commit_waits), (double)g_perf.commit_wait_max_ns / 1e6,
-                       g_perf.commit_waits, g_perf.commit_wait_limits, drops, aimed_next, aimed_later, aimed_even);
+                       g_perf.commit_waits, g_perf.commit_wait_limits);
 #undef PERF_MS
         memset(&g_perf, 0, sizeof(g_perf));
     }
+    {
+        unsigned total = 0;
+        for (int i = 0; i < ZC_N; i++) total += g_zc_why[i];
+        if (total) {
+            char why[400];
+            int off = snprintf(why, sizeof(why), "zero-copy last 10 s: %u of %u scenes %s", g_zc_why[ZC_ON], total,
+                               zc_why_name[ZC_ON]);
+            for (int i = 1; i < ZC_N && off < (int)sizeof(why) - 1; i++)
+                if (g_zc_why[i]) off += snprintf(why + off, sizeof(why) - (size_t)off, " | %u %s", g_zc_why[i], zc_why_name[i]);
+            droiddeck_log("layer", "%s", why);
+            memset(g_zc_why, 0, sizeof(g_zc_why));
+        }
+    }
     const uint64_t game = g_game_frames - g_pace.game_frames_seen;
+    vkp_prio_window(long_waits, game > 0xFFFFFFFFu ? 0xFFFFFFFFu : (unsigned)game, g_pace.replaced + g_pace.undrawn);
     if (g_pace.ticks || g_pace.renders || game || g_pace.reattaches || g_pace.null_attaches || g_pace.distinct ||
         g_pace.presented || g_pace.replaced || g_pace.undrawn) {
         droiddeck_log("pacing", "last 10 s: tick reaches compositor %.2f/%.2f ms late (%u ticks, %u over 2 ms) | "
@@ -4633,6 +5041,10 @@ static int on_stats_timer(void *data) {
     }
     g_stat_frames = g_stat_dmabuf = g_stat_shm = 0;
     droiddeck_color_stats_tick();
+    {
+        char bl[1200];
+        if (brel_take_summary(bl, sizeof(bl))) droiddeck_log("buffer", "%s", bl);
+    }
 
 
 

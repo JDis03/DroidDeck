@@ -19,8 +19,9 @@ class SteamGpuCompositingTest {
         assertTrue(SessionPrefs.steamGpuCompositingAllowed())
     }
 
-    @Test fun eligibleRendererUsesGpuCompositingByDefault() {
-        assertTrue(SessionPrefs.steamGpuCompositing(context))
+    // MaliBridge keeps Steam GPU compositing off unless chosen (upstream #2660's default held back, UpstreamSwitches).
+    @Test fun eligibleRendererKeepsSoftwareCompositingByDefault() {
+        assertFalse(SessionPrefs.steamGpuCompositing(context))
     }
 
     @Test fun savedSoftwareChoiceIsPreserved() {

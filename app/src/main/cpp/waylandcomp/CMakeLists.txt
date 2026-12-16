@@ -1,13 +1,18 @@
 add_library(droiddeckwayland SHARED
         src/compositor.c
+        src/buffer_release.c
         src/clock_domain.c
         src/vk_present.c
+        src/bridge_pages.c
+        src/firstframe.c
+        src/content_sample.c
         src/effects_chain.c
         src/cardboard.c
         src/spatialpose.c
         src/vk_loader.c
         src/sc_layer.c
         src/ahb_swapchain.c
+        src/ahb_offer.c
         src/display_buffers.c
         src/waylandcomp_jni.c
         src/gpu_clock_pin.c
@@ -39,6 +44,7 @@ add_library(droiddeckwayland SHARED
         generated/droiddeck-refresh-v1-protocol.c
         src/framegen_bridge.c
         src/framegen_jni.c
+        src/comp_prio.c
         src/hudframes.c
         src/hudframes_jni.c
 )

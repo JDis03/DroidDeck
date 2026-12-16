@@ -12,6 +12,9 @@
 #include "gpu_busy.h"
 #include "droiddeck_color.h"
 #include "quest_device.h"
+#include "bridge_pages.h"
+#include "comp_prio.h"
+#include "content_sample.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <math.h>
@@ -22,6 +25,7 @@
 #include <poll.h>
 #include <time.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdarg.h>
 #include <android/log.h>
 #include <android/hardware_buffer.h>
@@ -51,6 +55,7 @@ struct vkp_image {
     int in_general;
     VkFormat fmt;
     int sampled;
+    int bridge; /* the MaliBridge server's pages (bridge_pages.h): handed over in GENERAL */
     AHardwareBuffer *android_buffer;
     int staged;
     VkBuffer linear_buf;
@@ -64,6 +69,9 @@ struct vkp_image {
     struct vkp_image *next;
 };
 
+/* The bridge's images keep their contents (gamescope and Zink hand them over in GENERAL). The bridge's pages are acquired from GENERAL: vkp_external_client_barrier_pair (vk_external_image_sync.h, upstream
+ * 0.7.0) acquires every client dma-buf from GENERAL and hands it back in GENERAL, which covers them (it replaced
+ * dmabuf_old_layout, which acquired only the bridge's pages from GENERAL and others from UNDEFINED). */
 static struct vkp_image *g_client_images;
 static struct vkp_image *g_rb;
 static int g_recovery_attempted;
@@ -105,6 +113,7 @@ static void image_track_ahb(struct vkp_image *img, AHardwareBuffer *buffer,
 static void destroy_image_objects(struct vkp_image *img);
 
 static ANativeWindow *g_window;
+static int g_dmabuf_ext; /* the driver has VK_KHR_external_memory_fd and VK_EXT_external_memory_dma_buf */
 static int g_ahb_import;
 static int g_drm_modifiers;
 static char *g_driver_path, *g_library_name, *g_native_lib_dir;
@@ -219,6 +228,15 @@ static void perf_add(int64_t *sum, int64_t *max, unsigned *count, int64_t d) {
     if (d > *max) *max = d;
     (*count)++;
 }
+/* Arm's job-manager drivers (Mali-G68 r38p1: the Galaxy Tab S9 FE on Android 16) end a fence wait that a
+ * signal interrupts - the app process gets them routinely - with VK_TIMEOUT before its timeout or with an
+ * error a wait may not return (the bridge's startup probe wait_eintr; its server works around it, this is
+ * the compositor's own driver). Taken as done, the next frame reset the fence and re-recorded the command
+ * buffers the GPU was still running: frames on screen went black. Such a wait is resumed until the fence
+ * signals or the real deadline passes; with no deadline, the driver's answer stands after 30 s. */
+#define WAIT_RESUME_CAP_NS 30000000000LL
+static const char *vk_result_name(VkResult r);
+
 static void quarantine_pending_work(VkResult result, const char *where) {
     if (g_dev_state != 1) return;
     g_dev_state = -3;
@@ -227,22 +245,53 @@ static void quarantine_pending_work(VkResult result, const char *where) {
          "restart DroidDeck", (int)result, where);
 }
 
+/* A caller's deadline (1 s for a blit or the black image) is soft: a GPU frame that is only late (a
+ * heavy game, a shader burst; a player log, Pixel 10: 'blit fence wait -> TIMEOUT', then black until a restart) used to end in
+ * quarantine. Past it the wait goes on, still bounded by WAIT_RESUME_CAP_NS from its start, and quarantines only after that or on
+ * a real error (upstream DroidDeck #3400 had the idea; theirs waits with no bound). A fence that signals in time: unchanged. */
 static VkResult timed_wait(VkFence fence, uint64_t timeout) {
     if (g_dev_state != 1)
         return g_dev_state == -2 ? VK_ERROR_DEVICE_LOST : VK_ERROR_UNKNOWN;
     int64_t t0 = perf_now();
-    VkResult r = g_vk.WaitForFences(g_dev, 1, &fence, VK_TRUE, timeout);
-    if (r == VK_TIMEOUT) {
-        droiddeck_log("gpu", "GPU fence delayed: retaining frame resources until completion");
-        /* A scheduling delay does not invalidate the device. Keep this submission's
-         * resources and call stack alive, as the main render path already does. */
-        do {
-            r = g_vk.WaitForFences(g_dev, 1, &fence, VK_TRUE, UINT64_MAX);
-        } while (r == VK_TIMEOUT);
-        if (r == VK_SUCCESS)
-            droiddeck_log("gpu", "GPU fence completed: continuing presentation");
+    int64_t deadline = timeout == UINT64_MAX ? 0 : t0 + (int64_t)timeout;
+    int soft = 0;   /* the caller's deadline passed: now waiting under the 30 s bound */
+    VkResult r;
+    for (;;) {
+        int64_t now = perf_now();
+        uint64_t left = deadline ? (uint64_t)(deadline > now ? deadline - now : 0) : UINT64_MAX;
+        r = g_vk.WaitForFences(g_dev, 1, &fence, VK_TRUE, left);
+        if (r == VK_SUCCESS || r == VK_ERROR_DEVICE_LOST || r == VK_ERROR_OUT_OF_HOST_MEMORY ||
+            r == VK_ERROR_OUT_OF_DEVICE_MEMORY)
+            break;
+        now = perf_now();
+        if (r == VK_TIMEOUT && deadline && now >= deadline - 1000000) {
+            if (soft) break;                               /* 30 s since the wait began: the driver's answer stands */
+            soft = 1;
+            deadline = t0 + WAIT_RESUME_CAP_NS;            /* the caller's own deadline passed: keep waiting, bounded */
+            continue;
+        }
+        VkResult st = g_vk.GetFenceStatus(g_dev, fence);
+        if (st == VK_SUCCESS || st == VK_ERROR_DEVICE_LOST) { r = st; break; }
+        if (!deadline && now - t0 >= WAIT_RESUME_CAP_NS) break;
+        static int said;
+        if (!said) {
+            said = 1;
+            droiddeck_log("gpu", "the driver ended a frame wait early (%s after %.1f ms, fence not signalled): resumed",
+                          vk_result_name(r), (now - t0) / 1e6);
+        }
+        g_perf.early_waits++;
     }
-    perf_add(&g_perf.wait_ns, &g_perf.wait_max_ns, &g_perf.waits, perf_now() - t0);
+    const int64_t waited = perf_now() - t0;
+    if (soft && r == VK_SUCCESS) {
+        static int delayed_said;   /* the first 8 */
+        if (delayed_said < 8) {
+            delayed_said++;
+            droiddeck_log("gpu", "GPU fence delayed past its %.0f ms deadline: completed after %.1f ms, presenting goes on%s",
+                          timeout / 1e6, waited / 1e6, delayed_said == 8 ? " (said no more)" : "");
+        }
+    }
+    perf_add(&g_perf.wait_ns, &g_perf.wait_max_ns, &g_perf.waits, waited);
+    if (waited > CPR_LONG_WAIT_NS) g_perf.long_waits++;   /* the stall signal of the learned queue priority (comp_prio.h) */
     if (r != VK_SUCCESS && r != VK_ERROR_DEVICE_LOST)
         quarantine_pending_work(r, "fence wait");
     return r;
@@ -300,6 +349,7 @@ static int g_swap_fail_logged;
 extern void droiddeck_on_first_frame(void);
 
 static char g_gpu_name[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE];
+static uint32_t g_gpu_driver_version;
 const char *vkp_gpu_name(void) { return g_gpu_name; }
 
 static VkFormat drm_to_vk(uint32_t drm) {
@@ -790,6 +840,83 @@ static int has_ext(VkExtensionProperties *e, uint32_t n, const char *name) {
     return 0;
 }
 
+/* ---- the compositor queue's priority learned per device (comp_prio.h) ---- */
+static char g_cpr_path[600];          /* <app files dir>/comp-prio.txt; empty: nothing is learned */
+static struct cpr_record g_cpr_rec;
+static struct cpr_session g_cpr_sess;
+static int g_cpr_track;               /* sessions are judged and recorded: there is a place for the file */
+static int g_comp_high;               /* the queue really runs at HIGH */
+static atomic_int g_cpr_new_session;
+
+void vkp_set_state_dir(const char *dir) {
+    if (dir && dir[0]) snprintf(g_cpr_path, sizeof(g_cpr_path), "%s/comp-prio.txt", dir);
+}
+
+void vkp_prio_new_session(void) { atomic_store(&g_cpr_new_session, 1); }
+
+/* Once per 10 s stats window, on the compositor thread (never in the frame path): judge the session and write the
+ * record when the verdict changes, so a killed app keeps what it saw. */
+void vkp_prio_window(unsigned long_waits, unsigned game_frames, unsigned lost_frames) {
+    if (g_dev_state != 1 || !g_cpr_track) return;
+    if (atomic_exchange(&g_cpr_new_session, 0)) cpr_session_start(&g_cpr_sess, g_comp_high);
+    const int old = g_cpr_sess.verdict;
+    if (!cpr_session_window(&g_cpr_sess, long_waits, game_frames, lost_frames)) return;
+    cpr_record_count(&g_cpr_rec, g_comp_high, old, g_cpr_sess.verdict);
+    const int saved = cpr_record_save(g_cpr_path, &g_cpr_rec);
+    char why[160];
+    const int next = cpr_wants_high(NULL, &g_cpr_rec, g_cpr_rec.gpu, g_cpr_rec.driver, why, sizeof(why));
+    droiddeck_log("compositor", "compositor priority: session verdict %s -> %s under %s (%u windows with >= %d fence waits "
+                  "over 25 ms and >= %d%% of game frames lost, %u play windows; this window %u waits, %u of %u frames lost) | "
+                  "record %s: NORMAL %u clean / %u stalled, HIGH %u clean / %u stalled | next app start: %s (reason: %s)",
+                  cpr_verdict_name(old), cpr_verdict_name(g_cpr_sess.verdict), g_comp_high ? "HIGH" : "NORMAL",
+                  g_cpr_sess.stalled_windows, CPR_LONG_WAITS_PER_WINDOW, CPR_LOST_PCT, g_cpr_sess.play_windows,
+                  long_waits, lost_frames, game_frames, saved == 0 ? "saved" : "NOT saved", g_cpr_rec.normal_clean, g_cpr_rec.normal_stalled,
+                  g_cpr_rec.high_clean, g_cpr_rec.high_stalled, next ? "HIGH" : "NORMAL", why);
+}
+
+/* One line per queue family (the review's question: does any Mali offer a second family that can blit?). */
+static void log_queue_families(VkPhysicalDevice pd, int prio_query) {
+    PFN_vkGetPhysicalDeviceQueueFamilyProperties2 qfp2 = NULL;
+    PFN_vkGetInstanceProcAddr gipa = vk_loader_gipa();
+    VkPhysicalDeviceProperties props;
+    g_vk.GetPhysicalDeviceProperties(pd, &props);
+    if (gipa && VK_API_VERSION_MINOR(props.apiVersion) >= 1)
+        qfp2 = (PFN_vkGetPhysicalDeviceQueueFamilyProperties2)gipa(g_inst, "vkGetPhysicalDeviceQueueFamilyProperties2");
+    uint32_t nq = 0;
+    g_vk.GetPhysicalDeviceQueueFamilyProperties(pd, &nq, NULL);
+    if (nq > 16) nq = 16;
+    VkQueueFamilyProperties2 q2[16];
+    VkQueueFamilyGlobalPriorityPropertiesKHR qp[16];
+    memset(q2, 0, sizeof(q2));
+    memset(qp, 0, sizeof(qp));
+    for (uint32_t i = 0; i < nq; i++) {
+        q2[i].sType = VK_STRUCTURE_TYPE_QUEUE_FAMILY_PROPERTIES_2;
+        qp[i].sType = VK_STRUCTURE_TYPE_QUEUE_FAMILY_GLOBAL_PRIORITY_PROPERTIES_KHR;
+        if (prio_query && qfp2) q2[i].pNext = &qp[i];
+    }
+    if (qfp2) qfp2(pd, &nq, q2);
+    else {
+        VkQueueFamilyProperties q1[16];
+        g_vk.GetPhysicalDeviceQueueFamilyProperties(pd, &nq, q1);
+        for (uint32_t i = 0; i < nq; i++) q2[i].queueFamilyProperties = q1[i];
+    }
+    for (uint32_t i = 0; i < nq; i++) {
+        const VkQueueFamilyProperties *f = &q2[i].queueFamilyProperties;
+        char pr[96] = "";
+        if (prio_query && qfp2) {
+            int off = snprintf(pr, sizeof(pr), ", priorities");
+            for (uint32_t k = 0; k < qp[i].priorityCount && k < VK_MAX_GLOBAL_PRIORITY_SIZE_KHR && off < (int)sizeof(pr) - 8; k++)
+                off += snprintf(pr + off, sizeof(pr) - (size_t)off, " %d", (int)qp[i].priorities[k]);
+            if (!qp[i].priorityCount) snprintf(pr + off, sizeof(pr) - (size_t)off, " not listed");
+        }
+        droiddeck_log("gpu", "queue family %u%s: flags 0x%x (%s%s%s%s), %u queues, timestamp bits %u%s", i,
+                      i == g_qfam ? " (the compositor's)" : "", (unsigned)f->queueFlags,
+                      (f->queueFlags & VK_QUEUE_GRAPHICS_BIT) ? "graphics " : "", (f->queueFlags & VK_QUEUE_COMPUTE_BIT) ? "compute " : "",
+                      (f->queueFlags & VK_QUEUE_TRANSFER_BIT) ? "transfer " : "", (f->queueFlags & VK_QUEUE_PROTECTED_BIT) ? "protected" : "",
+                      f->queueCount, f->timestampValidBits, pr);
+    }
+}
+
 static int is_proprietary(VkDriverId id) {
     return id == VK_DRIVER_ID_ARM_PROPRIETARY || id == VK_DRIVER_ID_QUALCOMM_PROPRIETARY ||
            id == VK_DRIVER_ID_IMAGINATION_PROPRIETARY || id == VK_DRIVER_ID_SAMSUNG_PROPRIETARY ||
@@ -903,6 +1030,7 @@ static int dev_init_once(void) {
         g_vk.GetPhysicalDeviceProperties(g_pd, &props);
         g_vendor_id = props.vendorID;
         snprintf(g_gpu_name, sizeof(g_gpu_name), "%s", props.deviceName);
+        g_gpu_driver_version = props.driverVersion;
         droiddeck_log("gpu", "compositor renders on %s with %s", props.deviceName,
                    g_library_name ? g_library_name : "the system Vulkan driver");
         if (g_driver_path) droiddeck_log("gpu", "driver folder %s", g_driver_path);
@@ -911,7 +1039,7 @@ static int dev_init_once(void) {
 
     static const char *const import_exts[4] = {"VK_KHR_external_memory_fd", "VK_EXT_external_memory_dma_buf",
                                                "VK_EXT_image_drm_format_modifier", "VK_KHR_image_format_list"};
-    const char *dev_exts[9] = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
+    const char *dev_exts[12] = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
     uint32_t n_dev_exts = 1;
     uint32_t ne = 0;
     g_vk.EnumerateDeviceExtensionProperties(g_pd, NULL, &ne, NULL);
@@ -936,6 +1064,7 @@ static int dev_init_once(void) {
         if (has_ext(exts, ne, import_exts[i])) dev_exts[n_dev_exts++] = import_exts[i];
         else LOGE("present: driver MISSING %s (dmabuf import will fail)", import_exts[i]);
     }
+    g_dmabuf_ext = has_ext(exts, ne, "VK_KHR_external_memory_fd") && has_ext(exts, ne, "VK_EXT_external_memory_dma_buf");
     g_drm_modifiers = has_ext(exts, ne, "VK_EXT_image_drm_format_modifier");
     int want_hdr_md = 0;
     if (droiddeck_color_requested()) {
@@ -952,16 +1081,64 @@ static int dev_init_once(void) {
         dev_exts[n_dev_exts++] = VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME;
         dev_exts[n_dev_exts++] = VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME;
     }
+    const uint32_t n_plain_exts = n_dev_exts;
+    /* The compositor queue's priority, learned per device (comp_prio.h): the blit of every real frame can wait behind a
+     * GPU-bound game at normal priority (NieR on a Mali-G925 had the GPU finishing a frame every 25-35 ms while the game waited
+     * 80-95 ms for an image). HIGH where this GPU and driver were seen stalling, or on a G925-class GPU before anything is
+     * known; NORMAL everywhere else, as before. debug.droiddeck.comp_prio=0/1 overrides it for a test. */
+    char comp_prop[PROP_VALUE_MAX] = "";
+    __system_property_get("debug.droiddeck.comp_prio", comp_prop);
+    char cpr_driver[64], cpr_why[160] = "";
+    snprintf(cpr_driver, sizeof(cpr_driver), "%u %s", g_gpu_driver_version, g_library_name ? g_library_name : "system");
+    const int cpr_load = cpr_record_load(g_cpr_path[0] ? g_cpr_path : NULL, g_gpu_name, cpr_driver, &g_cpr_rec);
+    if (cpr_load == CPR_LOAD_CORRUPT)
+        droiddeck_log("warn", "compositor priority record %s is damaged: not used, started over", g_cpr_path);
+    /* A record of the long-waits-only rule: its STALLED counts are not trusted (G720 11-11). Replaced by an empty
+     * one at once (once per process, not the frame path), so the warning is said once. */
+    if (cpr_load == CPR_LOAD_OLD_FORMAT)
+        droiddeck_log("warn", "compositor priority record %s was made by an older rule (long fence waits alone, "
+                      "no lost frames needed): not used, started over (%s)", g_cpr_path,
+                      cpr_record_save(g_cpr_path, &g_cpr_rec) == 0 ? "replaced" : "NOT replaced");
+    droiddeck_log("compositor", "compositor priority record: %s (%s; NORMAL %u clean / %u stalled, HIGH %u clean / %u stalled)",
+                  g_cpr_path[0] ? cpr_load_name(cpr_load) : "no place for it (state dir not set): nothing is learned",
+                  cpr_driver, g_cpr_rec.normal_clean, g_cpr_rec.normal_stalled, g_cpr_rec.high_clean, g_cpr_rec.high_stalled);
+    g_cpr_track = g_cpr_path[0] != 0;
+    const int want_high = cpr_wants_high(comp_prop, &g_cpr_rec, g_gpu_name, cpr_driver, cpr_why, sizeof(cpr_why));
+    const int prio_ext = cpr_priority_ext(want_high, has_ext(exts, ne, "VK_KHR_global_priority"),
+                                          has_ext(exts, ne, VK_EXT_GLOBAL_PRIORITY_EXTENSION_NAME));
+    if (prio_ext) dev_exts[n_dev_exts++] = cpr_priority_ext_name(prio_ext);
+    log_queue_families(g_pd, has_ext(exts, ne, "VK_KHR_global_priority") || has_ext(exts, ne, "VK_EXT_global_priority_query"));
     free(exts);
 
     float prio = 1.0f;
     VkDeviceQueueCreateInfo qci = {.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
                                    .queueFamilyIndex = g_qfam, .queueCount = 1, .pQueuePriorities = &prio};
+    VkDeviceQueueGlobalPriorityCreateInfoEXT qprio = {
+        .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO_EXT,
+        .globalPriority = VK_QUEUE_GLOBAL_PRIORITY_HIGH_EXT};
+    if (prio_ext) qci.pNext = &qprio;
     const void *fg_features = vkp_framegen_device_features(g_inst, vk_loader_gipa(), g_pd);
     VkDeviceCreateInfo dci = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = fg_features,
                               .queueCreateInfoCount = 1, .pQueueCreateInfos = &qci,
                               .enabledExtensionCount = n_dev_exts, .ppEnabledExtensionNames = dev_exts};
     VkResult dr = g_vk.CreateDevice(g_pd, &dci, NULL, &g_dev);
+    char prio_refused[48] = "";
+    if (dr != VK_SUCCESS && prio_ext) {
+        /* VK_ERROR_NOT_PERMITTED for an app without the right, or anything else: the queue we always had. */
+        droiddeck_log("compositor", "the driver refused a high-priority queue (%s); the compositor's queue stays at "
+                      "normal priority", vk_result_name(dr));
+        qci.pNext = NULL;
+        dci.enabledExtensionCount = n_dev_exts = n_plain_exts;
+        snprintf(prio_refused, sizeof(prio_refused), "%s", vk_result_name(dr));
+        dr = g_vk.CreateDevice(g_pd, &dci, NULL, &g_dev);
+    } else if (dr == VK_SUCCESS && prio_ext) {
+        g_comp_high = 1;
+        droiddeck_log("compositor", "the compositor's queue runs at HIGH global priority (%s; %s)",
+                      cpr_priority_ext_name(prio_ext), cpr_why);
+    } else if (want_high) {
+        droiddeck_log("compositor", "HIGH wanted (%s) but this driver has no global-priority extension; the "
+                      "compositor's queue stays at normal priority", cpr_why);
+    }
     if (dr != VK_SUCCESS && fg_features) {
         droiddeck_log("framegen", "the driver refused the LSFG feature set (%s); device created without it",
                    vk_result_name(dr));
@@ -977,6 +1154,12 @@ static int dev_init_once(void) {
     vk_loader_load_device(g_dev);
     log_display_driver();
     g_vk.GetDeviceQueue(g_dev, g_qfam, 0, &g_queue);
+    if (!want_high) droiddeck_log("compositor", "compositor priority: NORMAL (reason: %s)", cpr_why);
+    else if (g_comp_high) droiddeck_log("compositor", "compositor priority: HIGH (reason: %s)", cpr_why);
+    else droiddeck_log("compositor", "compositor priority: NORMAL (reason: %s; HIGH not granted: %s)", cpr_why,
+                       prio_refused[0] ? prio_refused : "no global-priority extension");
+    cpr_session_start(&g_cpr_sess, g_comp_high);
+    atomic_store(&g_cpr_new_session, 0);
     vkp_gpu_busy_device(g_pd, g_dev, g_qfam);
     if (want_ahb)
         g_ahb_properties = (PFN_vkGetAndroidHardwareBufferPropertiesANDROID)
@@ -1733,6 +1916,77 @@ fail:
     return NULL;
 }
 
+/* A client's dma-buf the MaliBridge server handed out over an AHardwareBuffer (bridge_pages.h):
+ * the image its memory was made for, made again here over the same buffer. NULL when the fd is not
+ * one of the bridge's (the dma-buf import below, as before) or the image cannot be made. */
+static struct vkp_image *image_from_bridge(struct bridge_pages bp, int w, int h) {
+    static int told_ok, told_bad;
+    const char *why = NULL;
+    VkAndroidHardwareBufferPropertiesANDROID hp = {.sType = VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_PROPERTIES_ANDROID};
+    if (!bp.has_image) why = "its memory was made for no one image";
+    else if ((int)bp.width != w || (int)bp.height != h) why = "the client's buffer size is not its image's";
+    else if (bp.mip_levels != 1 || bp.array_layers != 1 || bp.samples != VK_SAMPLE_COUNT_1_BIT) why = "not a plain 2D image";
+    else if (!bp.ahb || !g_ahb_import || !g_vk.GetAndroidHardwareBufferPropertiesANDROID) why = "this driver imports no AHardwareBuffers";
+    else if (g_vk.GetAndroidHardwareBufferPropertiesANDROID(g_dev, bp.ahb, &hp) != VK_SUCCESS) why = "the driver will not describe the buffer";
+    struct vkp_image *img = NULL;
+    if (!why && !(img = calloc(1, sizeof(*img)))) why = "out of memory";
+    if (!why) {
+        img->w = w; img->h = h; img->dmabuf = 1; img->bridge = 1;
+        img->fmt = (VkFormat)bp.format;
+        img->sampled = (bp.usage & VK_IMAGE_USAGE_SAMPLED_BIT) != 0;
+        VkImageFormatListCreateInfo fl = {.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO,
+                                          .viewFormatCount = bp.view_format_count, .pViewFormats = (const VkFormat *)bp.view_formats};
+        /* the exporter's image exactly: the same driver lays it out the same */
+        VkImageCreateInfo ici = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .pNext = bp.view_format_count ? &fl : NULL,
+                                 .flags = bp.flags, .imageType = VK_IMAGE_TYPE_2D, .format = img->fmt,
+                                 .extent = {bp.width, bp.height, 1}, .mipLevels = 1, .arrayLayers = 1,
+                                 .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = (VkImageTiling)bp.tiling, .usage = bp.usage,
+                                 .sharingMode = VK_SHARING_MODE_EXCLUSIVE, .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED};
+        VkMemoryRequirements req;
+        if (!(bp.usage & (VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT))) why = "the image can be neither sampled nor copied";
+        else if (g_vk.CreateImage(g_dev, &ici, NULL, &img->image) != VK_SUCCESS) why = "the driver refused the image";
+        if (!why) {
+            g_vk.GetImageMemoryRequirements(g_dev, img->image, &req);
+            if (bp.image_bytes && req.size != bp.image_bytes) why = "the image comes out a different size here";
+            else if (req.size > hp.allocationSize) why = "the image is larger than the buffer";
+            else if (bp.tiling == VK_IMAGE_TILING_LINEAR) {
+                VkImageSubresource sub = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0};
+                VkSubresourceLayout lay;
+                g_vk.GetImageSubresourceLayout(g_dev, img->image, &sub, &lay);
+                if (lay.rowPitch != bp.row_pitch || lay.offset) why = "its rows are laid out otherwise here";
+            }
+        }
+        uint32_t bits = why ? 0 : req.memoryTypeBits & hp.memoryTypeBits;
+        if (!why && !bits) why = "no memory type takes both";
+        if (!why) {
+            VkImportAndroidHardwareBufferInfoANDROID imp = {
+                .sType = VK_STRUCTURE_TYPE_IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID, .buffer = bp.ahb};
+            VkMemoryAllocateInfo mai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = &imp,
+                                        .allocationSize = hp.allocationSize, .memoryTypeIndex = (uint32_t)__builtin_ctz(bits)};
+            if (g_vk.AllocateMemory(g_dev, &mai, NULL, &img->mem) != VK_SUCCESS) why = "the driver refused the buffer";
+            else if (g_vk.BindImageMemory(g_dev, img->image, img->mem, 0) != VK_SUCCESS) why = "binding refused";
+        }
+        if (why) {
+            if (img->mem) g_vk.FreeMemory(g_dev, img->mem, NULL);
+            if (img->image) g_vk.DestroyImage(g_dev, img->image, NULL);
+            free(img);
+            img = NULL;
+        }
+    }
+    if (bp.ahb) AHardwareBuffer_release((AHardwareBuffer *)bp.ahb); /* the memory holds its own */
+    if (img && !told_ok) {
+        told_ok = 1;
+        droiddeck_log("dmabuf", "a client's buffer is the GPU bridge's AHardwareBuffer (%dx%d, VkFormat %u, %s): imported as one",
+                   w, h, bp.format, bp.tiling == VK_IMAGE_TILING_LINEAR ? "linear" : "optimal");
+    }
+    if (!img && told_bad < 4) {
+        told_bad++;
+        droiddeck_log("error", "dmabuf: the GPU bridge's buffer %dx%d (VkFormat %u, tiling %u, usage %#x) could not be imported: %s",
+                   w, h, bp.format, bp.tiling, bp.usage, why ? why : "?");
+    }
+    return img;
+}
+
 static int optimal_sampled(VkFormat fmt) {
     if (!g_vk.GetPhysicalDeviceFormatProperties2) return 0;
     VkFormatProperties2 fp = {.sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2};
@@ -1832,8 +2086,28 @@ fail:
 
 struct vkp_image *vkp_image_import_dmabuf(int fd, uint32_t drm_format, uint64_t modifier, int w, int h,
                                           uint32_t stride, uint32_t offset, int as_blit_dst) {
-    if (modifier == MOD_INVALID || w <= 0 || h <= 0) return NULL;
+    if (w <= 0 || h <= 0) return NULL;
+    /* the GPU bridge's buffers first (their modifier is often invalid: gamescope without modifiers);
+     * any other fd goes on as before */
+    struct bridge_pages bp;
+    if (!as_blit_dst && bridge_pages_lookup(fd, &bp)) {
+        if (dev_init() == 0) return image_from_bridge(bp, w, h);
+        if (bp.ahb) AHardwareBuffer_release((AHardwareBuffer *)bp.ahb);
+        return NULL;
+    }
+    if (modifier == MOD_INVALID) return NULL;
     if (dev_init() != 0) return NULL;
+    /* No dma-buf import on this driver (Maleoon 910, MaliBridge issue #95): not tried with the DMA_BUF handle type, whose result is
+     * undefined there; the compositor copies a LINEAR frame by the CPU (compositor.c) */
+    if (!vkp_dmabuf_import_possible(g_dmabuf_ext)) {
+        static int said;
+        if (!said) {
+            said = 1;
+            droiddeck_log("dmabuf", "this driver has no dma-buf import (VK_EXT_external_memory_dma_buf): a client's buffer is copied by the CPU "
+                                    "unless it is the GPU bridge's AHardwareBuffer");
+        }
+        return NULL;
+    }
 
     const VkFormat format = drm_to_vk(drm_format);
     const int padded_target = as_blit_dst &&
@@ -1844,6 +2118,18 @@ struct vkp_image *vkp_image_import_dmabuf(int fd, uint32_t drm_format, uint64_t 
     if (!img) return NULL;
     img->w = w; img->h = h; img->dmabuf = 1; img->blit_dst = as_blit_dst ? 1 : 0;
     img->fmt = format;
+    /* gamescope's composited frames on PowerVR: the bridge made its B8G8R8A8 storage image R8G8B8A8 (the order that
+     * driver writes storage images in), so this XR24 / AR24 buffer holds RGBA (MaliBridge pv_bgra_store, PV-07) */
+    if (img->fmt == VK_FORMAT_B8G8R8A8_UNORM && !as_blit_dst &&
+        (bridge_pages_named_rgba8(fd) || bridge_pages_content_format(fd) == BRIDGE_CONTENT_RGBA8)) {
+        static int told;
+        img->fmt = VK_FORMAT_R8G8B8A8_UNORM;
+        if (!told) {
+            told = 1;
+            droiddeck_log("dmabuf", "a client's %c%c%c%c buffer holds R8G8B8A8 (the GPU bridge made its B8G8R8A8 storage image so): imported as RGBA",
+                          drm_format & 0xff, (drm_format >> 8) & 0xff, (drm_format >> 16) & 0xff, (drm_format >> 24) & 0xff);
+        }
+    }
     const int through_buffer = padded_target || vkp_linear_dmabuf_through_buffer(g_drm_modifiers, modifier, as_blit_dst);
     const VkImageUsageFlags sampled_usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
     const int modifier_sampled = !as_blit_dst && g_drm_modifiers && g_vk.GetPhysicalDeviceImageFormatProperties2 &&
@@ -2241,6 +2527,103 @@ static int draw_to_scene_blit(const struct vkp_draw *d, int scene_w, int scene_h
     return map_draw(d, 1.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, (float)scene_w, (float)scene_h, blit);
 }
 
+/* The first frames' content check (content_sample.h, LOG-REVIEW 7): frames that reach the compositor are not proof of a
+ * picture (A1: Zink drew black while frames flowed). Every CS_EVERY-th drawn frame of the first CS_FRAMES, the biggest opaque
+ * picture is blitted to a CS_W x CS_H host-visible image in the frame's OWN command buffer (the images are alive and in their
+ * blit layout there), and read after the frame fence the compositor waits on anyway: no new submit, no new wait. */
+static struct vkp_image *g_cs_img;
+static int g_cs_off;
+
+static int cs_image(void) {
+    if (g_cs_img) return 0;
+    if (g_cs_off) return -1;
+    VkFormatProperties2 fp = {.sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2};
+    if (g_vk.GetPhysicalDeviceFormatProperties2) g_vk.GetPhysicalDeviceFormatProperties2(g_pd, VK_FORMAT_B8G8R8A8_UNORM, &fp);
+    if (!(fp.formatProperties.linearTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT)) {
+        g_cs_off = 1;
+        droiddeck_log("content", "first-frames content check off: the driver cannot blit into a linear BGRA image");
+        return -1;
+    }
+    struct vkp_image *img = calloc(1, sizeof(*img));
+    if (!img) return -1;
+    img->w = CS_W; img->h = CS_H;
+    VkImageCreateInfo ici = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D,
+        .format = VK_FORMAT_B8G8R8A8_UNORM, .extent = {CS_W, CS_H, 1}, .mipLevels = 1,
+        .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_LINEAR,
+        .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT, .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+        .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED};
+    if (g_vk.CreateImage(g_dev, &ici, NULL, &img->image) != VK_SUCCESS) { free(img); g_cs_off = 1; return -1; }
+    VkMemoryRequirements req;
+    g_vk.GetImageMemoryRequirements(g_dev, img->image, &req);
+    int idx = memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    VkMemoryAllocateInfo mai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = req.size,
+                                .memoryTypeIndex = (uint32_t)(idx < 0 ? 0 : idx)};
+    if (idx < 0 || g_vk.AllocateMemory(g_dev, &mai, NULL, &img->mem) != VK_SUCCESS) {
+        g_vk.DestroyImage(g_dev, img->image, NULL); free(img); g_cs_off = 1; return -1;
+    }
+    g_vk.BindImageMemory(g_dev, img->image, img->mem, 0);
+    VkImageSubresource subr = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0};
+    VkSubresourceLayout lay;
+    g_vk.GetImageSubresourceLayout(g_dev, img->image, &subr, &lay);
+    img->offset = lay.offset;
+    img->row_pitch = lay.rowPitch;
+    if (g_vk.MapMemory(g_dev, img->mem, 0, req.size, 0, &img->map) != VK_SUCCESS) { vkp_image_destroy(img); g_cs_off = 1; return -1; }
+    g_cs_img = img;
+    return 0;
+}
+
+/* Records the sample of this frame's biggest opaque (non-blended) draw; returns its image, or NULL when nothing was recorded. */
+static const struct vkp_image *cs_record(VkCommandBuffer cmd, const struct vkp_draw *draws, int n) {
+    const struct vkp_draw *best = NULL;
+    int64_t area = 0;
+    for (int i = 0; i < n; i++) {
+        const struct vkp_draw *d = &draws[i];
+        if (!d->img || d->blend || d->img->w <= 0 || d->img->h <= 0) continue;
+        const int64_t a = (int64_t)d->dw * d->dh;
+        if (a > area) { area = a; best = d; }
+    }
+    if (!best || cs_image() != 0) return NULL;
+    VkImageSubresourceRange range = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    VkImageMemoryBarrier to_dst = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+        .newLayout = VK_IMAGE_LAYOUT_GENERAL, .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .image = g_cs_img->image, .subresourceRange = range,
+        .srcAccessMask = VK_ACCESS_HOST_READ_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT};
+    g_vk.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                            0, 0, NULL, 0, NULL, 1, &to_dst);
+    const struct vkp_image *im = best->img;
+    VkImageBlit blit = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                        .srcOffsets = {{0, 0, 0}, {im->w, im->h, 1}},
+                        .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                        .dstOffsets = {{0, 0, 0}, {CS_W, CS_H, 1}}};
+    g_vk.CmdBlitImage(cmd, im->image, im->dmabuf ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL,
+                      g_cs_img->image, VK_IMAGE_LAYOUT_GENERAL, 1, &blit, VK_FILTER_NEAREST);
+    VkImageMemoryBarrier to_host = to_dst;
+    to_host.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+    to_host.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    to_host.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+    g_vk.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 0, NULL, 0, NULL, 1, &to_host);
+    return im;
+}
+
+/* After the frame fence: the 144 pixels to content_sample.c, and its line (if any) to the compositor log. */
+static void cs_read(const struct vkp_image *src, int first_check, int black_check, uint64_t now_ms) {
+    uint32_t px[CS_W * CS_H];
+    for (int y = 0; y < CS_H; y++)
+        memcpy(px + y * CS_W, (const uint8_t *)g_cs_img->map + g_cs_img->offset + (size_t)y * g_cs_img->row_pitch, CS_W * 4);
+    char line[256];
+    if (first_check) {
+        cs_feed(px, CS_W * CS_H, src->w, src->h, line, sizeof(line));
+        if (line[0]) droiddeck_log("content", "%s", line);
+    }
+    if (black_check) {   /* every BW_EVERY_MS for the whole session: black while frames flow (content_sample.h) */
+        char bline[128];
+        bw_feed(px, CS_W * CS_H, now_ms, bline, sizeof(bline));
+        if (bline[0]) droiddeck_log("present", "%s", bline);
+    }
+}
+
 static int effects_source_draw(int scene_w, int scene_h, const struct vkp_draw *draws, int n,
                                struct vkp_draw *out) {
     if (!draws) return 0;
@@ -2598,6 +2981,7 @@ static int acquire_image(int k, int first, uint32_t *img, VkResult *ar_out) {
 }
 
 static int g_plain_frame;
+
 int vkp_render_plain(int scene_w, int scene_h) {
     g_plain_frame = 1;
     int r = vkp_render(scene_w, scene_h, NULL, 0);
@@ -2621,7 +3005,25 @@ static void check_surface_changed(void) {
     destroy_swapchain();
 }
 
+/* When the base surface was last kept black because the picture went to a display layer (CLOCK_MONOTONIC ns, 0: never): the
+ * Send-logs screen copy reads the base surface, so a copy in that time is black (QF10, DiagShots). */
+static _Atomic long long g_base_black_at_ns;
+
+int vkp_base_black_age_ms(void) {
+    long long at = atomic_load_explicit(&g_base_black_at_ns, memory_order_relaxed);
+    if (!at) return -1;
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    long long now = (long long)ts.tv_sec * 1000000000LL + ts.tv_nsec;
+    return now > at ? (int)((now - at) / 1000000LL) : 0;
+}
+
 int vkp_base_black(int scene_w, int scene_h) {
+    {
+        struct timespec ts;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        atomic_store_explicit(&g_base_black_at_ns, (long long)ts.tv_sec * 1000000000LL + ts.tv_nsec, memory_order_relaxed);
+    }
     vkp_apply_window_request();
     if (vkp_quest_layer_presentation()) {
         if (vkp_update_map(scene_w, scene_h) != 0) return -1;
@@ -2891,6 +3293,17 @@ static int render_impl(int scene_w, int scene_h, const struct vkp_draw *draws, i
         drawn++;
     }
 
+    /* one sample serves the first-frames check (every CS_EVERY-th of the first CS_FRAMES) and the black-while-presenting
+     * check (at most every BW_EVERY_MS): the same 16x9 blit in this frame's own command buffer, read after its fence */
+    int cs_first = 0, cs_black = 0;
+    uint64_t cs_now_ms = 0;
+    if (drawn) {
+        bw_present();
+        cs_now_ms = (uint64_t)(perf_now() / 1000000LL);
+        if (!hdr_how) { cs_first = cs_want(); cs_black = bw_want(cs_now_ms); }
+    }
+    const struct vkp_image *cs_src = (cs_first || cs_black) ? cs_record(cmd, draws, n) : NULL;
+
     if (!(pass && fx)) release_external_client_draws(cmd, draws, n);
     int ngen = 0;
     VkImage gens[VKP_FG_MAX_GENERATIONS] = {VK_NULL_HANDLE};
@@ -3014,6 +3427,7 @@ static int render_impl(int scene_w, int scene_h, const struct vkp_draw *draws, i
         }
     }
     VkResult fr = timed_wait(g_fence, UINT64_MAX);
+    if (cs_src && fr == VK_SUCCESS && fence_submitted) cs_read(cs_src, cs_first, cs_black, cs_now_ms);
     if (fr == VK_ERROR_DEVICE_LOST || pr == VK_ERROR_DEVICE_LOST) { device_lost("present"); return -1; }
     if (fr != VK_SUCCESS) return -1;
     vkp_effects_release_generated_sources();
@@ -3079,6 +3493,8 @@ ANativeWindow *vkp_window(void) { return g_window; }
 
 void vkp_reset_first_frame(void) {
     g_first_frame_done = 0;
+    cs_reset();
+    bw_reset();
 }
 
 void vkp_signal_first_frame(void) {

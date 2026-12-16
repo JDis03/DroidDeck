@@ -588,7 +588,7 @@ class ProtonRunTest(Temp):
         current = RUN["mapping"](str(self.root))
         self.assertEqual(RUN["choose_tool"]("413150", current, available), ("droiddeck-proton-11-arm64", "Steam's choice for this title"))
         self.assertEqual(RUN["choose_tool"]("70", current, available), ("droiddeck-proton-arm64", "Steam's default"))
-        self.assertEqual(RUN["choose_tool"]("70", {"0": "GE-Proton"}, available), ("droiddeck-proton-arm64", "the default ARM64 Proton"))
+        self.assertEqual(RUN["choose_tool"]("70", {"0": "GE-Proton"}, available), ("droiddeck-proton-arm64", "the default ARM64 Proton; Steam's default of GE-Proton is not installed here and was not used"))
         self.assertEqual(RUN["choose_tool"]("70", {}, {}), (None, None))
 
     def test_a_removed_droiddeck_proton_build_is_replaced_by_the_newest_one(self):
@@ -602,7 +602,7 @@ class ProtonRunTest(Temp):
         self.assertEqual(RUN["choose_tool"]("70", {"0": "DroidDeck-Proton-11-12.1"}, available)[0], newest)
         self.assertEqual(RUN["choose_tool"]("70", {"70": "DroidDeck-Proton-11-12.1", "0": "droiddeck-proton-arm64"}, available)[0], newest)
         self.assertEqual(RUN["choose_tool"]("70", {"0": "DroidDeck-Proton-11-12.2"}, available), ("DroidDeck-Proton-11-12.2", "Steam's default"))
-        self.assertEqual(RUN["choose_tool"]("70", {"0": "GE-Proton"}, available), ("droiddeck-proton-arm64", "the default ARM64 Proton"))
+        self.assertEqual(RUN["choose_tool"]("70", {"0": "GE-Proton"}, available), ("droiddeck-proton-arm64", "the default ARM64 Proton; Steam's default of GE-Proton is not installed here and was not used"))
         (self.tmp / "state.json").write_text('{"default": "DroidDeck-Proton-11-12.1"}')
         self.assertEqual(RUN["choose_tool"]("70", {}, available)[0], newest)
         (self.tmp / "state.json").write_text('{"default": "droiddeck-proton-11-arm64"}')

@@ -35,14 +35,18 @@ struct android_namespace_t *android_create_namespace_escape(const char *name,
                                                             const char *permitted_when_isolated_path,
                                                             struct android_namespace_t *parent_namespace);
 
+// Functions, not pointers: this is a static library, so every .so linking it has its own copy;
+// each call resolves that copy on first use and returns null/false (one log line) when the linker
+// symbol is unresolved, never calls address 0. Hidden: never exported, never interposed.
 typedef struct android_namespace_t *(*android_get_exported_namespace_t)(const char *);
-extern android_get_exported_namespace_t android_get_exported_namespace;
+__attribute__((visibility("hidden"))) struct android_namespace_t *android_get_exported_namespace(const char *name);
 
 typedef bool (*android_link_namespaces_all_libs_t)(struct android_namespace_t *, struct android_namespace_t *);
-extern android_link_namespaces_all_libs_t android_link_namespaces_all_libs;
+__attribute__((visibility("hidden"))) bool android_link_namespaces_all_libs(struct android_namespace_t *from, struct android_namespace_t *to);
 
 typedef bool (*android_link_namespaces_t)(struct android_namespace_t *, struct android_namespace_t *, const char *);
-extern android_link_namespaces_t android_link_namespaces;
+__attribute__((visibility("hidden"))) bool android_link_namespaces(struct android_namespace_t *from, struct android_namespace_t *to,
+                                                                   const char *shared_libs_sonames);
 
 bool linkernsbypass_link_namespace_to_default_all_libs(struct android_namespace_t *to);
 

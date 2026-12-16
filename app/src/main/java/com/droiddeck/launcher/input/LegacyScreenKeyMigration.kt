@@ -96,7 +96,7 @@ internal object LegacyScreenKeyMigration {
     internal fun convert(context: Context, keys: List<LegacyScreenKey>, width: Int, height: Int, density: Float): List<Pair<InputSurfaceElement, InputAction>> =
         keys.mapIndexed { index, key ->
             val codes = key.codes
-            require(codes.all { it in 0..255 })
+            require(codes.all { it in 0..255 || MouseKeys.isMouse(it) })
             require(listOf(key.x, key.y, key.size).all { it.isFinite() })
             val shape = key.shape
             val kind = when (shape) { 5 -> InputElementKind.DPAD; 6 -> InputElementKind.STICK; 4 -> InputElementKind.TRIGGER; else -> InputElementKind.BUTTON }
@@ -116,7 +116,11 @@ internal object LegacyScreenKeyMigration {
             val action = when (kind) {
                 InputElementKind.DPAD -> InputAction.Directions(codes.getOrElse(0) { 0 }, codes.getOrElse(1) { 0 }, codes.getOrElse(2) { 0 }, codes.getOrElse(3) { 0 })
                 InputElementKind.STICK -> InputAction.Directions(codes.getOrElse(0) { 0 }, codes.getOrElse(2) { 0 }, codes.getOrElse(4) { 0 }, codes.getOrElse(6) { 0 }, listOf(1, 3, 5, 7).map { codes.getOrElse(it) { 0 } })
-                else -> codes.filter { it != 0 }.distinct().let { if (it.isEmpty()) InputAction.Disabled else InputAction.Keys(it) }
+                // MaliBridge (ledger 138): a mouse screen key (click or wheel step) becomes a mouse action; mouse codes never go into Keys.
+                else -> codes.filter { it != 0 }.distinct().let { list ->
+                    list.firstOrNull { MouseKeys.isMouse(it) }?.let { InputAction.MouseButton(it) }
+                        ?: if (list.isEmpty()) InputAction.Disabled else InputAction.Keys(list)
+                }
             }
             require(action.validFor(element))
             element to action

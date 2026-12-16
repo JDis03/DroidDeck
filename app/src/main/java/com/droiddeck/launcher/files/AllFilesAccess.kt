@@ -11,8 +11,10 @@ object AllFilesAccess {
     private val VOLUME = Regex("^(/storage/emulated/\\d+|/storage/[^/]+|/sdcard)(/.*)?$")
     private val APP_FOLDERS = listOf("/Android/data", "/Android/obb")
 
-    fun missing(sdk: Int = Build.VERSION.SDK_INT, granted: () -> Boolean = { Environment.isExternalStorageManager() }): Boolean =
-        sdk >= Build.VERSION_CODES.R && !granted()
+    /** [target] = the app's targetSdkVersion: an app targeting Android 10 or older keeps legacy shared storage (MaliBridge test87). */
+    fun missing(sdk: Int = Build.VERSION.SDK_INT, target: Int = Build.VERSION_CODES.R,
+                granted: () -> Boolean = { Environment.isExternalStorageManager() }): Boolean =
+        sdk >= Build.VERSION_CODES.R && target >= Build.VERSION_CODES.R && !granted()
 
     /** Whether reading [path] takes all-files access: shared storage, outside the per-app folders directly under a volume's root, which Android always lets the app use. */
     fun covers(path: String): Boolean {

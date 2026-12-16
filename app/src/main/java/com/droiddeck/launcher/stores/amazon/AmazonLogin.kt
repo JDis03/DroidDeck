@@ -23,10 +23,13 @@ internal class AmazonLogin private constructor(
         )
         if (answer != null && answer.optBoolean("noCode", false)) {
             Log.w(TAG, "the return URL carried no authorization code")
+            activity.failureReason = "no authorization code in the return address"
             return activity.getString(R.string.stores_login_error_verification)
         }
         if (answer == null || answer.has("error")) {
-            Log.w(TAG, "registration failed: ${answer?.optString("error").orEmpty().ifEmpty { "no answer" }}")
+            val why = answer?.optString("error").orEmpty().ifEmpty { "no answer" }
+            Log.w(TAG, "registration failed: $why")
+            activity.failureReason = "registration failed (${com.droiddeck.launcher.stores.SignInLog.reason(why)})"
             return activity.getString(R.string.stores_login_error_generic)
         }
         return try {
@@ -34,6 +37,7 @@ internal class AmazonLogin private constructor(
             null
         } catch (e: Exception) {
             Log.w(TAG, "saving the sign-in failed: ${e.javaClass.simpleName}")
+            activity.failureReason = "saving the sign-in failed (${e.javaClass.simpleName})"
             activity.getString(R.string.stores_login_error_generic)
         }
     }

@@ -1,0 +1,373 @@
+#!/usr/bin/python3
+"""Install a Steam client update that Steam has downloaded but not installed yet, in small steps.
+
+Valve's updater unpacks each package (a .vz = LZMA around a whole zip; the web browser package is a 310 MB zip) in
+memory: on every phone in the player logs the app's processes grew by 0.6-1.1 GB in the 13-99 s it ran, and on a
+3.6 GB Galaxy A16 Android's low-memory killer closed the app in the middle of it (a player log, twice). Here the same
+packages are decoded as a stream to a file next to them and unzipped one file at a time (about 70 MB), then Steam's
+own bookkeeping is written the way Steam writes it, so the client starts with nothing left to install.
+
+Steam's bookkeeping, as read from its own files: package/<name> is the newest manifest Steam downloaded (signed),
+<name>.manifest the installed one, <name>.installed the installed files, one "path,size;mtime;crc32" line each
+(directories size -1 crc 0, symbolic links size -2), sorted by the upper-case path, then the lines Steam ends it with
+(OSVER=, VERSION=) and SHA1= the SHA-1 of every byte before "SHA1=". The mtime is the zip's DOS time read as UTC
+plus 8 hours.
+
+Nothing is changed unless the installed list this script makes from the installed manifest's packages is
+byte-for-byte the .installed Steam wrote on this phone (so the format and the package set are Steam's own here) and
+every package of the new manifest is in package/ with its checksum. Otherwise the update is left to Steam, as before.
+
+Usage: droiddeck-steam-pending [--verify] STEAM_ROOT
+  exit 0: installed, or nothing to install; 3: left to Steam (one line says why); 2: usage.
+  --verify: only check that the installed list can be made again exactly (exit 0) or not (3); changes nothing.
+"""
+import calendar
+import hashlib
+import lzma
+import os
+import re
+import resource
+import shutil
+import stat
+import struct
+import sys
+import time
+import zipfile
+
+LEFT = 3
+VZ_TAIL = 10
+
+
+def say(text):
+    print(text, flush=True)
+
+
+def step(text):
+    say("== STEP %s %s" % (time.strftime("%H:%M:%S", time.gmtime()), text))
+
+
+class Left(Exception):
+    pass
+
+
+def read_manifest(path):
+    try:
+        text = open(path, encoding="utf-8", errors="replace").read()
+    except OSError as e:
+        raise Left("cannot read %s (%s)" % (os.path.basename(path), e.strerror))
+    m = re.search(r'"version"\s+"(\d+)"', text)
+    if not m:
+        raise Left("%s has no version" % os.path.basename(path))
+    blocks = []
+    for name, body in re.findall(r'\n\t"([^"\n]+)"\s*\n\t\{(.*?)\n\t\}', text, re.S):
+        kv = dict(re.findall(r'"(\w+)"\s+"([^"]*)"', body))
+        if kv.get("file"):
+            blocks.append((name, kv))
+    if not blocks:
+        raise Left("%s lists no packages" % os.path.basename(path))
+    return m.group(1), blocks
+
+
+def sha256_of(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            c = f.read(1 << 20)
+            if not c:
+                return h.hexdigest()
+            h.update(c)
+
+
+def package_of(pkgdir, kv, check):
+    """The package file Steam keeps for a block: the .vz when it is there (Steam fetches that one), else the zip."""
+    for key, sumkey in (("zipvz", "sha2vz"), ("file", "sha2")):
+        name = kv.get(key)
+        if not name:
+            continue
+        path = os.path.join(pkgdir, name)
+        if os.path.isfile(path):
+            if check and kv.get(sumkey) and sha256_of(path) != kv[sumkey].lower():
+                raise Left("%s does not match its checksum" % name)
+            return name
+    raise Left("package %s is not downloaded" % (kv.get("zipvz") or kv.get("file")))
+
+
+def vz_to_zip(src, dst):
+    """Stream a Valve .vz ('VZa', 4 bytes, 5 LZMA property bytes, the LZMA stream, crc32, size, 'zv') to a zip file."""
+    total = os.path.getsize(src)
+    with open(src, "rb") as f:
+        head = f.read(12)
+        if len(head) < 12 or head[:3] != b"VZa" or total < 12 + VZ_TAIL:
+            raise Left("%s is not a Valve package" % os.path.basename(src))
+        f.seek(total - VZ_TAIL)
+        tail = f.read(VZ_TAIL)
+        if tail[8:] != b"zv":
+            raise Left("%s has no end mark" % os.path.basename(src))
+        size = struct.unpack("<I", tail[4:8])[0]
+        f.seek(12)
+        dec = lzma.LZMADecompressor(format=lzma.FORMAT_ALONE)
+        left = total - 12 - VZ_TAIL
+        written = 0
+        with open(dst, "wb") as out:
+            data = head[7:12] + struct.pack("<Q", size)
+            while True:
+                chunk = dec.decompress(data, max_length=1 << 20)
+                out.write(chunk)
+                written += len(chunk)
+                if dec.eof or written >= size:
+                    break
+                if dec.needs_input:
+                    if left <= 0:
+                        break
+                    data = f.read(min(1 << 20, left))
+                    left -= len(data)
+                else:
+                    data = b""
+        if written != size:
+            raise Left("%s unpacked to %d bytes, wants %d" % (os.path.basename(src), written, size))
+
+
+def is_link(info):
+    return stat.S_ISLNK(info.external_attr >> 16)
+
+
+def entry(info):
+    """(path, line) for one zip member, as Steam lists it."""
+    path = info.filename.replace("\\", "/")
+    mtime = calendar.timegm(info.date_time + (0, 0, 0)) + 8 * 3600
+    if path.endswith("/"):
+        return path, "%s,-1;%d;0" % (path, mtime)
+    size = -2 if is_link(info) else info.file_size
+    return path, "%s,%d;%d;%d" % (path, size, mtime, info.CRC)
+
+
+class Packages:
+    """Opens each package once: a zip as it is, a .vz through a temporary zip that is removed when done."""
+
+    def __init__(self, pkgdir, tmpdir):
+        self.pkgdir, self.tmpdir = pkgdir, tmpdir
+        self.lines = {}
+
+    def open(self, name):
+        src = os.path.join(self.pkgdir, name)
+        if ".zip.vz." not in name:
+            return zipfile.ZipFile(src), None
+        os.makedirs(self.tmpdir, exist_ok=True)
+        tmp = os.path.join(self.tmpdir, "part.zip")
+        vz_to_zip(src, tmp)
+        return zipfile.ZipFile(tmp), tmp
+
+    def entries(self, name, visit=None):
+        if name in self.lines and visit is None:
+            return self.lines[name]
+        z, tmp = self.open(name)
+        try:
+            out = []
+            for info in z.infolist():
+                out.append(entry(info))
+                if visit:
+                    visit(z, info)
+            self.lines[name] = out
+            return out
+        except (zipfile.BadZipFile, OSError) as e:
+            raise Left("%s: %s" % (name, e))
+        finally:
+            z.close()
+            if tmp:
+                os.unlink(tmp)
+
+
+def listing(blocks, names, pk):
+    files = {}
+    for (block, _), name in zip(blocks, names):
+        for path, line in pk.entries(name):
+            files[path] = line
+    return files
+
+
+def render(files, trailer):
+    body = "".join(files[p] + "\n" for p in sorted(files, key=str.upper)) + trailer
+    body = body.encode("utf-8")
+    return body + b"SHA1=" + hashlib.sha1(body).hexdigest().upper().encode() + b"\n"
+
+
+def selections(blocks, platform):
+    """Package sets to try: every block (what Steam's own .installed shows on a PC), then the arm64 installer's set."""
+    yield "all", list(blocks)
+    own = [b for b in blocks if b[0].endswith("_all") or b[0].endswith("_%s_%s" % (platform, platform))]
+    if own and len(own) != len(blocks):
+        yield "_all + _%s_%s" % (platform, platform), own
+
+
+def write_atomic(path, data):
+    tmp = path + ".droiddeck-tmp"
+    with open(tmp, "wb") as f:
+        f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+def under(root, path):
+    full = os.path.normpath(os.path.join(root, path))
+    if full != root and not full.startswith(root + os.sep):
+        raise Left("package path %r leaves the Steam folder" % path)
+    return full
+
+
+def extract(root, z, info, counts):
+    path, line = entry(info)
+    counts["written"][path] = line
+    full = under(root, path.rstrip("/"))
+    if path.endswith("/"):
+        os.makedirs(full, exist_ok=True)
+        return
+    os.makedirs(os.path.dirname(full), exist_ok=True)
+    mtime = calendar.timegm(info.date_time + (0, 0, 0)) + 8 * 3600
+    if is_link(info):
+        target = z.read(info).decode("utf-8", "surrogateescape")
+        if os.path.lexists(full) and not os.path.isdir(full):
+            os.unlink(full)
+        os.symlink(target, full)
+        counts["links"] += 1
+        return
+    tmp = full + ".droiddeck-tmp"
+    with z.open(info) as src, open(tmp, "wb") as out:
+        shutil.copyfileobj(src, out, 1 << 20)
+    mode = (info.external_attr >> 16) & 0o7777
+    os.chmod(tmp, mode if mode else 0o644)
+    os.utime(tmp, (mtime, mtime))
+    if os.path.isdir(full) and not os.path.islink(full):
+        shutil.rmtree(full)
+    os.replace(tmp, full)
+    counts["files"] += 1
+
+
+def find_pending(pkgdir):
+    for name in sorted(os.listdir(pkgdir)):
+        if not name.startswith("steam_client_") or "." in name:
+            continue
+        man, inst = os.path.join(pkgdir, name + ".manifest"), os.path.join(pkgdir, name + ".installed")
+        if os.path.isfile(man) and os.path.isfile(inst):
+            yield name
+
+
+def peak_mb():
+    return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss // 1024
+
+
+def run(root, verify):
+    root = os.path.realpath(root)
+    pkgdir = os.path.join(root, "package")
+    if not os.path.isdir(pkgdir):
+        return 0
+    did = 0
+    for name in find_pending(pkgdir):
+        new_ver, new_blocks = read_manifest(os.path.join(pkgdir, name))
+        old_ver, old_blocks = read_manifest(os.path.join(pkgdir, name + ".manifest"))
+        if new_ver == old_ver and not verify:
+            continue
+        started = time.monotonic()
+        platform = name.rsplit("_", 1)[-1]
+        if not verify:
+            step("Steam client update %s -> %s: unpacking it here in small steps (Steam's own updater holds about 1 GB "
+                 "while it unpacks; this phone has %s MB)" % (old_ver, new_ver, mem_total_mb() or "?"))
+        have = open(os.path.join(pkgdir, name + ".installed"), "rb").read()
+        cut = have.rfind(b"\nSHA1=")
+        if cut < 0:
+            raise Left("%s.installed has no SHA1 line" % name)
+        head = have[: cut + 1].decode("utf-8", "surrogateescape").splitlines(True)
+        tail_from = len(head)
+        while tail_from > 0 and "," not in head[tail_from - 1]:
+            tail_from -= 1
+        trailer = "".join(head[tail_from:])
+        if not trailer:
+            raise Left("%s.installed has no OSVER/VERSION lines" % name)
+        pk = Packages(pkgdir, os.environ.get("DD_STREAM_TMP") or os.path.join(pkgdir, "droiddeck-stream-tmp"))
+        try:
+            chosen = old_list = old_names = None
+            why = []
+            for label, blocks in selections(old_blocks, platform):
+                try:
+                    names = [package_of(pkgdir, kv, check=False) for _, kv in blocks]
+                except Left as e:
+                    why.append("%s: %s" % (label, e))
+                    continue
+                files = listing(blocks, names, pk)
+                if render(files, trailer) == have:
+                    chosen, old_list, old_names = label, files, set(names)
+                    break
+                why.append("%s: other list" % label)
+            if not chosen:
+                raise Left("the list of installed files made from the %s packages is not the one Steam wrote (%s)"
+                           % (old_ver, "; ".join(why)))
+            if verify:
+                say("== steam: installed list for %s made again exactly (%s packages)" % (old_ver, chosen))
+                continue
+            blocks = dict(selections(new_blocks, platform))[chosen]
+            names = [package_of(pkgdir, kv, check=True) for _, kv in blocks]
+            counts = {"files": 0, "links": 0, "written": {}}
+            changed = 0
+            for name_ in names:
+                if name_ in old_names:
+                    continue
+                changed += 1
+                pk.entries(name_, visit=lambda z, info: extract(root, z, info, counts))
+            new_list = listing(blocks, names, pk)
+            for path, line in counts["written"].items():
+                if not path.endswith("/") and new_list.get(path) != line:
+                    raise Left("%s is shipped twice and the other copy wins; Steam installs it again" % path)
+            removed = 0
+            for path in sorted(set(old_list) - set(new_list)):
+                if path.endswith("/"):
+                    continue
+                full = under(root, path)
+                if os.path.lexists(full) and not os.path.isdir(full):
+                    os.unlink(full)
+                    removed += 1
+            write_atomic(os.path.join(pkgdir, name + ".installed"), render(new_list, trailer))
+            write_atomic(os.path.join(pkgdir, name + ".manifest"), open(os.path.join(pkgdir, name), "rb").read())
+            kept = set(names)
+            dropped = 0
+            for old in old_names - kept:
+                path = os.path.join(pkgdir, old)
+                if os.path.isfile(path):
+                    os.unlink(path)
+                    dropped += 1
+            did += 1
+            say("== steam: client update %s installed by DroidDeck: %d of %d packages unpacked (%d files, %d links), "
+                "%d files Steam no longer ships removed, %d old packages dropped, %.0f s, peak memory of this step %d MB"
+                % (new_ver, changed, len(names), counts["files"], counts["links"], removed, dropped,
+                   time.monotonic() - started, peak_mb()))
+        finally:
+            shutil.rmtree(pk.tmpdir, ignore_errors=True)
+    return 0
+
+
+def mem_total_mb(path="/proc/meminfo"):
+    try:
+        m = re.search(r"^MemTotal:\s+(\d+) kB", open(os.environ.get("DD_MEMINFO", path)).read(), re.M)
+        return int(m.group(1)) // 1024 if m else None
+    except OSError:
+        return None
+
+
+def main(argv):
+    verify = False
+    if argv[:1] == ["--verify"]:
+        verify, argv = True, argv[1:]
+    if len(argv) != 1:
+        sys.stderr.write(__doc__.split("\n\n")[-1] + "\n")
+        return 2
+    try:
+        return run(argv[0], verify)
+    except Left as e:
+        say("== steam: client update left to Steam: %s" % e)
+        return LEFT
+    except (OSError, zipfile.BadZipFile, lzma.LZMAError, EOFError) as e:
+        say("== steam: client update left to Steam: %s (%s)" % (type(e).__name__, e))
+        return LEFT
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -134,7 +134,7 @@ object StorageState {
         CleanItem.UNUSED_CUSTOM -> report.unusedTools.filter { it.reason == ToolReason.CUSTOM }.sumOf { it.bytes }
         CleanItem.UNUSED_COMPONENTS -> report.unusedComponents.sumOf { it.bytes }
         CleanItem.SHADERS -> report.installedShaders
-        CleanItem.SYSTEM_CACHES -> report.systemCacheBytes
+        CleanItem.SYSTEM_CACHES -> report.systemCacheBulkBytes
     }
 
     val SAFE = setOf(CleanItem.OLD_TOOLS, CleanItem.LEFTOVERS, CleanItem.LOGS, CleanItem.SYSTEM_CACHES)
@@ -197,6 +197,19 @@ object StorageState {
     fun clearShaders(context: Context, appId: Int, x64: Boolean = false) = act(context, "shaders-$appId", { _, fresh ->
         val dirs = fresh.games.firstOrNull { it.appId == appId && it.x64 == x64 }?.shaderDirs.orEmpty()
         dirs.isNotEmpty() && dirs.map { FileOps.delete(it) }.all { it }
+    })
+
+    /** Clears one part of a game's shader cache, in the game's own measured shadercache/<appid> folders only. */
+    fun clearShaderPart(context: Context, appId: Int, x64: Boolean, part: ShaderPart) = act(context, "shaderpart-$appId-$part", { _, fresh ->
+        val dirs = fresh.games.firstOrNull { it.appId == appId && it.x64 == x64 }?.shaderDirs.orEmpty()
+        val roots = dirs.mapNotNull { it.parentFile?.parentFile?.parentFile }
+        dirs.isNotEmpty() && dirs.map { ShaderParts.clear(part, it, appId, roots) }.all { it }
+    })
+
+    /** Clears MaliBridge's own pipeline cache files of one game, as the fresh scan lists them. */
+    fun clearPipelineCache(context: Context, appId: Int, x64: Boolean) = act(context, "pipeline-$appId", { app, fresh ->
+        val files = fresh.games.firstOrNull { it.appId == appId && it.x64 == x64 }?.pipelineFiles.orEmpty()
+        files.isNotEmpty() && ShaderParts.clearPipeline(files, java.io.File(app.filesDir, "vkbridge-pipelines"))
     })
 
     fun resetPrefix(context: Context, game: GameUsage) = act(context, "prefix-${game.appId}", { _, fresh ->
@@ -321,7 +334,7 @@ object StorageState {
             CleanItem.LEFTOVERS_UNSURE -> report.leftovers.filter { !it.safe }.forEach(::deleteLeftover)
             CleanItem.LOGS -> report.logs.forEach { FileOps.delete(it) }
             CleanItem.SHADERS -> report.games.flatMap { it.shaderDirs }.forEach { FileOps.delete(it) }
-            CleanItem.SYSTEM_CACHES -> report.systemCaches.flatMap { it.files }.forEach { FileOps.delete(it) }
+            CleanItem.SYSTEM_CACHES -> report.systemCaches.filter { it.kind != SystemCache.PROTON_LOGS }.flatMap { it.files }.forEach { FileOps.delete(it) }
         }
     }
 

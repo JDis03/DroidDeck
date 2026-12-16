@@ -19,17 +19,127 @@ steam_setup_failed() {
   [ -z "${DD_STEAM_EXIT_FILE:-}" ] || printf '%s\n' "$1" > "$DD_STEAM_EXIT_FILE"
   exit "$1"
 }
+# Two lines in session.log: what the proot fast path in this process tree was told, and whether the calls Android 10
+# phones broke work here (a player log: statx, "mkdir: Already exists"; a player log: getcwd, chdir, new files "Function not
+# implemented"). Only reads and a temporary file in /tmp; never fails the session.
+proot_self_test() {
+  local fp=off out res f
+  [ -n "${PROOT_FP_KEY:-}" ] && fp=on
+  echo "== proot self-test: fast path $fp, android api ${PROOT_FP_ANDROID_API:-unset}, kernel $(uname -r 2>/dev/null)"
+  out=$(PROOT_FP_STATS=1 mkdir -p /usr/local/share /tmp 2>&1) && res="mkdir-p ok" || res="mkdir-p FAILED"
+  printf '%s\n' "$out" | grep '^fastpath' | sed 's/^/==   /'
+  out=$(printf '%s\n' "$out" | grep -v '^fastpath' | head -1)
+  [ -n "$out" ] && res="$res ($out)"
+  if out=$(ls -d /usr/local/share 2>&1); then res="$res, ls ok"; else res="$res, ls FAILED ($(printf '%s' "$out" | head -1))"; fi
+  out=$(cd /usr/share 2>&1 && { /bin/pwd -P 2>&1 | grep -v '^fastpath'; })
+  if [ "$out" = /usr/share ]; then res="$res, cd ok"
+  else res="$res, cd FAILED ($(printf '%s' "$out" | head -1))"; fi
+  if f=$(mktemp /tmp/.droiddeck-self-test.XXXXXX 2>/dev/null) && [ -f "$f" ] && rm -f "$f"; then res="$res, new file ok"
+  else res="$res, new file FAILED ($(mktemp /tmp/.droiddeck-self-test.XXXXXX 2>&1 >/dev/null | grep -v '^fastpath' | head -1))"; fi
+  echo "== proot self-test: $res"
+  return 0
+}
 if [ -n "${DD_LOG:-}" ] && [ -z "${DD_INSIDE:-}" ]; then
   mkdir -p "$(dirname "$DD_LOG")" 2>/dev/null
   if [ "$(stat -c %s "$DD_LOG" 2>/dev/null || echo 0)" -gt 8388608 ]; then
     mv -f "$DD_LOG" "$DD_LOG.1"
   fi
-  dd=$(command -v gnudd || echo dd)
-  exec > >({ "$dd" of="$DD_LOG" oflag=append conv=notrunc iflag=count_bytes count="${DD_LOG_CAP:-268435456}" bs=65536 status=none; cat >/dev/null; }) 2>&1
+  # session.log's writer: everything the session prints, written as it comes (GNU dd writes each read at once; head -c holds
+  # lines in stdio, iflag=fullblock waits for a full block), at most $1 bytes. GNU dd's count counts READS, not bytes (with
+  # count_bytes only the last one is in bytes): one pass ends after count/bs reads (T29 S10+: 4096 reads, ~15 s into a game's
+  # start burst, then `cat` dropped the rest of the session, silently). So each pass is given what is left of the cap and a new
+  # pass starts when one ends having written something; a pass that writes nothing has reached the end of the stream. A pass
+  # that fails (write error, killed) is said in session.log and proot.log and the writer goes on: errors drain the pipe for a
+  # backoff first (the session must never block on a full pipe). Reaching the cap is said once, then the rest is drained.
+  session_log_writer() {
+    local cap=$1 dd err written=0 left n rc base size msg wait=1
+    trap '' HUP INT
+    dd=$(command -v gnudd || echo dd)
+    err=$(mktemp "${TMPDIR:-/tmp}/.droiddeck-log-writer.XXXXXX" 2>/dev/null) || err=/dev/null
+    while :; do
+      left=$((cap - written))
+      if [ "$left" -le 0 ]; then
+        msg="== session log writer: session.log reached its cap of $cap bytes for this session; later lines are not written"
+        printf '%s\n' "$msg" >>"$DD_LOG" 2>/dev/null
+        printf '%s\n' "$msg" >&2
+        cat >/dev/null
+        break
+      fi
+      base=$(stat -c %s "$DD_LOG" 2>/dev/null || echo 0)
+      "$dd" of="$DD_LOG" oflag=append conv=notrunc iflag=count_bytes count="$left" bs=16384 2>"$err"
+      rc=$?
+      n=$(sed -n 's/^\([0-9][0-9]*\) byte.*/\1/p' "$err" 2>/dev/null | tail -n 1)
+      if [ -z "$n" ]; then
+        size=$(stat -c %s "$DD_LOG" 2>/dev/null || echo "$base")
+        n=$((size > base ? size - base : 0))
+      fi
+      written=$((written + n))
+      if [ "$rc" = 0 ]; then
+        [ "$n" -gt 0 ] || break
+        wait=1
+        continue
+      fi
+      msg=$(grep -v -e ' records ' -e ' bytes\? ' -e 'partial read' "$err" 2>/dev/null | head -n 2 | tr '\n' ' ')
+      if [ "$rc" -gt 128 ]; then
+        msg="== session log writer: dd ended by signal $((rc - 128)) after $written bytes${msg:+ ($msg)}; writing again"
+      else
+        msg="== session log writer: dd stopped (status $rc${msg:+: $msg}) after $written bytes; lines for the next $wait s are dropped, then it writes again"
+      fi
+      printf '%s\n' "$msg" >>"$DD_LOG" 2>/dev/null
+      printf '%s\n' "$msg" >&2
+      if [ "$rc" -le 128 ]; then
+        # 'timeout' gives 124 while the input is still open; 0 = cat reached the end of the input: nothing more will come, so the
+        # writer ends here (ledger 401: with session.log's folder gone dd failed every round and this returned at once, a spin).
+        if command -v timeout >/dev/null 2>&1; then timeout "$wait" cat >/dev/null && break; else sleep "$wait"; fi
+        wait=$((wait < 32 ? wait * 2 : 60))
+      fi
+    done
+    [ "$err" = /dev/null ] || rm -f "$err"
+  }
+  # Wine's +seh under FEX (LOGFLOOD, a player log Forza Horizon 6: 18k exceptions/s on one thread, each continued by the game's own
+  # handler; session.log hit its 256 MB cap ~15 s in and the rest of the run, the real fault included, was never written):
+  # droiddeck-sehfilter in front of the writer collapses repeats of exceptions a vectored handler continued (the first 3 of each
+  # code+address stay in full, then one count line per second per thread) and keeps everything else byte for byte; it writes
+  # seh-digest.txt beside session.log (Send logs packs it, never cut). Without the binary or with DD_SEH_COLLAPSE=0: the writer
+  # alone, as before. If the filter dies, that is said and the rest goes through unfiltered.
+  session_log_filter() {
+    local rc
+    trap '' HUP INT
+    droiddeck-sehfilter --digest "$(dirname "$DD_LOG")/seh-digest.txt"
+    rc=$?
+    [ "$rc" = 0 ] && return 0
+    echo "== session log writer: the seh filter stopped (status $rc); later lines are written unfiltered"
+    exec cat
+  }
+  session_log_pipe() {
+    if [ "${DD_SEH_COLLAPSE:-1}" != 0 ] && command -v droiddeck-sehfilter >/dev/null 2>&1; then
+      session_log_filter | session_log_writer "$1"
+    else
+      session_log_writer "$1"
+    fi
+  }
+  exec > >(session_log_pipe "${DD_LOG_CAP:-268435456}") 2>&1
   echo "== droiddeck-session $(date) mode=$mode $*"
   echo "== uid=$(id -u) size=${DD_WIDTH:-?}x${DD_HEIGHT:-?} icd=${VK_ICD_FILENAMES:-none}"
   echo "== gamescope: $(gamescope --version 2>&1 | head -1) at $(command -v gamescope)"
   echo "== rootfs: $(cat /.version 2>/dev/null || echo unversioned)"
+  # The app's prefix sharing switch off (DD_PFX_LINKS=0): every prefix that still shares files gets its own copies back (each
+  # library's, the x86-64 client's HOME store too), in the background. Safe beside a game starting meanwhile: revert-all takes each
+  # prefix's pfx.lock (Proton's own lock) and skips a busy one; droiddeck-game-env makes the launched prefix real itself first,
+  # waiting on that lock. Once the store is gone nothing runs here any more; with sharing on nothing new runs.
+  if [ "${DD_PFX_LINKS:-}" = 0 ] && command -v droiddeck-pfxlinks >/dev/null 2>&1; then
+    for _dd_pfx_home in "$HOME" "${DD_X64_HOME:-$HOME/.droiddeck-x64}"; do
+      [ -d "$_dd_pfx_home/.local/share/droiddeck-pfxstore" ] || continue
+      ( line=$(HOME=$_dd_pfx_home timeout 1800 droiddeck-pfxlinks revert-all "$_dd_pfx_home/.local/share/Steam/steamapps/compatdata" 2>&1 | tail -n 1) &&
+        echo "== prefix sharing off: $line" ) &
+    done
+    unset _dd_pfx_home
+  fi
+  # Proton prefix storage for Send logs (prefixes can take more space than the games); background, at most 20 s
+  if command -v droiddeck-pfxlinks >/dev/null 2>&1; then
+    ( line=$(timeout 20 droiddeck-pfxlinks sizes "$HOME/.local/share/Steam/steamapps/compatdata" 2>/dev/null) && echo "== prefix sizes: $line" ) &
+  fi
+  proot_self_test
 fi
 
 start_diagnostic_inventory() {
@@ -137,7 +247,33 @@ clear_stale_tmp() {
   [ "$n" -gt 0 ] && echo "== /tmp: cleared $n entries earlier sessions left"
   return 0
 }
+# An X server lock names the pid that owns it. A session killed without teardown leaves its lock and socket; when Android hands that
+# pid to some other process, Xwayland believes :1 is taken, starts on :2, and the games (pointed at :1) cannot open a display.
+# Only a lock whose pid is a live X server is kept; everything else, and sockets without a lock, goes.
+clear_stale_xlocks() {
+  local lock n pid comm gone=() sock
+  for lock in /tmp/.X*-lock; do
+    [ -e "$lock" ] || continue
+    n=${lock##*/.X}; n=${n%-lock}
+    case $n in '' | *[!0-9]*) continue ;; esac
+    pid=; read -r pid < "$lock" 2>/dev/null; pid=${pid//[[:space:]]/}
+    comm=
+    case $pid in '' | *[!0-9]*) ;; *) comm=$(cat "/proc/$pid/comm" 2>/dev/null) ;; esac
+    case $comm in Xwayland | Xorg | Xvfb | Xnest) continue ;; esac
+    rm -f "$lock" "/tmp/.X11-unix/X$n" && gone+=(":$n")
+  done
+  for sock in /tmp/.X11-unix/X*; do
+    [ -S "$sock" ] || continue
+    n=${sock##*/X}
+    case $n in '' | *[!0-9]*) continue ;; esac
+    [ -e "/tmp/.X$n-lock" ] && continue
+    rm -f "$sock" && gone+=(":$n")
+  done
+  [ ${#gone[@]} -gt 0 ] && echo "== /tmp: removed ${#gone[@]} stale X server lock(s)/socket(s) from earlier sessions (${gone[*]})"
+  return 0
+}
 [ -z "${DD_INSIDE:-}" ] && clear_stale_tmp
+[ -z "${DD_INSIDE:-}" ] && clear_stale_xlocks
 if [ -z "${DD_INSIDE:-}" ]; then
   if [ "${DD_ZRAM:-0}" = 1 ]; then printf 0 > /tmp/.dd-zram; else rm -f /tmp/.dd-zram; fi
   rm -f /tmp/.dd-zram.hold
@@ -181,16 +317,25 @@ run_gamescope() (
   trap 'rm -f "$status_file"' EXIT
   DD_STEAM_EXIT_FILE="$status_file" gamescope "$@"
   compositor_status=$?
+  local final=$compositor_status
   if read -r child_status < "$status_file" && [[ $child_status =~ ^[0-9]{1,3}$ ]] \
      && [ "$child_status" -le 255 ]; then
     if [ "${DROIDDECK_ENHANCED_DIAGNOSTICS:-0}" = 1 ]; then
       printf 'DROIDDECK_DIAGNOSTICS event=session_exit compositor_status=%s steam_status=%s\n' "$compositor_status" "$child_status"
     fi
-    [ "$child_status" -eq 0 ] || exit "$child_status"
+    [ "$child_status" -eq 0 ] || final=$child_status
   elif [ "${DROIDDECK_ENHANCED_DIAGNOSTICS:-0}" = 1 ]; then
     printf 'DROIDDECK_DIAGNOSTICS event=session_exit compositor_status=%s steam_status=unavailable\n' "$compositor_status"
   fi
-  exit "$compositor_status"
+  # proot exits with the status of whichever traced process ends LAST (a player log: gamescope aborted with 134, a
+  # helper ended after it with 0, the app saw 0 and showed no error). A failed session leaves its own status
+  # where the app reads it first (run-status, as run_program does); a clean end writes nothing.
+  # A program's own status (run_program wrote it as the game ended) is kept: the compositor's comes second.
+  if [ "$final" != 0 ] && [ -n "${DD_LAUNCH_DIR:-}" ] && [ ! -e "$DD_LAUNCH_DIR/run-status" ]; then
+    printf '%s\n' "$final" > "$DD_LAUNCH_DIR/run-status.tmp" && mv -f "$DD_LAUNCH_DIR/run-status.tmp" "$DD_LAUNCH_DIR/run-status" \
+      || echo "droiddeck-session: could not write the session status $final for the app" >&2
+  fi
+  exit "$final"
 )
 
 collect_steam_logs() {
@@ -223,6 +368,34 @@ if [ -n "${DD_VK_DRIVER:-}" ]; then
   fi
   unset dd_icd_lib
 fi
+# The Steam client ended by a signal (a player log: launcher signal 11): say which, and name the crash dumps Steam wrote for it
+# (names and sizes only: the dumps stay on the phone and are never sent). Its own last lines are just above in this log.
+steam_exit_note() {
+  local rc=$1 dumps=${2:-/tmp/dumps} sig list
+  [ "$rc" -gt 128 ] 2>/dev/null || return 0
+  sig=$((rc - 128))
+  echo "== steam: the client was ended by signal $sig ($(kill -l "$sig" 2>/dev/null || echo unknown)); its last lines are above"
+  [ -d "$dumps" ] || return 0
+  list=$(find "$dumps" -maxdepth 1 -type f -mmin -30 -printf '%f %s bytes\n' 2>/dev/null | sort | head -20)
+  [ -z "$list" ] || { echo "== steam: crash dumps from the last 30 min (kept on the phone, not sent):"; printf '%s\n' "$list" | sed 's/^/     /'; }
+}
+
+# Steam's updater unpacks a client update in memory (+0.6-1.1 GB on every phone in the logs); on a 3.6 GB phone Android's
+# low-memory killer closed the app in the middle of it (a player log). On phones with <= 4.5 GiB the update Steam downloaded
+# is installed first by droiddeck-steam-pending in small steps (~70 MB), with Steam's own bookkeeping; anything it cannot
+# check is left to Steam as before. DD_STEAM_STREAM_UPDATE=1 runs it on any phone, 0 never.
+dd_steam_stream_update() {
+  local kb
+  case "${DD_STEAM_STREAM_UPDATE:-}" in
+    0) return 0 ;;
+    1) ;;
+    *)
+      kb=$(awk '/^MemTotal:/ {print $2}' "${DD_MEMINFO:-/proc/meminfo}" 2>/dev/null)
+      [ "${kb:-0}" -gt 0 ] && [ "$kb" -le 4718592 ] || return 0
+      ;;
+  esac
+  droiddeck-steam-pending "$steam_root" || true
+}
 dd_webhelper_layout() {
   local layout
   if [ -n "${DD_VKBRIDGE_WEBHELPER_ARGS:-}" ]; then
@@ -241,6 +414,91 @@ dd_webhelper_layout() {
     layout="$layout --use-gl=angle --use-angle=$DD_VKBRIDGE_CEF_ANGLE"
   fi
   printf '%s\n' "$layout"
+}
+dd_cef_gpu_failed_last() {
+  # Only the web helper's last start counts: the log keeps older sessions' lines.
+  tail -n 400 "$1/logs/webhelper.txt" 2>/dev/null | awk '
+    /Startup - webhelper launched/ { f = 0 }
+    /Disabling GPU acceleration: Disabled\/CrashCount/ { f = 1 }
+    END { exit !f }'
+}
+# Steam menus GPU trial (the app's SteamMenusTrial: an older Mali without a proof row tries Steam's menus on the GPU once per
+# driver). How many web helper starts Steam's log holds now.
+dd_cef_launches() {
+  local n
+  n=$(grep -c 'Startup - webhelper launched' "$1/logs/webhelper.txt" 2>/dev/null)
+  echo "${n:-0}"
+}
+# The trial's GPU process failed: Steam's 'Disabled/CrashCount' line after a web helper start that came after the trial began
+# ($2 = starts in the log then). An older session's failure never counts. A log Steam started again (fewer starts than $2)
+# is all this session's.
+dd_cef_trial_crashed() {
+  awk -v from="$2" '
+    /Startup - webhelper launched/ { n++ }
+    /Disabling GPU acceleration: Disabled\/CrashCount/ { seen = 1; at = n }
+    END { if (n < from) from = 0; exit !(seen && at > from) }' "$1/logs/webhelper.txt" 2>/dev/null
+}
+# The trial's watcher, beside the Steam client: a GPU-process crash goes into $DD_LAUNCH_DIR/menus-trial at once (Steam draws the
+# rest of that run in software itself; the app stores software for this driver), and the app's blank-picture verdict
+# (menus-software-now) restarts Steam once with the menus in software (menus-restarting tells the run loop it was this
+# restart), never under a running game: then the menus are in software from the next start. The log is read only when its
+# size changed.
+dd_cef_trial_watch() {
+  local launches size last= crashed= asked=
+  launches=$(dd_cef_launches "$1")
+  while :; do
+    nap 5
+    if [ -z "$crashed" ]; then
+      size=$(stat -c %s "$1/logs/webhelper.txt" 2>/dev/null)
+      if [ "$size" != "$last" ]; then
+        last=$size
+        if dd_cef_trial_crashed "$1" "$launches"; then
+          crashed=1
+          echo crash >>"$DD_LAUNCH_DIR/menus-trial"
+          echo "== steam: Steam menus trial: the browser's GPU process crashed (Steam draws them in software now); software on this driver from now on"
+        fi
+      fi
+    fi
+    if [ -z "$asked" ] && [ -f "$DD_LAUNCH_DIR/menus-software-now" ]; then
+      asked=1
+      if steam_other_game_running; then
+        echo "== steam: Steam menus trial: the menus drew nothing on the GPU; a game is running, so they move to software at the next start"
+      else
+        echo "== steam: Steam menus trial: the menus drew nothing on the GPU; restarting Steam with them in software"
+        : >"$DD_LAUNCH_DIR/menus-restarting"
+        "${steam_client[@]:-$1/steamrtarm64/steam}" -shutdown >/dev/null 2>&1
+      fi
+    fi
+  done
+}
+# Steam's browser GPU process failed to stay up in two sessions in a row (vivo phones: it exits at every start, and Steam
+# loses about 10 s restarting its browser before it draws in software): this session draws the menus in software at once.
+# State in <steam root>/.dd-cef-gpu-state: "fails soft tried fix" (sessions in a row that ended in CrashCount; software
+# sessions since the last GPU try; whether the last session was a GPU try; the fix level below). One bad session changes
+# nothing; after 8 software sessions the GPU is tried again. Prints "soft" or "gpu".
+# The fix level goes up when a cause of those failures is fixed, so a phone the old failure put in software tries the
+# GPU at its next start. 2: libpci's exit(1) on vivo's unlistable /sys/bus/pci/devices (LinuxRuntime.hidePciDevices).
+# 3: the ANGLE-Vulkan web helper default on CSF Malis (test89 v3.5 only), whose GPU process aborted at every start; the
+# stock layout is the default again.
+dd_cef_gpu_choice() {
+  local f="$1/.dd-cef-gpu-state" fails=0 soft=0 tried=0 fix=0 mode=gpu level=3
+  [ -f "$f" ] && read -r fails soft tried fix <"$f" 2>/dev/null
+  case "$fails$soft$tried$fix" in *[!0-9]*) fails=0 soft=0 tried=0 ;; esac
+  [ -n "$fails" ] && [ -n "$soft" ] && [ -n "$tried" ] || { fails=0 soft=0 tried=0; }
+  [ "${fix:-0}" = "$level" ] || { fails=0 soft=0 tried=0; }
+  if [ "$tried" = 1 ]; then
+    if dd_cef_gpu_failed_last "$1"; then fails=$((fails + 1)); else fails=0; fi
+    soft=0
+  fi
+  tried=0
+  if [ "$fails" -ge 2 ] && [ "$soft" -lt 8 ]; then
+    mode=soft
+    soft=$((soft + 1))
+  else
+    tried=1
+  fi
+  echo "$fails $soft $tried $level" >"$f" 2>/dev/null
+  echo "$mode"
 }
 dd_now_ms() {
   if [ -n "${EPOCHREALTIME:-}" ]; then
@@ -276,6 +534,17 @@ vkbridge_wait_socket() {
     sleep 0.05
   done
 }
+# The app's own compositor socket, for the bridge in programs under a nested gamescope: gamescope
+# passes their frames on as dma-bufs and knows nothing of the gralloc buffers behind them, so the
+# bridge offers those to the app's compositor directly (banner_ahb_v1 version 3), which then shows a
+# game's frame on the display layer without copying it. Empty without a Wayland display.
+vkbridge_host_wayland() {
+  case ${WAYLAND_DISPLAY:-} in
+    '') ;;
+    /*) printf '%s\n' "$WAYLAND_DISPLAY" ;;
+    *) printf '%s\n' "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/$WAYLAND_DISPLAY" ;;
+  esac
+}
 if [ "${DD_VKBRIDGE:-0}" = 1 ]; then
   dd_vkb_icd=/usr/local/share/vkbridge/droidbridge_icd.json
   [ -z "${DD_INSIDE:-}" ] && vkbridge_wait_socket "${VKBRIDGE_SOCKET:-}" "${DD_VKBRIDGE_WAIT_MS:-10000}"
@@ -286,6 +555,13 @@ if [ "${DD_VKBRIDGE:-0}" = 1 ]; then
   if [ -z "$dd_vkb_missing" ]; then
     export VK_DRIVER_FILES=$dd_vkb_icd VK_ICD_FILENAMES=$dd_vkb_icd
     export VKBRIDGE_SOCKET VKBRIDGE_CLIENT_LOG
+    # Off unless asked for (DD_VKBRIDGE_NESTED_ZEROCOPY=1, or VKBRIDGE_HOST_WAYLAND among the development settings below):
+    # on the Galaxy Tab S10+ it cost Balatro 18% (76 instead of 93 fps, the same hand, frame time p50
+    # 16 instead of 8 ms) and gave Dark Souls III nothing (20.8 vs 21.0 fps).
+    if [ -z "${DD_INSIDE:-}" ] && [ -z "${VKBRIDGE_HOST_WAYLAND:-}" ] && [ "${DD_VKBRIDGE_NESTED_ZEROCOPY:-0}" = 1 ]; then
+      VKBRIDGE_HOST_WAYLAND=$(vkbridge_host_wayland)
+      [ -n "$VKBRIDGE_HOST_WAYLAND" ] && export VKBRIDGE_HOST_WAYLAND || unset VKBRIDGE_HOST_WAYLAND
+    fi
     if [ -r /root/.vkbridge-env ]; then
       while IFS='=' read -r _k _v; do
         case "$_k" in VKBRIDGE_*|DD_VKBRIDGE_*) export "$_k=$_v" ;; esac
@@ -329,25 +605,20 @@ if [ "${DD_VKBRIDGE:-0}" = 1 ]; then
     [ "${DD_VKBRIDGE:-0}" = 1 ] && echo "== vulkan driver: Mali bridge ($dd_vkb_icd, server at $VKBRIDGE_SOCKET)"
   else
     echo "== vulkan driver: Mali bridge requested but NOT usable (icd $dd_vkb_icd, socket ${VKBRIDGE_SOCKET:-unset}; missing:$dd_vkb_missing)"
-    [ -n "${DD_INSIDE:-}" ] || exit 69
+    # Steam's session has nothing to draw with then (gamescope needs Vulkan): end it with the reason
+    # (the app turns this line into its end-of-session hint) instead of a black screen. The desktop and
+    # programs run without Vulkan, so they carry on.
+    if [ -z "${DD_INSIDE:-}" ] && [ "$mode" = steam ]; then
+      echo "== vulkan driver: the Steam session cannot start without the Mali bridge; ending it"
+      exit 69
+    fi
   fi
   unset dd_vkb_icd dd_vkb_missing
 fi
-if [ "${DD_VENUS:-0}" = 1 ] && [ -z "${DD_INSIDE:-}" ] && command -v vulkaninfo >/dev/null 2>&1; then
-  if dd_vn_info=$(timeout 30 vulkaninfo 2>/dev/null); then
-    case $(printf '%s\n' "$dd_vn_info" | grep -m1 'nullDescriptor') in
-      *true*) echo "== venus: nullDescriptor present (Zink keeps the GPU)" ;;
-      *)
-        export GALLIUM_DRIVER=llvmpipe LIBGL_ALWAYS_SOFTWARE=1
-        unset MESA_LOADER_DRIVER_OVERRIDE LIBGL_KOPPER_DRI2
-        echo "== venus: no nullDescriptor on this device even with the Mali compatibility layer; Steam's GL and Xwayland use llvmpipe (software)"
-        ;;
-    esac
-  else
-    echo "== venus: vulkaninfo failed or timed out; GL left on Zink"
-  fi
-  unset dd_vn_info
-fi
+dd_caps_key=$(for f in $(printf '%s' "${VK_DRIVER_FILES:-}:${VK_ICD_FILENAMES:-}" | tr ':' ' '); do
+  stat -c '%n %s %Y' "$f" 2>/dev/null
+  stat -c '%n %s %Y' "$(sed -n 's/.*"library_path"[^"]*"\([^"]*\)".*/\1/p' "$f" 2>/dev/null | head -1)" 2>/dev/null
+done | sha256sum | cut -c1-16)
 if [ "${DD_GAME_LOGS:-0}" = 1 ] && [ -z "${DD_INSIDE:-}" ] && [ -n "${DD_DEBUG_DIR:-}" ]; then
   (
     {
@@ -356,6 +627,7 @@ if [ "${DD_GAME_LOGS:-0}" = 1 ] && [ -z "${DD_INSIDE:-}" ] && [ -n "${DD_DEBUG_D
         timeout 10 vulkaninfo --summary
         echo "== vulkaninfo exit: $?"
         if timeout 20 vulkaninfo > "$DD_DEBUG_DIR/vulkan-full.txt" 2>&1; then
+          /usr/local/bin/steam-compatibility --gpu-caps "$dd_caps_key" < "$DD_DEBUG_DIR/vulkan-full.txt" 2>/dev/null
           echo "== device extensions (full list in vulkan-full.txt):"
           sed -n '/^Device Extensions:/,/^$/p' "$DD_DEBUG_DIR/vulkan-full.txt" | grep -o 'VK_[A-Za-z0-9_]*' | sort -u | tr '\n' ' ' | fold -s -w 200
           echo
@@ -371,12 +643,24 @@ if [ "${DD_GAME_LOGS:-0}" = 1 ] && [ -z "${DD_INSIDE:-}" ] && [ -n "${DD_DEBUG_D
     } > "$DD_DEBUG_DIR/vulkan-summary.txt" 2>&1
   ) &
 fi
+# pick508: the device's Vulkan extensions for the compat warnings (steam-compatibility reads gpu-caps.json at the next start).
+# No extra vulkaninfo on a weak phone: the full run above (game logs on) feeds it; otherwise it runs only when the driver files
+# (ICD json and the library it names: path, size, time) differ from the ones gpu-caps.json was read with.
+if [ -z "${DD_INSIDE:-}" ] && [ "$mode" = steam ] && command -v vulkaninfo >/dev/null 2>&1 &&
+   ! { [ "${DD_GAME_LOGS:-0}" = 1 ] && [ -n "${DD_DEBUG_DIR:-}" ]; } &&
+   ! /usr/local/bin/steam-compatibility --gpu-caps-fresh "$dd_caps_key" 2>/dev/null; then
+  ( timeout 20 vulkaninfo 2>/dev/null | /usr/local/bin/steam-compatibility --gpu-caps "$dd_caps_key" ) >/dev/null 2>&1 &
+fi
 export GAMESCOPE_FORCE_VULKAN_REALTIME=${DD_GAMESCOPE_REALTIME:-0}
 
 start_agent() {
   [ -n "${DD_LAUNCH_DIR:-}" ] && [ -x /usr/local/bin/droiddeck-agent ] || return 0
   mkdir -p "$DD_LAUNCH_DIR/agent"
   /usr/local/bin/droiddeck-agent "$@" 2>&1 &
+}
+start_ui_memory() {
+  [ -n "${DD_LAUNCH_DIR:-}" ] && [ -x /usr/local/bin/droiddeck-ui-memory ] || return 0
+  /usr/local/bin/droiddeck-ui-memory 2>&1 &
 }
 nap() {
   [ -n "${dd_nap_fd:-}" ] || exec {dd_nap_fd}<> <(:)
@@ -443,6 +727,36 @@ client_single_core_matches() {
   return 0
 }
 
+# The Mali bridge's composite-every-frame: "ui" (only while Steam's menus are in front), "always" or
+# "off". The app picks it per GPU (DD_VKBRIDGE_COMPOSITE); a gamescope_composite_force already set wins.
+dd_bridge_composite_mode() {
+  if [ "$1" != steam ] || [ "${DD_VKBRIDGE:-0}" != 1 ] || [ -n "${gamescope_composite_force:-}" ]; then
+    echo off; return
+  fi
+  case ${DD_VKBRIDGE_COMPOSITE:-ui} in
+    always|off) echo "$DD_VKBRIDGE_COMPOSITE" ;;
+    *) echo ui ;;
+  esac
+}
+# DROIDDECK_GAMESCOPE_PASSTHROUGH=1 (off unless set): where the bridge's menus are composited (DD_VKBRIDGE_COMPOSITE=ui),
+# gamescope hands a frame that is one opaque full-screen layer to the app's compositor as it is, without its composite pass
+# (gamescope's composite_force_single_passthrough, patch 0936); two or more layers, a fade, blur and the rest still composite.
+# Not for "always" (the player's choice), not where nothing is forced (off: gamescope already passes layers through), not on
+# a GPU the app rules out (DD_GAMESCOPE_PASSTHROUGH_GPU=0: the Mali-G76, whose menu flicker the composite rule came from).
+dd_gamescope_passthrough() {
+  if [ "${DROIDDECK_GAMESCOPE_PASSTHROUGH:-0}" = 1 ] && [ "${1:-}" = ui ] && [ "${DD_GAMESCOPE_PASSTHROUGH_GPU:-1}" != 0 ]; then
+    echo 1
+  else
+    echo 0
+  fi
+}
+# GAMESCOPE_COMPOSITE_FORCE for a focused app: 1 for Steam's own UI (769) or nothing in front, 0 for a game.
+dd_bridge_composite_for() {
+  case ${1:-} in
+    ''|none|0|769|*[!0-9]*) echo 1 ;;
+    *) echo 0 ;;
+  esac
+}
 program_cores() {
   [ "${DD_PIN_CORES:-1}" = 0 ] && return 0
   command -v taskset >/dev/null 2>&1 || return 0
@@ -549,9 +863,18 @@ if [ -z "${DD_INSIDE:-}" ]; then
   # Through the Mali bridge, Steam's UI flickered while gamescope handed its layers to the phone's
   # compositor as separate planes, for a reason not yet found; one composited image does not
   # (Mali-G76 MC4: 145 footer flips in 6 s at rest, 0 composited).
-  if [ "$mode" = steam ] && [ "${DD_VKBRIDGE:-0}" = 1 ] && [ -z "${gamescope_composite_force:-}" ]; then
-    export gamescope_composite_force=1
-    echo "== gamescope: composites every frame (Mali bridge: the Steam UI flickers on separate planes)"
+  dd_composite=$(dd_bridge_composite_mode "$mode")
+  case $dd_composite in
+    always)
+      export gamescope_composite_force=1
+      echo "== gamescope: composites every frame (Mali bridge, DD_VKBRIDGE_COMPOSITE=always)" ;;
+    ui)
+      export gamescope_composite_force=1 DD_BRIDGE_COMPOSITE=ui
+      echo "== gamescope: composites every frame while Steam's menus are in front, not in games (Mali bridge)" ;;
+  esac
+  if [ "$(dd_gamescope_passthrough "$dd_composite")" = 1 ]; then
+    export gamescope_composite_force_single_passthrough=1
+    echo "== gamescope: a single full-screen layer goes to the screen without gamescope's composite (DROIDDECK_GAMESCOPE_PASSTHROUGH=1)"
   fi
   args=(--backend "$backend" --expose-wayland -f -W "$width" -H "$height" -w "$nested" -h "$nested_h")
   if [ "${game_size:-0}" != 1 ] && { [ "$nested" != "$width" ] || [ "$nested_h" != "$height" ]; }; then
@@ -594,7 +917,9 @@ if [ -z "${DD_INSIDE:-}" ]; then
     /usr/local/bin/droiddeck-pipewire stop
     exit $_dd_status
   fi
-  exec gamescope "${args[@]}" -- "$0" "$mode" "$@"
+  # Not exec: proot records only normal exits (a gamescope killed by a signal would leave no status at all).
+  run_gamescope "${args[@]}" -- "$0" "$mode" "$@"
+  exit $?
 fi
 
 dd_displays() {
@@ -602,6 +927,33 @@ dd_displays() {
   [ -n "${STEAM_GAME_DISPLAY_0:-}" ] && [ "$STEAM_GAME_DISPLAY_0" != "$DISPLAY" ] && printf '%s\n' "$STEAM_GAME_DISPLAY_0"
   return 0
 }
+# gamescope hands its child the display numbers it really got. If one of them names no live X server (a stale lock made it start
+# elsewhere), use the live ones: lowest number for DISPLAY, the next for the games.
+dd_fix_displays() {
+  local lock n pid live=() want
+  for lock in $(printf '%s\n' /tmp/.X*-lock | sort -V); do
+    [ -e "$lock" ] || continue
+    n=${lock##*/.X}; n=${n%-lock}
+    case $n in '' | *[!0-9]*) continue ;; esac
+    pid=; read -r pid < "$lock" 2>/dev/null; pid=${pid//[[:space:]]/}
+    case $pid in '' | *[!0-9]*) continue ;; esac
+    [ "$(cat "/proc/$pid/comm" 2>/dev/null)" = Xwayland ] && live+=(":$n")
+  done
+  [ ${#live[@]} -gt 0 ] || return 0
+  case " ${live[*]} " in *" ${DISPLAY:-} "*) ;; *)
+    echo "== display: DISPLAY=${DISPLAY:-unset} is not a live Xwayland, using ${live[0]} (live: ${live[*]})"
+    export DISPLAY=${live[0]} ;;
+  esac
+  if [ -n "${STEAM_GAME_DISPLAY_0:-}" ]; then
+    case " ${live[*]} " in *" $STEAM_GAME_DISPLAY_0 "*) ;; *)
+      want=${live[1]:-${live[0]}}
+      echo "== display: STEAM_GAME_DISPLAY_0=$STEAM_GAME_DISPLAY_0 is not a live Xwayland, using $want (live: ${live[*]})"
+      export STEAM_GAME_DISPLAY_0=$want ;;
+    esac
+  fi
+  return 0
+}
+dd_fix_displays
 dd_xprop_set_all() {
   local d ok=1
   for d in $(dd_displays); do
@@ -640,6 +992,7 @@ if [ "${DD_DESKTOP:-}" != 1 ] && [ -n "${DD_ANDROID_CLIPBOARD:-}" ] && [ -x /usr
 fi
 
 [ "${DD_DESKTOP:-}" = 1 ] || start_agent
+[ "${DD_DESKTOP:-}" = 1 ] || [ -z "${DD_STEAM_UI_MEMORY:-}" ] || start_ui_memory
 
 case $mode in
   desktop)
@@ -673,8 +1026,17 @@ case $mode in
       if [ -n "${DD_LAUNCH_DIR:-}" ]; then
         printf '%s\n' "$rc" > "$DD_LAUNCH_DIR/run-status.tmp" && mv -f "$DD_LAUNCH_DIR/run-status.tmp" "$DD_LAUNCH_DIR/run-status"
       fi
+      [ -n "${dd_focus_pid:-}" ] && kill "$dd_focus_pid" 2>/dev/null
       exit "$rc"
     }
+    # A game started without Steam has no window with a Steam app id, so gamescope shows the one on top of the
+    # X stack, and a Wine console (conhost.exe) beside the game's window took the screen (Project DIVA). The helper
+    # tags the game's windows, never the console; with any Steam id on a window it does nothing.
+    dd_focus_pid=
+    if [ "${DD_NONSTEAM_FOCUS:-1}" != 0 ] && [ -x /usr/local/bin/droiddeck-nonsteam-focus ]; then
+      /usr/local/bin/droiddeck-nonsteam-focus $(dd_displays | sort -u) &
+      dd_focus_pid=$!
+    fi
     fex=()
     if [ -x /usr/local/bin/droiddeck-fex ]; then
       case $(od -An -tu2 -j18 -N2 "$target" 2>/dev/null | tr -d ' ') in
@@ -779,9 +1141,32 @@ case $mode in
     fi
     if [ "${DD_ZRAM:-0}" = 1 ]; then
       step "zRAM compression: on"
+      # MaliBridge: DD_ZRAM_PRESSURE (droiddeck-env, default off) picks the memory monitor. Off: the 0.5.5 one (the
+      # client's timed page-out while a game has focus, the RAM cap with the Mali bridge's server counted, gentle
+      # page-outs; upstream 0.7.0 #2187 / 0.7.1 #2312's low-memory rules stay off). On: upstream's automatic memory
+      # management (DroidDeck #2853 with #2382 / #2754 / #2814: memory kept above a floor by trims on zram.c's worker,
+      # no RAM cap and no client switch), not measured on Mali phones yet.
+      if [ "${DD_ZRAM_PRESSURE:-0}" = 1 ]; then step "zRAM: low-memory page-out on (DD_ZRAM_PRESSURE=1)"
+      else step "zRAM: low-memory page-out off (as in 0.5.5; DD_ZRAM_PRESSURE=1 turns it on)"; fi
+      if [ "${DD_ZRAM_PRESSURE:-0}" != 1 ]; then
+      [ "${DD_ZRAM_CLIENT:-1}" = 1 ] || step "zRAM: Steam, the hidden Epic Games Launcher and Battle.net are not compressed while games run (turned off in Performance)"
+      _dd_ram_cap=0
+      case ${DD_RAM_CAP_MB:-} in
+        ''|0) ;;
+        *[!0-9]*|0*|???????*) step "RAM cap: ignored invalid value '$DD_RAM_CAP_MB'" ;;
+        *) _dd_ram_cap=$((DD_RAM_CAP_MB * 1024)); step "RAM cap: ${DD_RAM_CAP_MB} MB" ;;
+      esac
+      # While a game runs a page-out goes in slices of 40 ms at SCHED_IDLE on the small cores (else the
+      # slowest cluster), and stops early while the game's frames are slow (gamescope's frame ring):
+      # in one go it held a Steam thread for 2 s at full priority on any core (a player log RE7, 23.4 fps).
+      _dd_zram_cpus=$(/usr/local/bin/droiddeck-cpu-placement slow 2>/dev/null) || _dd_zram_cpus=
+      step "zRAM: while a game runs, page-outs go in small steps at idle priority on cores ${_dd_zram_cpus:-any}"
+      fi
       (
+        _dd_zram_pass=0
+        # Shared by both monitors (the functions stay at this indentation: the tests cut them out by it).
         dd_zram_scan() {
-          _dd_game=0 _dd_pids=() _dd_others=() _dd_apps=
+          _dd_game=0 _dd_pids=() _dd_others=() _dd_apps= _dd_server=()
           local _d _c _args _name _a _id _fex _lower _bnet=() _bnet_game=0
           for _d in /proc/[0-9]*; do
             [ "${_d##*/}" != "$BASHPID" ] || continue
@@ -805,6 +1190,8 @@ case $mode in
                 done
                 ;;
               steam|steamwebhelper) _dd_pids+=("${_d##*/}") ;;
+              # The Mali bridge's server (an Android process): the game's GPU memory is in it
+              libvkbridge_server.so) [ "${DD_VKBRIDGE:-0}" = 1 ] && _dd_server+=("${_d##*/}") ;;
               *)
                 _lower=${_name,,}
                 if [ "$_fex" = 1 ] && grep -qz '^DROIDDECK_EPIC_HIDDEN=1$' "$_d/environ" 2>/dev/null; then
@@ -854,6 +1241,48 @@ case $mode in
           _dd_swap=$_swap
           echo "$# processes, resident $((_rss / 1024)) MB, in zram $((_swap / 1024)) MB"
         }
+        dd_pid_key() {
+          local _s
+          _dd_key=$1
+          read -r _s 2>/dev/null < "/proc/$1/stat" || return 0
+          set -- ${_s##*) }
+          _dd_key=$_dd_key.${20:-}
+        }
+        dd_session_others() {
+          local _p
+          local -A _known=()
+          _dd_session=()
+          for _p in "${_dd_others[@]}"; do
+            dd_pid_key "$_p"
+            [ -n "${_dd_preloaded[$_dd_key]:-}" ] ||
+              grep -q -m1 '/libddsession\.so$' "/proc/$_p/maps" 2>/dev/null || continue
+            _known[$_dd_key]=1
+            dd_zram_usage "$_p" > /dev/null
+            _dd_session+=("$_dd_anon $_p")
+          done
+          _dd_preloaded=()
+          for _p in "${!_known[@]}"; do
+            _dd_preloaded[$_p]=1
+          done
+          [ "${#_dd_session[@]}" -gt 0 ] || return 0
+          mapfile -t _dd_session < <(printf '%s\n' "${_dd_session[@]}" | sort -rn)
+          _dd_session=("${_dd_session[@]#* }")
+        }
+        dd_game_focused() {
+          if [ "${DD_DESKTOP:-}" = 1 ] || [ -z "${DD_LAUNCH_DIR:-}" ]; then
+            return 0
+          fi
+          local id
+          id=$(sed -n 's/.*"focusedApp"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' \
+            "$DD_LAUNCH_DIR/agent/focus.json" 2>/dev/null | head -1)
+          [ -n "$id" ] || return "${1:-2}"
+          case " ${_dd_apps-} " in
+            *" $id "*) return 0 ;;
+          esac
+          return 1
+        }
+        if [ "${DD_ZRAM_PRESSURE:-0}" = 1 ]; then
+        # Upstream DroidDeck's automatic memory monitor (#2853, #2382, #2754, #2814).
         dd_memory_read() {
           local _k _v _u _kind _fields _name _type _size _used _orig _comp _mem _dt _fall
           local _stall=-1 _swap_total=0 _swap_free=0 _total=0 _room=0 _listed=0 _in=-1
@@ -932,33 +1361,6 @@ case $mode in
           [ "$_dd_hard" -gt 0 ] || _dd_hard=0
           [ "$_dd_need" -ge "$_dd_hard" ] || _dd_need=$_dd_hard
           [ "$_dd_available" -ge $((_dd_floor / 2)) ] || _dd_force=1
-        }
-        dd_pid_key() {
-          local _s
-          _dd_key=$1
-          read -r _s 2>/dev/null < "/proc/$1/stat" || return 0
-          set -- ${_s##*) }
-          _dd_key=$_dd_key.${20:-}
-        }
-        dd_session_others() {
-          local _p
-          local -A _known=()
-          _dd_session=()
-          for _p in "${_dd_others[@]}"; do
-            dd_pid_key "$_p"
-            [ -n "${_dd_preloaded[$_dd_key]:-}" ] ||
-              grep -q -m1 '/libddsession\.so$' "/proc/$_p/maps" 2>/dev/null || continue
-            _known[$_dd_key]=1
-            dd_zram_usage "$_p" > /dev/null
-            _dd_session+=("$_dd_anon $_p")
-          done
-          _dd_preloaded=()
-          for _p in "${!_known[@]}"; do
-            _dd_preloaded[$_p]=1
-          done
-          [ "${#_dd_session[@]}" -gt 0 ] || return 0
-          mapfile -t _dd_session < <(printf '%s\n' "${_dd_session[@]}" | sort -rn)
-          _dd_session=("${_dd_session[@]#* }")
         }
         dd_memory_relieved() {
           local _k _v _u
@@ -1085,19 +1487,6 @@ case $mode in
           _dd_freed=$((_dd_freed - _dd_swap * _dd_saving / 1000))
           _dd_client_out=0 _dd_back_at=$SECONDS
         }
-        dd_game_focused() {
-          if [ "${DD_DESKTOP:-}" = 1 ] || [ -z "${DD_LAUNCH_DIR:-}" ]; then
-            return 0
-          fi
-          local id
-          id=$(sed -n 's/.*"focusedApp"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' \
-            "$DD_LAUNCH_DIR/agent/focus.json" 2>/dev/null | head -1)
-          [ -n "$id" ] || return "${1:-2}"
-          case " ${_dd_apps-} " in
-            *" $id "*) return 0 ;;
-          esac
-          return 1
-        }
         dd_memory_tick() {
           if [ $((SECONDS - _dd_scan_at)) -ge 5 ]; then
             _dd_scan_at=$SECONDS
@@ -1133,11 +1522,350 @@ case $mode in
             nap 5
           fi
         done
+        else
+        # MaliBridge's 0.5.5 monitor (its memory read is dd_legacy_memory_read: upstream's dd_memory_read above
+        # reads other things).
+        dd_legacy_memory_read() {
+          local _k _v _u _kind _fields _avg
+          _dd_mem_total=0 _dd_available=-1 _dd_swap_total=0 _dd_swap_free=-1 _dd_psi=0
+          while read -r _k _v _u; do
+            case $_v in ''|*[!0-9]*) continue ;; esac
+            case $_k in
+              MemTotal:) _dd_mem_total=$_v ;;
+              MemAvailable:) _dd_available=$_v ;;
+              SwapTotal:) _dd_swap_total=$_v ;;
+              SwapFree:) _dd_swap_free=$_v ;;
+            esac
+          done 2>/dev/null < /proc/meminfo
+          if [ -r /proc/pressure/memory ]; then
+            while read -r _kind _fields; do
+              [ "$_kind" = some ] || continue
+              _avg=${_fields#avg10=} _avg=${_avg%% *} _avg=${_avg%%.*}
+              case $_avg in ''|*[!0-9]*) ;; *) _dd_psi=$((10#$_avg)) ;; esac
+            done 2>/dev/null < /proc/pressure/memory
+          fi
+          _dd_headroom=$((_dd_mem_total / 5))
+          [ "$_dd_headroom" -ge $((512 * 1024)) ] || _dd_headroom=$((512 * 1024))
+          [ "$_dd_headroom" -le $((1536 * 1024)) ] || _dd_headroom=$((1536 * 1024))
+          _dd_tier_headroom=$((_dd_mem_total / 4))
+          [ "$_dd_tier_headroom" -ge $((768 * 1024)) ] || _dd_tier_headroom=$((768 * 1024))
+          [ "$_dd_tier_headroom" -le $((2560 * 1024)) ] || _dd_tier_headroom=$((2560 * 1024))
+          _dd_swap_reserve=$((_dd_swap_total / 5))
+          [ "$_dd_swap_reserve" -ge $((256 * 1024)) ] || _dd_swap_reserve=$((256 * 1024))
+        }
+        dd_memory_tight() {
+          [ "$_dd_mem_total" -gt 0 ] && [ "$_dd_available" -ge 0 ] &&
+            { [ "$_dd_available" -lt "$_dd_headroom" ] ||
+              { [ "$_dd_psi" -ge 1 ] && [ "$_dd_available" -lt $((_dd_mem_total / 3)) ]; }; }
+        }
+        dd_client_can_pageout() {
+          [ "${DD_ZRAM_PRESSURE:-0}" = 1 ] || return 0  # pressure rules off: the timed page-out runs as in 0.5.5 (no swap guard)
+          dd_legacy_memory_read
+          dd_zram_usage "${_dd_pids[@]}" > /dev/null
+          [ "$_dd_mem_total" -gt 0 ] && [ "$_dd_swap_total" -gt 0 ] &&
+            [ $((_dd_swap_free - _dd_rss)) -ge "$_dd_swap_reserve" ]
+        }
+        dd_client_can_readback() {
+          [ "${DD_ZRAM_PRESSURE:-0}" = 1 ] || return 0  # pressure rules off: read back at game close as in 0.5.5
+          dd_legacy_memory_read
+          dd_zram_usage "${_dd_pids[@]}" > /dev/null
+          [ "$_dd_mem_total" -gt 0 ] && ! dd_memory_tight &&
+            [ "$_dd_available" -ge $((_dd_swap * 2)) ] &&
+            [ $((_dd_available - _dd_swap)) -ge "$_dd_headroom" ]
+        }
+        dd_client_pressure() {
+          [ "${DD_ZRAM_PRESSURE:-0}" = 1 ] || return 0  # low-memory client page-out (upstream 0.7.0 #2187) off unless DD_ZRAM_PRESSURE=1
+          [ "${DD_ZRAM_CLIENT:-1}" = 1 ] && [ "$_dd_game" = 1 ] &&
+            [ "${#_dd_pids[@]}" -gt 0 ] && dd_memory_tight || return 0
+          [ "$_dd_pressure_at" -lt 0 ] ||
+            [ $((SECONDS - _dd_pressure_at)) -ge "$_dd_pressure_backoff" ] || return 0
+          [ "$_dd_packed" -lt 0 ] || [ $((SECONDS - _dd_packed)) -ge 30 ] || return 0
+          _dd_pressure_at=$SECONDS
+          if ! dd_client_can_pageout; then
+            step "zRAM: pressure reclaim skipped, swap headroom too small ($((_dd_swap_free / 1024)) MB free)"
+            return 0
+          fi
+          [ "$_dd_rss" -ge $((128 * 1024)) ] || return 0
+          local _before=$_dd_rss
+          dd_zram_send 1 "memory pressure, compressing the client (available $((_dd_available / 1024)) MB, swap free $((_dd_swap_free / 1024)) MB)" client
+          _dd_packed=$SECONDS
+          [ "${_dd_pageout_complete:-0}" = 1 ] || return 0
+          dd_zram_usage "${_dd_pids[@]}" > /dev/null
+          if [ $((_before - _dd_rss)) -lt $((16 * 1024)) ]; then
+            _dd_pressure_backoff=$((_dd_pressure_backoff * 2 > 300 ? 300 : _dd_pressure_backoff * 2))
+          else
+            _dd_pressure_backoff=30
+          fi
+        }
+        dd_memory_critical() {
+          [ "$_dd_mem_total" -gt 0 ] && [ "$_dd_available" -ge 0 ] &&
+            { [ "$_dd_available" -lt "$_dd_tier_headroom" ] ||
+              { [ "$_dd_psi" -ge 1 ] && [ "$_dd_available" -lt $((_dd_tier_headroom * 3 / 2)) ]; }; }
+        }
+        dd_low_ram() {
+          [ "$_dd_mem_total" -gt 0 ] && [ "$_dd_mem_total" -le $((13 * 1024 * 1024)) ]
+        }
+        dd_session_pressure() {
+          [ "${DD_ZRAM_PRESSURE:-0}" = 1 ] || return 0  # low-RAM game page-out (upstream 0.7.0 #2187 + 0.7.1 #2312) off unless DD_ZRAM_PRESSURE=1
+          dd_legacy_memory_read
+          [ "$_dd_game" = 1 ] && dd_low_ram && dd_memory_critical || return 0
+          local _wait=$_dd_tier_backoff _before _pids _targets
+          [ "$_dd_available" -ge $((_dd_headroom / 2)) ] || [ "$_dd_tier_pushed" -lt 0 ] || _wait=30
+          [ "$_dd_tier_at" -lt 0 ] || [ $((SECONDS - _dd_tier_at)) -ge "$_wait" ] || return 0
+          if [ "$_dd_tier_at" -ge 0 ] && [ "$_dd_tier_pushed" -gt 0 ]; then
+            dd_tier_readback
+            if [ "$_dd_tier_back" -le $((_dd_tier_pushed / 2)) ]; then
+              _dd_tier_backoff=30
+            else
+              _dd_tier_backoff=$((_dd_tier_backoff * 2 > 300 ? 300 : _dd_tier_backoff * 2))
+              _dd_tier_at=$SECONDS _dd_tier_pushed=-1
+              step "zRAM: the game read back most of its last page-out, next try in ${_dd_tier_backoff} s"
+              return 0
+            fi
+          fi
+          _dd_tier_at=$SECONDS _dd_tier_pushed=0
+          dd_zram_pick game
+          dd_zram_usage "${_pids[@]}" > /dev/null
+          [ "$_dd_rss" -ge $((256 * 1024)) ] || return 0
+          if [ "$_dd_swap_total" -le 0 ] || [ $((_dd_swap_free - _dd_rss)) -lt "$_dd_swap_reserve" ]; then
+            step "zRAM: low-memory page-out skipped, swap headroom too small ($((_dd_swap_free / 1024)) MB free)"
+            return 0
+          fi
+          _targets=("${_pids[@]}") _before=$_dd_swap
+          dd_zram_send 1 "low memory (available $((_dd_available / 1024)) MB), compressing idle game memory" game
+          dd_zram_usage "${_targets[@]}" > /dev/null
+          _dd_tier_pushed=$((_dd_swap - _before))
+          dd_tier_note "${_targets[@]}"
+          if [ "${_dd_pageout_complete:-0}" = 1 ] && [ "${DD_ZRAM_CLIENT:-1}" = 1 ] && [ "${#_dd_pids[@]}" -gt 0 ]; then
+            _dd_pressure_at=$SECONDS _dd_packed=$SECONDS
+          fi
+        }
+        dd_proc_start() {
+          local _s=
+          _dd_start=
+          read -r _s 2>/dev/null < "/proc/$1/stat" || return 1
+          _s=${_s##*) }
+          set -- $_s
+          [ "$1" != Z ] && [ "$#" -ge 20 ] || return 1
+          _dd_start=${20}
+        }
+        dd_tier_note() {
+          local _p
+          _dd_tier_targets=() _dd_tier_swaps=() _dd_tier_starts=()
+          for _p in "$@"; do
+            dd_proc_start "$_p" || continue
+            dd_zram_usage "$_p" > /dev/null
+            _dd_tier_targets+=("$_p") _dd_tier_swaps+=("$_dd_swap") _dd_tier_starts+=("$_dd_start")
+          done
+        }
+        dd_tier_readback() {
+          local _i _back=0
+          for _i in "${!_dd_tier_targets[@]}"; do
+            dd_proc_start "${_dd_tier_targets[$_i]}" && [ "$_dd_start" = "${_dd_tier_starts[$_i]}" ] || continue
+            dd_zram_usage "${_dd_tier_targets[$_i]}" > /dev/null
+            [ "${_dd_tier_swaps[$_i]}" -le "$_dd_swap" ] || _back=$((_back + _dd_tier_swaps[_i] - _dd_swap))
+          done
+          _dd_tier_back=$_back
+        }
+        dd_watch_nap() {
+          local _i
+          if [ "$_dd_game" = 1 ] && dd_low_ram && [ "$_dd_available" -ge 0 ] && [ "$_dd_available" -lt $((_dd_tier_headroom * 2)) ]; then
+            for _i in 1 2 3 4 5; do
+              nap 1
+              dd_legacy_memory_read
+              dd_memory_critical && return 0
+            done
+          else
+            nap 5
+          fi
+          return 0
+        }
+        dd_zram_pick() {
+          if [ "$1" = game ]; then
+            dd_session_others
+            _pids=("${_dd_session[@]}")
+            [ "${DD_ZRAM_CLIENT:-1}" != 1 ] || _pids+=("${_dd_pids[@]}")
+          elif [ "$1" = session ]; then
+            dd_session_others
+            _pids=("${_dd_session[@]}")
+          else
+            _pids=("${_dd_pids[@]}")
+          fi
+        }
+        dd_zram_wait() {
+          local _p _left _start=$SECONDS
+          while [ $((SECONDS - _start)) -lt 12 ]; do
+            _left=0
+            for _p in "$@"; do
+              [ -s "/tmp/.dd-zram.ack.$_p" ] && continue
+              [ -d "/proc/$_p" ] || continue
+              [ $((SECONDS - _start)) -ge 2 ] && [ ! -e "/tmp/.dd-zram.ack.$_p" ] && continue
+              _left=1
+            done
+            [ "$_left" = 1 ] || break
+            nap 0.2
+          done
+          _dd_pageout_complete=1
+          for _p in "$@"; do
+            if [ -d "/proc/$_p" ] && [ ! -s "/tmp/.dd-zram.ack.$_p" ]; then _dd_pageout_complete=0; fi
+            rm -f "/tmp/.dd-zram.ack.$_p"
+          done
+        }
+        # Mode 2: one slice per SIGURG (libddsession zram.c), so the processes are signalled again every
+        # 0.2 s until each one's ack starts with 1 ("1 <slices> <ended for frames> <ms>"), for 120 s at most.
+        # The app's suspend writes "1" over the control file: then this stops and the suspend's pass runs.
+        dd_zram_gentle() {
+          local _p _left _start=$SECONDS _ack _c
+          _dd_gentle=
+          while [ $((SECONDS - _start)) -lt 120 ]; do
+            IFS= read -r -n 1 _c 2>/dev/null < /tmp/.dd-zram || _c=
+            [ "$_c" = 2 ] || break
+            _left=()
+            for _p in "$@"; do
+              [ -d "/proc/$_p" ] || continue
+              _ack=
+              IFS= read -r _ack 2>/dev/null < "/tmp/.dd-zram.ack.$_p" || :
+              [ "${_ack:0:1}" = 1 ] && continue
+              [ $((SECONDS - _start)) -ge 2 ] && [ ! -e "/tmp/.dd-zram.ack.$_p" ] && continue
+              _left+=("$_p")
+            done
+            [ "${#_left[@]}" -gt 0 ] || break
+            kill -URG "${_left[@]}" 2>/dev/null
+            nap 0.2
+          done
+          local _slices=0 _short=0 _ms=0 _a _b _c2 _d _open=0
+          for _p in "$@"; do
+            _ack=
+            IFS= read -r _ack 2>/dev/null < "/tmp/.dd-zram.ack.$_p" || :
+            [ -e "/tmp/.dd-zram.ack.$_p" ] && [ "${_ack:0:1}" != 1 ] && [ -d "/proc/$_p" ] && _open=$((_open + 1))
+            read -r _a _b _c2 _d <<< "$_ack"
+            case "$_b$_c2$_d" in ''|*[!0-9]*) continue ;; esac
+            _slices=$((_slices + _b)) _short=$((_short + _c2)) _ms=$((_ms + _d))
+          done
+          _dd_gentle="in $((SECONDS - _start)) s, $_slices slices ($_ms ms of work, $_short ended early for the game's frames)"
+          [ "$_open" = 0 ] || _dd_gentle="$_dd_gentle, $_open processes not finished (they go on at the next pass)"
+          for _p in "$@"; do rm -f "/tmp/.dd-zram.ack.$_p"; done
+        }
+        dd_zram_send() {
+          local _mode=$1 _what=$2 _which=$3 _pids _p
+          dd_zram_pick "$_which"
+          step "zRAM: $_what ($(dd_zram_usage "${_pids[@]}"))"
+          for _p in "${_pids[@]}"; do rm -f "/tmp/.dd-zram.ack.$_p"; done
+          _dd_gentle=
+          if [ "$_mode" = 2 ]; then
+            _dd_zram_pass=$((_dd_zram_pass + 1))
+            printf '2 pass=%s cpus=%s frames=%s' "$_dd_zram_pass" "$_dd_zram_cpus" "${DROIDDECK_HUD_FRAMES:-}" > /tmp/.dd-zram
+            dd_zram_gentle "${_pids[@]}"
+          else
+            printf '%s' "$_mode" > /tmp/.dd-zram
+            [ "${#_pids[@]}" = 0 ] || kill -URG "${_pids[@]}" 2>/dev/null
+            if [ "$_mode" = 1 ]; then dd_zram_wait "${_pids[@]}"; else nap 5; fi
+          fi
+          dd_zram_scan
+          dd_zram_pick "$_which"
+          step "zRAM: done ($(dd_zram_usage "${_pids[@]}")${_dd_gentle:+; $_dd_gentle})"
+        }
+        # While a game runs the client's page-outs are the gentle ones. Not the rest of the session's (the
+        # RAM cap's second step): those are the game's own processes, where slices every 0.2 s would stall
+        # a game thread again and again; that one stays a single pass.
+        # DD_ZRAM_GENTLE=0 (droiddeck-env) brings back the single pass, for A/Bs.
+        dd_zram_out() {
+          if [ "$_dd_game" = 1 ] && [ "${DD_ZRAM_GENTLE:-1}" != 0 ]; then echo 2; else echo 1; fi
+        }
+        # "bridge": the Mali bridge's server counts too (the client is compressed for it); without it
+        # only the guest's processes count, so the game's own memory is not paged out for the server's.
+        dd_over_cap() {
+          [ "$_dd_ram_cap" -gt 0 ] || return 1
+          _dd_measured=$SECONDS
+          dd_session_others
+          if [ "${1:-}" = bridge ]; then
+            dd_zram_usage "${_dd_pids[@]}" "${_dd_session[@]}" "${_dd_server[@]}" > /dev/null
+          else
+            dd_zram_usage "${_dd_pids[@]}" "${_dd_session[@]}" > /dev/null
+          fi
+          [ "$_dd_rss" -gt "$_dd_ram_cap" ]
+        }
+        dd_server_note() {
+          [ "${#_dd_server[@]}" -gt 0 ] || return 0
+          dd_zram_usage "${_dd_server[@]}" > /dev/null
+          step "RAM cap: the Mali bridge's server holds $((_dd_rss / 1024)) MB resident, counted with the session"
+        }
+        dd_cap_due() {
+          [ "$_dd_ram_cap" -gt 0 ] && { [ "$_dd_measured" -lt 0 ] || [ $((SECONDS - _dd_measured)) -ge 30 ]; }
+        }
+        _dd_since=-1 _dd_since_apps= _dd_packed=-1 _dd_measured=-1 _dd_unpack=0 _dd_capped=-1 _dd_backoff=30
+        declare -A _dd_preloaded=()  # upstream's dd_session_others remembers session processes here
+        _dd_pressure_at=-1 _dd_pressure_backoff=30 _dd_tier_at=-1 _dd_tier_backoff=30 _dd_tier_pushed=0 _dd_tier_back=0 _dd_tier_targets=() _dd_tier_swaps=() _dd_tier_starts=()
+        while kill -0 $$ 2>/dev/null; do
+          dd_zram_scan
+          dd_legacy_memory_read
+          if dd_cap_due; then
+            if dd_over_cap bridge; then
+              dd_server_note
+              # A cap below the game's working set cannot be met; paging out again every 30 s only churns.
+              if [ "$_dd_capped" -lt 0 ] || [ $((SECONDS - _dd_capped)) -ge "$_dd_backoff" ]; then
+                dd_zram_usage "${_dd_pids[@]}" > /dev/null
+                if [ "$_dd_rss" -ge $((512 * 1024)) ]; then
+                  dd_zram_send "$(dd_zram_out)" "over the ${DD_RAM_CAP_MB} MB RAM cap, compressing the client" client
+                  [ "$_dd_game" = 1 ] && _dd_packed=$SECONDS
+                else
+                  step "RAM cap: over, client already small ($((_dd_rss / 1024)) MB resident), skipping it"
+                fi
+                dd_over_cap && dd_zram_send 1 "still over the RAM cap, compressing the rest of the session" session
+                if dd_over_cap bridge; then
+                  _dd_backoff=$((_dd_backoff * 2 > 600 ? 600 : _dd_backoff * 2))
+                  step "RAM cap: still over after paging out, next try in ${_dd_backoff} s"
+                else
+                  _dd_backoff=30
+                fi
+                _dd_capped=$SECONDS
+              fi
+            else
+              _dd_backoff=30
+            fi
+          fi
+          dd_session_pressure
+          dd_client_pressure
+          if [ "$_dd_game" = 1 ] && dd_game_focused; then
+            if [ "$_dd_since" -lt 0 ] || [ "$_dd_since_apps" != "$_dd_apps" ]; then
+              _dd_since=$SECONDS _dd_since_apps=$_dd_apps
+            fi
+            if [ "${DD_ZRAM_CLIENT:-1}" = 1 ] && [ $((SECONDS - _dd_since)) -ge 20 ] && [ "${#_dd_pids[@]}" -gt 0 ] &&
+               { [ "$_dd_packed" -lt 0 ] || [ $((SECONDS - _dd_packed)) -ge 300 ]; } && dd_client_can_pageout; then
+              dd_zram_send "$(dd_zram_out)" "compressing the client" client
+              _dd_packed=$SECONDS
+            fi
+          elif [ "$_dd_game" != 1 ]; then
+            if [ "$_dd_packed" -ge 0 ]; then
+              # Read back at once when under the cap (the bridge's server counted) and memory allows it; else later (below).
+              if ! dd_over_cap bridge && dd_client_can_readback; then
+                dd_zram_send 0 "game closed, reading the client back" client; _dd_unpack=0
+              else
+                _dd_unpack=1
+              fi
+            fi
+            _dd_since=-1 _dd_packed=-1 _dd_tier_at=-1 _dd_tier_backoff=30 _dd_tier_pushed=0 _dd_tier_targets=() _dd_tier_swaps=() _dd_tier_starts=()
+          else
+            _dd_since=-1
+          fi
+          if [ "$_dd_unpack" = 1 ] && [ "$_dd_game" = 0 ] && ! dd_over_cap bridge && dd_client_can_readback; then
+            dd_zram_send 0 "memory recovered, reading the client back" client
+            _dd_unpack=0
+          fi
+          dd_watch_nap
+        done
+        fi
       ) &
     fi
     if [ "${DD_LAUNCHER_CORES:-1}" != 0 ] && [ -n "${DD_LAUNCH_DIR:-}" ] && [ -z "${DD_DESKTOP:-}" ] \
        && [ "${DD_STEAM_UI:-}" != desktop ] && [ -x /usr/local/bin/droiddeck-launcher-cores ]; then
       /usr/local/bin/droiddeck-launcher-cores "$DD_LAUNCH_DIR/agent/focus.json" 2>&1 &
+    fi
+    # Steam, its web helper, gamescope, Xwayland and PipeWire on the small cores while a game has focus,
+    # where the chip has small cores (droiddeck-cpu-placement); the player's client cores win.
+    if [ -n "${DD_LAUNCH_DIR:-}" ] && [ -z "${DD_DESKTOP:-}" ] && [ "${DD_STEAM_UI:-}" != desktop ] \
+       && [ -z "${DD_CLIENT_CPUS:-}" ] && [ -x /usr/local/bin/droiddeck-cpu-placement ]; then
+      /usr/local/bin/droiddeck-cpu-placement hold "$DD_LAUNCH_DIR/agent/focus.json" 2>&1 &
     fi
     if [ "${DD_PACE_CORES:-1}" != 0 ] && [ -n "${DROIDDECK_HUD_FRAMES:-}" ] && [ -z "${DD_DESKTOP:-}" ] \
        && [ -x /usr/local/bin/droiddeck-pace-cores ]; then
@@ -1173,6 +1901,8 @@ case $mode in
     fi
     DROIDDECK_SEED_LATER=1 droiddeck-seed-redists "$steam_root" || true
     fi
+    # FOZPRUNE: under 4 GB free only, Steam's old per-launch shader recordings (it keeps every one; never replays them)
+    droiddeck-steam-shaders --prune-runs "$XDG_DATA_HOME/Steam" "${DD_X64_HOME:-$HOME/.droiddeck-x64}/.local/share/Steam" || true
     if [ -n "${DD_SHADER_PRECACHE:-}" ]; then
       droiddeck-steam-shaders "$DD_SHADER_PRECACHE" "$XDG_DATA_HOME/Steam" \
         "${DD_X64_HOME:-$HOME/.droiddeck-x64}/.local/share/Steam" &&
@@ -1265,7 +1995,7 @@ case $mode in
           && echo "== scaling: applied the client's saved scaling filter $filter"
         return 0
       }
-      tmode= app= prev=
+      tmode= app= prev= composited=1
       while read -r line; do
         case $line in
           STEAM_TOUCH_CLICK_MODE*)
@@ -1281,6 +2011,14 @@ case $mode in
               echo "== focused app: $app (touch mode ${tmode:-unset}) at $(date +%T)"
               if [ -n "${DD_LAUNCH_DIR:-}" ]; then
                 printf '%s\n' "$app" > "$DD_LAUNCH_DIR/steam-focused-app.tmp" && mv -f "$DD_LAUNCH_DIR/steam-focused-app.tmp" "$DD_LAUNCH_DIR/steam-focused-app"
+              fi
+              if [ "${DD_BRIDGE_COMPOSITE:-}" = ui ]; then
+                want=$(dd_bridge_composite_for "$app")
+                if [ "$want" != "$composited" ] && dd_xprop_set_all GAMESCOPE_COMPOSITE_FORCE "$want"; then
+                  composited=$want
+                  [ "$want" = 1 ] && echo "== gamescope: composites every frame again (Steam's menus in front)" \
+                    || echo "== gamescope: no longer composites every frame (app $app in front)"
+                fi
               fi
             fi
             case $pv in ''|0|769|*[!0-9]*) ;; *) restore_steam_scaling ;; esac
@@ -1536,11 +2274,37 @@ case $mode in
       elif [ "${_dd_cef[0]}" = -cef-force-gpu ]; then
         # With Steam's own web helper layout the Deck UI's footer and overlays flicker on the bridge
         # (Mali-G78 MP14). ANGLE on Vulkan without Chromium's Vulkan compositing draws them steadily.
-        : "${DD_VKBRIDGE_CEF_ANGLE=vulkan}" "${DD_VKBRIDGE_CEF_VULKAN=0}"
+        # MaliBridge: upstream #2506's layout change is held back until measured on our line:
+        # DD_UPSTREAM_CEF_ANGLE=1 (droiddeck-env) turns it on; without it the web helper keeps Steam's own layout as before.
+        if [ "${DD_UPSTREAM_CEF_ANGLE:-0}" = 1 ]; then
+          : "${DD_VKBRIDGE_CEF_ANGLE=vulkan}" "${DD_VKBRIDGE_CEF_VULKAN=0}"
+          echo "== steam: web helper ANGLE on Vulkan without Chromium's Vulkan compositing (DD_UPSTREAM_CEF_ANGLE=1)"
+        else
+          echo "== steam: web helper keeps Steam's own layout (upstream's ANGLE layout off; DD_UPSTREAM_CEF_ANGLE=1 turns it on)"
+        fi
         _dd_cef=(-cef-force-gpu -cef-use-gl=angle -cef-use-angle="${DD_VKBRIDGE_CEF_ANGLE:-vulkan}")
       fi
-      [ "${DD_VKBRIDGE_CEF_LOG:-0}" = 1 ] && _dd_cef+=(-cef-enable-logging=stderr -cef-v=1)
+      if [ "${DD_VKBRIDGE_CEF_LOG:-0}" = 1 ]; then
+        _dd_cef+=(-cef-enable-logging=stderr -cef-v=1)
+      elif [ "${_dd_cef[0]}" = -cef-force-gpu ] && [ -z "${DD_VKBRIDGE_CEF_GPU:-}" ] &&
+          [ "$(dd_cef_gpu_choice "$steam_root")" = soft ]; then
+        _dd_cef=(-cef-disable-gpu -cef-disable-gpu-compositing)
+        echo "== steam: browser UI in software (its GPU process failed in the last two sessions; the GPU is tried again later)"
+      elif [ "${_dd_cef[0]}" = -cef-force-gpu ] && dd_cef_gpu_failed_last "$steam_root"; then
+        _dd_cef+=(-cef-enable-logging=stderr)
+        echo "== steam: the browser's GPU process failed last session (Steam turned its GPU off); Chromium's log goes to session.log"
+      fi
       [ -n "${DD_VKBRIDGE_CEF_EXTRA:-}" ] && read -r -a _dd_cef_extra <<<"$DD_VKBRIDGE_CEF_EXTRA" && _dd_cef+=("${_dd_cef_extra[@]}")
+      if [ "${DD_VKBRIDGE_CEF_TRIAL:-0}" = 1 ] && [ -n "${DD_LAUNCH_DIR:-}" ]; then
+        if [ "${_dd_cef[0]}" = -cef-force-gpu ]; then
+          echo gpu >>"$DD_LAUNCH_DIR/menus-trial"
+          dd_cef_trial=1
+          echo "== steam: Steam menus: trying the GPU on this phone's driver once (a crash or a blank picture moves them to software)"
+        else
+          echo "skipped software" >>"$DD_LAUNCH_DIR/menus-trial"
+          echo "== steam: Steam menus trial not run this session: the menus are in software for the reason above"
+        fi
+      fi
       DD_WEBHELPER_ARGS=$(dd_webhelper_layout)
       export DD_WEBHELPER_ARGS
       echo "== steam: web helper process layout: $DD_WEBHELPER_ARGS (Mali bridge)"
@@ -1619,6 +2383,16 @@ case $mode in
           return
         fi
       fi
+      # Steam's UI must be ready to receive the launch (a URL sent while it is still loading leaves Steam waiting on a notice
+      # the UI never shows: seen on a G720 tablet 11-28). Bounded: up to 30 s, then launch anyway.
+      tries=0
+      # DD_STEAM_NOTICE_FIX=0 (droiddeck-env) = no wait (the URL goes at once, as in the RC)
+      [ "${DD_STEAM_NOTICE_FIX:-1}" = 0 ] && tries=15
+      until [ "$tries" -ge 15 ] || timeout 4 /usr/local/bin/droiddeck-agent --steam-ready >/dev/null 2>&1; do
+        nap 2
+        tries=$((tries + 1))
+      done
+      [ "$tries" -gt 0 ] && [ "${DD_STEAM_NOTICE_FIX:-1}" != 0 ] && echo "== steam: waited about $((tries * 2)) s for Steam's interface before launching $1"
       "${steam_client[@]:-$steam_root/steamrtarm64/steam}" "steam://rungameid/$1" >/dev/null 2>&1
       [ "$state" -eq 3 ] && return
       for tries in 1 2 3 4 5 6 7 8; do
@@ -1759,6 +2533,8 @@ case $mode in
             rm -f "$DD_LAUNCH_DIR/steam-stop"
             : > "$HOME/.dd-stop-requested"
             echo "== steam: the app asked for a clean exit"
+            # STEAMWAIT: Steam's crawl/upload/replay of the closed game's shaders, bounded (DD_STEAM_SHADER_WAIT s, 0 = off)
+            droiddeck-steam-shaders --wait-pending "$XDG_DATA_HOME/Steam" "${DD_X64_HOME:-$HOME/.droiddeck-x64}/.local/share/Steam" || true
             "${steam_client[@]}" -shutdown >/dev/null 2>&1 || true
             exit 0
           fi
@@ -1870,35 +2646,9 @@ case $mode in
       done
     ) &
     stop_watcher=$!
-    if [ "${DD_VENUS:-0}" = 1 ] && [ -x /usr/local/bin/droiddeck-glprobe ] && [ "${GALLIUM_DRIVER:-}" = zink ]; then
-      LIBGL_DEBUG=verbose MESA_LOG_LEVEL=debug timeout 20 /usr/local/bin/droiddeck-glprobe 2>&1 | grep -v drirc | head -60 | sed 's/^/== glprobe: /'
-      if [ "${PIPESTATUS[0]}" = 1 ]; then
-        VK_LOADER_DEBUG=error,warn timeout 20 /usr/local/bin/droiddeck-glprobe 2>&1 | grep -v drirc | head -40 | sed 's/^/== glprobe (loader): /'
-        DROIDDECK_MALI_COMPAT_TRACE=1 MESA_DEBUG=1 MESA_LOG_LEVEL=debug LIBGL_DEBUG=verbose ZINK_DEBUG=mem VN_DEBUG=init,result,log_ctx_info \
-          timeout 30 /usr/local/bin/droiddeck-glprobe > "${DD_DEBUG_DIR:-/tmp}/glprobe-trace.txt" 2>&1
-        grep -v drirc "${DD_DEBUG_DIR:-/tmp}/glprobe-trace.txt" | head -120 | sed 's/^/== glprobe (trace): /'
-        echo "== glprobe (trace): last pre-device query before Zink gave up: $(grep 'droiddeck-mali-compat: trace:' "${DD_DEBUG_DIR:-/tmp}/glprobe-trace.txt" | grep -v 'trace:   extensions:' | tail -1)"
-        command -v vulkaninfo >/dev/null 2>&1 && DROIDDECK_MALI_COMPAT_TRACE=1 timeout 20 vulkaninfo --summary 2>&1 | head -40 | sed 's/^/== glprobe (vulkaninfo): /'
-        dd_gl_ok=
-        for dd_variant in "ZINK_DEBUG=" "ZINK_DEBUG= ZINK_DESCRIPTORS=auto" "ZINK_DEBUG= LIBGL_KOPPER_DISABLE=true" "ZINK_DEBUG= DROIDDECK_MALI_COMPAT=0"; do
-          if env $dd_variant timeout 20 /usr/local/bin/droiddeck-glprobe 2>&1 | grep -v drirc | head -20 | sed "s/^/== glprobe ($dd_variant): /"; [ "${PIPESTATUS[0]}" = 0 ]; then
-            dd_gl_ok=$dd_variant
-            break
-          fi
-        done
-        if [ -n "$dd_gl_ok" ] && [ "$dd_gl_ok" != "ZINK_DEBUG= DROIDDECK_MALI_COMPAT=0" ]; then
-          for dd_kv in $dd_gl_ok; do
-            case $dd_kv in *=) unset "${dd_kv%=}" ;; *) export "$dd_kv" ;; esac
-          done
-          echo "== venus: GL through Zink starts with: $dd_gl_ok (the Steam client gets that)"
-        else
-          [ -n "$dd_gl_ok" ] && echo "== venus: Zink starts only without the Mali compatibility layer (then without nullDescriptor); not used"
-          export GALLIUM_DRIVER=llvmpipe LIBGL_ALWAYS_SOFTWARE=1
-          unset MESA_LOADER_DRIVER_OVERRIDE LIBGL_KOPPER_DRI2
-          echo "== venus: GL through Zink did not start (see glprobe above); the Steam client's GL uses llvmpipe (software)"
-        fi
-        unset dd_gl_ok dd_variant dd_kv
-      fi
+    if [ "${dd_cef_trial:-0}" = 1 ]; then
+      dd_cef_trial_watch "$steam_root" &
+      cef_trial_watcher=$!
     fi
     rm -f "$HOME/.dd-restart-game" "$HOME/.dd-restarted-for"
     while :; do
@@ -1918,6 +2668,7 @@ case $mode in
           droiddeck-steam-language "$HOME" "$DD_STEAM_LANGUAGE" || true
         fi
       fi
+      dd_steam_stream_update
       step "starting the Steam client${DD_STEAM_UI:+ ($DD_STEAM_UI UI)}"
       desktop_ui_pid=
       if [ "${DD_STEAM_UI:-}" = desktop ]; then
@@ -1936,6 +2687,7 @@ case $mode in
         wait "$desktop_ui_pid" 2>/dev/null || true
       fi
       echo "== steam exited rc=$rc"
+      steam_exit_note "$rc"
       if [ "${DROIDDECK_ENHANCED_DIAGNOSTICS:-0}" = 1 ]; then
         printf 'DROIDDECK_DIAGNOSTICS event=steam_exit shell_status=%s elapsed_seconds=%s\n' "$rc" "$steam_ran"
       fi
@@ -1964,6 +2716,16 @@ case $mode in
         echo "== steam: Shut Down from the power menu; ending the session"
         rc=0
         break
+      fi
+      if [ -n "${DD_LAUNCH_DIR:-}" ] && [ -f "$DD_LAUNCH_DIR/menus-software-now" ] && [ "${_dd_cef[0]}" = -cef-force-gpu ]; then
+        _dd_cef=(-cef-disable-gpu -cef-disable-gpu-compositing)
+        echo "== steam: browser UI in software from here on (the GPU menus trial drew nothing)"
+        if [ -f "$DD_LAUNCH_DIR/menus-restarting" ]; then
+          rm -f "$DD_LAUNCH_DIR/menus-restarting"
+          echo "== steam: starting the client again with the menus in software"
+          set --
+          continue
+        fi
       fi
       if [ -e "$STEAMOS_STEAM_REBOOT_SENTINEL" ]; then
         rm -f "$STEAMOS_STEAM_REBOOT_SENTINEL"
@@ -2015,6 +2777,10 @@ case $mode in
     if [ -n "${games_watcher:-}" ]; then
       kill "$games_watcher" 2>/dev/null || true
       wait "$games_watcher" 2>/dev/null || true
+    fi
+    if [ -n "${cef_trial_watcher:-}" ]; then
+      kill "$cef_trial_watcher" 2>/dev/null || true
+      wait "$cef_trial_watcher" 2>/dev/null || true
     fi
     if [ -n "${DD_DESKTOP:-}" ]; then
       if [ -n "${decky_supervisor:-}" ]; then

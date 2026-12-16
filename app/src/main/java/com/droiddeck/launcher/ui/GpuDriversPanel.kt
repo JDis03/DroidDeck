@@ -108,6 +108,8 @@ class GpuDriversState(
     val gpuFamily: String = "",
     val soc: String = "",
     val supportText: String = "",
+    /** The Mali bridge is on: games use the phone's own driver, these (Adreno) drivers are not used. */
+    val bridge: Boolean = false,
     val supported: Boolean = true,
     val unsupported: Boolean = false,
     val auto: Boolean = true,

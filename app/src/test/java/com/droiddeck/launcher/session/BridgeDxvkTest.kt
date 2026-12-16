@@ -215,17 +215,57 @@ class BridgeDxvkTest {
         assertFalse(ComponentsManager.autoDxvkUndoWanted(true, false, g710, rule))
     }
 
+    private val xclipse = AppVulkan(1, 3, shaderInt64 = true, maxPushConstants = 128, source = "bridge")
+    private val within = "dxvk-2.5.0-linux.wcp"
+
+    @Test fun aHandPickWithinTheCeilingSurvivesAProtonUpdate() {
+        proton("proton-exp", "experimental-12")
+        writePackage(within, "DXVK 2.5.0")
+        writePackage(mid, "DXVK 2.6.2")
+        writeState("proton-exp", JSONObject().put("file", within).put("protonVersion", "experimental-11"))
+        val plain = mutableListOf<String>()
+        run(xclipse, apply = { id, file -> plain += "$id $file"; "kept" })
+        assertEquals(listOf("proton-exp $within"), plain)
+        assertTrue(ReplacedNotice.standing(ReplacedNotice.load(context), "proton:proton-exp").isEmpty())
+    }
+
+    @Test fun aPickAboveTheCeilingSurvivesAProtonUpdateWithAWarning() {
+        // above the ceiling is warned about, not replaced
+        proton("proton-exp", "experimental-12")
+        writePackage("dxvk-3.1-linux.wcp", "DXVK 3.1")
+        writePackage(mid, "DXVK 2.6.2")
+        writeState("proton-exp", JSONObject().put("file", "dxvk-3.1-linux.wcp").put("protonVersion", "experimental-11"))
+        val plain = mutableListOf<String>()
+        run(xclipse, apply = { id, file -> plain += "$id $file"; "kept" })
+        assertEquals(listOf("proton-exp dxvk-3.1-linux.wcp"), plain)
+        val note = ReplacedNotice.standing(ReplacedNotice.load(context), "proton:proton-exp").single()
+        assertEquals(Triple("dxvk-3.1-linux", "dxvk-3.1-linux", "gpu_ceiling_warn"), Triple(note.pick, note.to, note.reason))
+    }
+
+    @Test fun aHandPickWhosePackageIsGoneIsReplacedAndNoticed() {
+        proton("proton-exp", "experimental-12")
+        writePackage(mid, "DXVK 2.6.2")
+        writeState("proton-exp", JSONObject().put("file", within).put("protonVersion", "experimental-11"))
+        val auto = mutableListOf<String>()
+        run(xclipse, applyAuto = { id, file -> auto += "$id $file"; "swapped" })
+        assertEquals(listOf("proton-exp $mid"), auto)
+        assertEquals("not_installed", ReplacedNotice.standing(ReplacedNotice.load(context), "proton:proton-exp").single().reason)
+    }
+
     private fun run(
         vk: AppVulkan?,
         bridge: Boolean = true,
         keep: Boolean = false,
+        apply: (String, String) -> String = { id, file -> error("non-automatic apply $id $file") },
         applyAuto: (String, String) -> String = { id, file -> error("apply $id $file") },
         undoAuto: (String, String) -> String = { id, comp -> error("undo $id $comp") },
     ) = ComponentsManager.ensureForcedPackages(
         context, mali,
-        lookup = { file, release -> ComponentsManager.CatalogItem(file, "dxvk", release, "https://example.invalid/$file", 4, "sha256:" + "ab".repeat(32)) },
+        // The listing carries the build MaliBridge pinned (CatalogPinGoldenTest covers one that moved).
+        lookup = { file, release -> ComponentsManager.CatalogItem(file, "dxvk", release, "https://example.invalid/$file", 4,
+            "sha256:" + (com.droiddeck.launcher.core.CatalogPins.nightlySha256(release, file) ?: "ab".repeat(32))) },
         fetch = {},
-        apply = { id, file -> error("non-automatic apply $id $file") },
+        apply = apply,
         vulkan = vk, bridgeSession = bridge, applyAuto = applyAuto, undoAuto = undoAuto, keepProtonDxvk = keep,
     )
 

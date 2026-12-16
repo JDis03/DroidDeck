@@ -1,5 +1,8 @@
 package com.droiddeck.launcher.stores
 
+import com.droiddeck.launcher.files.guestDeleteRecursively
+import com.droiddeck.launcher.files.guestFiles
+import com.droiddeck.launcher.files.guestWalk
 import android.content.Context
 import android.content.SharedPreferences
 import android.util.Log
@@ -264,7 +267,7 @@ object CloudSaves {
         var moved = 0
         var cleaned = 0
         var failed = 0
-        for (src in nested.walkTopDown().filter { it.isFile }.toList()) {
+        for (src in nested.guestWalk().filter { it.isFile }.toList()) {
             if (runCatching { java.nio.file.Files.isSymbolicLink(src.toPath()) }.getOrDefault(true)) continue
             val srcCanon = runCatching { src.canonicalFile }.getOrNull() ?: continue
             if (!srcCanon.path.startsWith(root.path + File.separator)) continue
@@ -302,7 +305,9 @@ object CloudSaves {
             next[rel] = entry
             next.remove(key)
         }
-        if (nested.walkTopDown().none { it.isFile }) nested.deleteRecursively()
+        // an entry whose name is not text is never seen by the walk: it keeps the folder (so it is never deleted unseen)
+        var unnamed = false
+        if (com.droiddeck.launcher.files.GuestFiles.walk(nested, onUnnamed = { unnamed = true }).none { it.isFile } && !unnamed) nested.guestDeleteRecursively()
         return Migration(next, moved, cleaned, failed)
     }
 
@@ -413,7 +418,7 @@ object CloudSaves {
         val root = runCatching { dir.toPath().toRealPath() }.getOrNull() ?: return emptyMap()
         val found = LinkedHashMap<String, File>()
         fun walk(d: File, prefix: String, ancestry: Set<java.nio.file.Path>) {
-            for (child in d.listFiles().orEmpty()) {
+            for (child in d.guestFiles().orEmpty()) {
                 val real = runCatching { child.toPath().toRealPath() }.getOrNull() ?: continue
                 if (!real.startsWith(root)) continue
                 val name = prefix + child.name
@@ -650,7 +655,7 @@ object CloudSaves {
             check(staging.renameTo(File(root, "local-$stamp")))
         }.isSuccess
         if (!copied) {
-            staging.deleteRecursively()
+            staging.guestDeleteRecursively()
             return false
         }
         prune(root, "local")
@@ -658,6 +663,6 @@ object CloudSaves {
     }
 
     private fun prune(root: File, kind: String) {
-        root.listFiles { f -> f.name.startsWith("$kind-") }?.sortedByDescending { it.name }?.drop(BACKUPS)?.forEach { it.deleteRecursively() }
+        root.guestFiles { f -> f.name.startsWith("$kind-") }?.sortedByDescending { it.name }?.drop(BACKUPS)?.forEach { it.guestDeleteRecursively() }
     }
 }

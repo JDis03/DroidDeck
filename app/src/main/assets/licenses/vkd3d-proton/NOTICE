@@ -1,0 +1,20 @@
+NOTICE: vkd3d-proton shipped with MaliBridge
+
+MaliBridge includes a modified build of vkd3d-proton (Direct3D 12 to Vulkan): the two ARM64X libraries
+d3d12core.dll and d3d12.dll in assets/mbhc/30b0eb9. It is built from upstream vkd3d-proton commit 30b0eb9b
+(https://github.com/HansKristian-Work/vkd3d-proton) with MaliBridge's changes on top, and dxil-spirv
+(https://github.com/HansKristian-Work/dxil-spirv) with MaliBridge's changes on top.
+
+vkd3d-proton is Copyright 2016-2024 the vkd3d-proton project authors (see AUTHORS) and is licensed under the
+GNU Lesser General Public License, version 2.1 or later (COPYING, LICENSE in this folder).
+dxil-spirv is Copyright (c) 2019-2022 Hans-Kristian Arntzen for Valve Corporation, MIT licence, and includes
+code under the licences in ../dxil-spirv (MIT, BSD 3-clause, Khronos).
+
+Where it is used: for the 64-bit games MaliBridge lists for it on DroidDeck-Proton (Elden Ring; Lies of P;
+Resident Evil Village on phones under 14 GB of RAM), copied into that Proton at the game's start, and for any game or Proton where
+you pick it yourself in Components (shown there as "VKD3D-Proton (MaliBridge build: ...)"). Every other game keeps the
+vkd3d-proton of the Proton you chose. A vkd3d-proton you pick in Components always wins over this one, and
+DD_MB_HEAP_CLAMP=0 in droiddeck-env turns the listed games' use off.
+
+Source: the complete source of this build (vkd3d-proton and dxil-spirv, with MaliBridge's changes and the
+build recipe) is published with each MaliBridge release that ships it. You may also ask us for it.

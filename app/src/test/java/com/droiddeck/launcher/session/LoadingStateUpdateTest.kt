@@ -79,7 +79,8 @@ class LoadingStateUpdateTest {
     @Test fun bootstrapperProgressWithThousandsSeparatorsIsRead() {
         val state = read("[2026-11-15 11:58:51] Downloading update (184,557 of 573,070 KB)...")
         assertEquals(32, state.percent)
-        assertEquals("Downloading the Steam client update · 32%", state.step)
+        // MaliBridge: the client's own update reads in megabytes when its line carries them
+        assertEquals("Downloading the Steam client · 184 / 573 MB", state.step)
     }
 
     @Test fun translatedBootstrapperProgressUsesItsPercentLine() {
@@ -112,13 +113,15 @@ class LoadingStateUpdateTest {
         assertApplying(read("Extracting package...", "[2026-11-15 11:58:52] Set percent complete: 100"))
     }
 
-    @Test fun anUnknownPercentEndsAnEarlierPercent() {
+    // MaliBridge: an unknown percentage ("-1") keeps the last one while the update unpacks (LoadingState.scan); upstream #2651
+    // ends it there. MaliBridge's reading is kept (its Chinese-Steam fix); the applying line still takes over (test below).
+    @Test fun anUnknownPercentKeepsAnEarlierPercent() {
         val state = read(
             "[2026-11-15 11:58:51] Set percent complete: 40",
             "[2026-11-15 11:58:52] Set percent complete: -1",
         )
-        assertEquals("starting the Steam client", state.step)
-        assertEquals(-1, state.percent)
+        assertEquals("Downloading the Steam client update · 40%", state.step)
+        assertEquals(40, state.percent)
     }
 
     @Test fun aPercentLineCountsAgainAfterANewStep() {

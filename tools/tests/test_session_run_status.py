@@ -48,7 +48,10 @@ class RunStatusTest(unittest.TestCase):
         env = dict(os.environ, DD_LAUNCH_DIR=str(self.dir))
         ready = self.dir / "ready"
         proc = subprocess.Popen(["bash", "-c", run_program_function() + "run_program " + program],
-                                env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                                env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                # a test run started in the background (nohup, `&`) has SIGINT ignored, and bash
+                                # cannot restore a signal that was ignored when it started
+                                preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
         self.addCleanup(proc.kill)
         deadline = time.monotonic() + 10
         while not ready.exists() and time.monotonic() < deadline:

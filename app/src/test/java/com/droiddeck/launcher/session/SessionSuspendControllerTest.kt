@@ -281,6 +281,24 @@ class SessionSuspendControllerTest {
         assertEquals(listOf(ROOT, helper.pid, GAME), fixture.signals.drop(before).take(3).map { it.pid })
     }
 
+    @Test fun anOutsideHelperStopsAfterTheGuestAndContinuesBeforeIt() {
+        val fixture = fixture(17)
+        val server = Group(800, 9000, 0, mutableListOf(Task(800, 8000, 'S')))
+        fixture.groups += server
+        fixture.helpers += server.pid
+        fixture.sync()
+        fixture.controller.freeze { assertTrue(it) }
+        val stops = fixture.signals.filter { it.signal == STOP }
+        val serverStop = stops.indexOfFirst { it.pid == server.pid }
+        assertTrue(stops.indexOfFirst { it.pid == ROOT } < serverStop)
+        assertTrue(stops.indexOfFirst { it.pid == GAME } < serverStop)
+        assertEquals('t', server.threads.first().state)
+        val before = fixture.signals.size
+        fixture.controller.resume { assertTrue(it) }
+        assertEquals(listOf(server.pid, ROOT, GAME), fixture.signals.drop(before).take(3).map { it.pid })
+        assertEquals('S', server.threads.first().state)
+    }
+
     @Test fun retainedHelperDoesNotAdoptAReusedPidOnRefreeze() {
         val fixture = fixture(17)
         val helper = Group(700, 9000, 0, mutableListOf(Task(700, 7000, 'S')))

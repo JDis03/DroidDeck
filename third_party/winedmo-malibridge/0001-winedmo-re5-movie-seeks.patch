@@ -1,0 +1,128 @@
+--- a/dlls/winedmo/wm_reader.c
++++ b/dlls/winedmo/wm_reader.c
+@@ -107,6 +107,7 @@
+     HANDLE demux_thread;
+     bool demux_shutdown;
+     bool read_flushing;
++    DWORD seek_thread;        /* thread running reinit_stream's demuxer seek; its reads must see data */
+     unsigned int read_flush_generation;
+     bool flushing;
+     CRITICAL_SECTION demuxer_cs;  /* serialises winedmo_demuxer_read vs winedmo_demuxer_seek */
+@@ -956,7 +957,11 @@
+     ULONG ret_size = 0;
+     HRESULT hr;
+ 
+-    if (reader->read_flushing || reader->demux_shutdown)
++    /* read_flushing makes an in-flight demux-thread read end early so reinit_stream can take
++     * demuxer_cs. The seek that reinit_stream then runs under demuxer_cs reads through this same
++     * callback (FFmpeg's ASF seek reads the index and packet timestamps); those reads must get data,
++     * or every seek to a non-zero time fails with AVERROR(EPERM) and leaves the parser mid-packet. */
++    if (reader->demux_shutdown || (reader->read_flushing && reader->seek_thread != GetCurrentThreadId()))
+     {
+         *size = 0;
+         return STATUS_SUCCESS;
+@@ -995,6 +1000,16 @@
+     return STATUS_SUCCESS;
+ }
+ 
++/* SetRange seeks the demuxer BACKWARD to the key frame at or before start_time, so decoding starts up
++ * to a few seconds early. Those decoded samples end before the range and are not delivered, the
++ * way native does: Resident Evil 5 compares the first sample after SetRange with its own clock and
++ * seeks again when it is behind, forever, if it gets the key frame 1.7 s early. */
++static bool wm_stream_sample_before_range(const struct wm_reader *reader, INT64 pts, INT64 duration)
++{
++    if (!reader->start_time || pts == INT64_MIN) return false;
++    return pts + (duration > 0 ? duration : 0) <= (INT64)reader->start_time;
++}
++
+ /* ========================================================================
+  * Demux thread
+  * ======================================================================== */
+@@ -1162,6 +1177,11 @@
+                             free(dec_buf);
+                             continue;
+                         }
++                        if (wm_stream_sample_before_range(reader, dec_pts, dec_dur))
++                        {
++                            free(dec_buf);
++                            continue;
++                        }
+ 
+                         if ((pkt = malloc(sizeof(*pkt))))
+                         {
+@@ -1319,6 +1339,13 @@
+                     free(dec_buf);
+                     continue;
+                 }
++                if (wm_stream_sample_before_range(reader, dec_pts, dec_dur))
++                {
++                    TRACE("Dropping stream %u sample %s before range start %s.\n", stream_idx,
++                            debugstr_time(dec_pts), debugstr_time(reader->start_time));
++                    free(dec_buf);
++                    continue;
++                }
+ 
+                 if ((pkt = malloc(sizeof(*pkt))))
+                 {
+@@ -2368,6 +2395,7 @@
+ 
+ static HRESULT reinit_stream(struct wm_reader *reader, const char *reason)
+ {
++    NTSTATUS status;
+     WORD i;
+ 
+     WARN("Reinitializing WM reader stream for %s, start_time %s.\n", reason, debugstr_time(reader->start_time));
+@@ -2391,7 +2419,10 @@
+     /* Seek demuxer back to start_time.  Hold demuxer_cs so the demux thread
+      * cannot race us with a concurrent winedmo_demuxer_read call. */
+     EnterCriticalSection(&reader->demuxer_cs);
+-    winedmo_demuxer_seek(reader->demuxer, reader->start_time);
++    reader->seek_thread = GetCurrentThreadId();
++    if ((status = winedmo_demuxer_seek(reader->demuxer, reader->start_time)))
++        ERR("Failed to seek to %s, status %#lx.\n", debugstr_time(reader->start_time), status);
++    reader->seek_thread = 0;
+     LeaveCriticalSection(&reader->demuxer_cs);
+ 
+     /* Recreate decoders and reset EOS flags */
+--- a/dlls/winedmo/unix_demuxer.c
++++ b/dlls/winedmo/unix_demuxer.c
+@@ -1193,8 +1193,18 @@
+     {
+         av_bsf_flush( demuxer->streams[i].filter );
+         demuxer->streams[i].eos = FALSE;
+-        demuxer->streams[i].timestamp_base = 0;
+-        demuxer->streams[i].timestamp_base_set = FALSE;
++        /* normalize_stream_timestamps() learns a stream's base from its FIRST sample, for clips
++         * whose first sample is late. Only a seek back to the start may re-learn it: after a seek to
++         * a later time the first packet carries that time (e.g. 43 s), which would be taken as a
++         * "late start" and every following sample rebased to 0, so a WM reader's SetRange caller
++         * (Resident Evil 5's movies) sees samples at 0 instead of its start time and seeks again,
++         * forever. Keep the base found at the start (0 if none was found yet). */
++        if (!params->timestamp)
++        {
++            demuxer->streams[i].timestamp_base = 0;
++            demuxer->streams[i].timestamp_base_set = FALSE;
++        }
++        else demuxer->streams[i].timestamp_base_set = TRUE;
+         demuxer->streams[i].last_pts = INT64_MIN;
+         demuxer->streams[i].next_pts = INT64_MIN;
+         demuxer->streams[i].final_last_pts = INT64_MIN;
+--- a/dlls/winedmo/unix_transform.c
++++ b/dlls/winedmo/unix_transform.c
+@@ -562,7 +562,16 @@
+     if (t->avctx->codec_id == AV_CODEC_ID_VC1)
+     {
+         if (t->last_video_pts == INT64_MIN && t->video_pts_offset == INT64_MIN)
++        {
+             t->video_pts_offset = video_pts;
++            /* A decoder made after a seek (the WM reader recreates it on SetRange) starts mid-clip:
++             * its first input carries the seek position, e.g. 81.98 s. Only the part of the first
++             * frame's time beyond that first input is a startup offset; subtracting the whole of it
++             * restarted the clip at 0 and Resident Evil 5 dropped/re-sought its movies forever. */
++            if (t->video_input_anchor_pts != INT64_MIN && t->video_input_anchor_pts > 0
++                    && video_pts >= t->video_input_anchor_pts)
++                t->video_pts_offset = video_pts - t->video_input_anchor_pts;
++        }
+ 
+         if (t->video_pts_offset != INT64_MIN && video_pts >= t->video_pts_offset)
+             video_pts -= t->video_pts_offset;

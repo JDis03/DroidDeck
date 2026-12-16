@@ -42,7 +42,7 @@ class PresetScaleTest {
             scale.intValue = 75
             Snapshot.sendApplyNotifications()
         }
-        compose.onNodeWithText("Performance").performClick()
+        compose.onNodeWithText("Performance (TSO off, fastest)").performClick() // the preset label since TSORETRY (fex_performance_label)
         compose.onNodeWithText("Intermediate").performClick()
         compose.waitForIdle()
         assertEquals(originalWidth * 0.75f,

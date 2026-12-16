@@ -15,31 +15,52 @@ import sys
 TAG = "droiddeck-app"
 
 
-def account_dir(steam_root):
-    users = os.path.join(steam_root, "config", "loginusers.vdf")
-    recent, best = None, None
+STEAM64_BASE = 76561197960265728
+
+
+def login_users(steam_root):
+    """loginusers.vdf's accounts: (SteamID64, {key in lower case: value})."""
     try:
-        with open(users, encoding="utf-8", errors="replace") as f:
+        with open(os.path.join(steam_root, "config", "loginusers.vdf"), encoding="utf-8", errors="replace") as f:
             text = f.read()
-        for block in re.finditer(r'"(\d{5,})"\s*\{([^}]*)\}', text):
-            stamp = re.search(r'"timestamp"\s*"(\d+)"', block.group(2))
-            rank = (bool(re.search(r'"MostRecent"\s*"1"', block.group(2))),
-                    bool(re.search(r'"AutoLogin"\s*"1"', block.group(2))),
-                    int(stamp.group(1)) if stamp else 0)
-            if any(rank) and (best is None or rank >= best):
-                recent, best = int(block.group(1)), rank
     except OSError:
-        pass
+        return []
+    users = []
+    for block in re.finditer(r'"(\d{5,})"\s*\{([^}]*)\}', text):
+        keys = {k.lower(): v for k, v in re.findall(r'"([^"]+)"\s*"([^"]*)"', block.group(2))}
+        users.append((int(block.group(1)), keys))
+    return users
+
+
+def account_dir(steam_root):
+    """The signed-in account's userdata folder.
+
+    loginusers.vdf's account marked MostRecent, else AllowAutoLogin, else the one with the newest
+    Timestamp; without any of those, the userdata folder whose localconfig.vdf was written last,
+    else the only one that is not 0.
+    """
+    best, rank = None, None
+    for steamid, keys in login_users(steam_root):
+        stamp = keys.get("timestamp", "")
+        r = (keys.get("mostrecent") == "1", "1" in (keys.get("allowautologin"), keys.get("autologin")), int(stamp) if stamp.isdigit() else 0)
+        if any(r) and steamid > STEAM64_BASE and (rank is None or r > rank):
+            best, rank = steamid, r
     userdata = os.path.join(steam_root, "userdata")
-    if recent is not None:
-        acct = recent - 76561197960265728
-        return os.path.join(userdata, str(acct))
+    if best is not None:
+        return os.path.join(userdata, str(best - STEAM64_BASE))
     try:
         dirs = [d for d in os.listdir(userdata) if d.isdigit() and d != "0"]
     except OSError:
         dirs = []
+    written = []
+    for d in dirs:
+        try:
+            written.append((os.path.getmtime(os.path.join(userdata, d, "config", "localconfig.vdf")), d))
+        except OSError:
+            pass
+    if written:
+        return os.path.join(userdata, max(written)[1])
     return os.path.join(userdata, dirs[0]) if len(dirs) == 1 else None
-
 
 
 def parse(data):

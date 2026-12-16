@@ -296,6 +296,9 @@ public final class WaylandCompositor {
 
     public static native int nativeZeroCopyLastFrameAgeMs();
 
+    /** ms since the session surface was last kept black because the picture went to a display layer (HDR / zero-copy); -1: never. */
+    public static native int nativeBaseBlackAgeMs();
+
     public static native void nativeSetUbwc(boolean on);
 
     public static native void nativeSetNoRenderNode(boolean on);
@@ -304,9 +307,14 @@ public final class WaylandCompositor {
 
     private static volatile java.io.File sessionLogFile;
 
+    /** The session's wayland.log. The compositor outlives a session (it starts once per app process), so a
+     *  later session moves its log there too; before the compositor starts this only sets DD_WAYLAND_LOG's file. */
     public static void setSessionLogFile(java.io.File file) {
         sessionLogFile = file;
+        if (file != null) nativeSetSessionLog(file.getPath());
     }
+
+    private static native void nativeSetSessionLog(String path);
 
     public static java.io.File currentLogFile() {
         return sessionLogFile;
@@ -325,6 +333,12 @@ public final class WaylandCompositor {
     public static native void nativeResizeOutput(int width, int height);
 
     public static native void nativeResetFirstFrame();
+    // Where the compositor keeps what it learned about this device (its queue priority, comp_prio.h); before the start.
+    public static native void nativeSetStateDir(String dir);
+
+    /** What the compositor has seen towards the first frame: gamescope clients connected, GPU frames, frames its
+     *  driver refused (no CPU copy), CPU copies, frames on screen, window redraws. Returns how many were filled. */
+    public static native int nativeFirstFrameProbe(int[] out);
 
 
     public static final int HDR_MODE_OFF = 0, HDR_MODE_ON = 1, HDR_MODE_FORCE = 2, HDR_MODE_TONEMAP = 3;

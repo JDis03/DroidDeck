@@ -22,18 +22,19 @@ class ClockLogComponentTest {
 
     @After fun stop() { clocks?.stop() }
 
+    // MaliBridge build: the clocks line keeps our "| batt 41.2C" field (ledger 237; BatteryTemperature.clockField, our log readers parse it).
     @Test fun everySampleCarriesTheBatteryTemperature() {
         val context = RuntimeEnvironment.getApplication()
         context.sendStickyBroadcast(Intent(Intent.ACTION_BATTERY_CHANGED).putExtra(BatteryManager.EXTRA_TEMPERATURE, 412))
         val log = tmp.newFile("clocks.log")
         clocks = ClockLogComponent(log).also { it.attach(context); it.start() }
         val deadline = System.currentTimeMillis() + 5_000
-        while (!log.readText().contains("| battery") && System.currentTimeMillis() < deadline) Thread.sleep(20)
-        assertTrue(log.readText(), log.readText().contains("| battery 41.2 C"))
+        while (!log.readText().contains("| batt ") && System.currentTimeMillis() < deadline) Thread.sleep(20)
+        assertTrue(log.readText(), log.readText().contains("| batt 41.2C"))
         context.sendStickyBroadcast(Intent(Intent.ACTION_BATTERY_CHANGED).putExtra(BatteryManager.EXTRA_TEMPERATURE, 423))
         val updatedDeadline = System.currentTimeMillis() + 5_000
-        while (!log.readText().contains("| battery 42.3 C") && System.currentTimeMillis() < updatedDeadline) Thread.sleep(20)
-        assertTrue(log.readText(), log.readText().contains("| battery 42.3 C"))
+        while (!log.readText().contains("| batt 42.3C") && System.currentTimeMillis() < updatedDeadline) Thread.sleep(20)
+        assertTrue(log.readText(), log.readText().contains("| batt 42.3C"))
     }
 
     @Test fun stoppedComponentCannotStartFromAnEarlierSnapshot() {

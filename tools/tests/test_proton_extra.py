@@ -103,7 +103,10 @@ class ProtonExtraTest(unittest.TestCase):
             adopted = []
             real = subprocess.call
             fake = lambda args, **kw: adopted.append(args) or 0 if args[0] == "steam-compatibility" else real(args, **kw)
-            with mock.patch.object(GLOBALS["subprocess"], "call", fake), contextlib.redirect_stdout(io.StringIO()) as said:
+            # The free-space check reads the disk the test runs on (it failed on a PC with 3.7 GB free): a roomy disk here.
+            roomy = mock.Mock(return_value=mock.Mock(total=64 << 30, used=0, free=64 << 30))
+            with mock.patch.object(GLOBALS["subprocess"], "call", fake), contextlib.redirect_stdout(io.StringIO()) as said, \
+                    mock.patch.object(GLOBALS["shutil"], "disk_usage", roomy):
                 with mock.patch.object(GLOBALS["sys"], "argv", ["droiddeck-proton-extra", str(steam), str(tarball)]):
                     EXTRA["main"]()
             tools = steam / "compatibilitytools.d"
@@ -112,6 +115,58 @@ class ProtonExtraTest(unittest.TestCase):
             self.assertEqual(adopted, [["steam-compatibility", str(steam)]])
             self.assertIn("droiddeck-proton-extra: installed DroidDeck-Proton 11-7.5\n", said.getvalue())
             self.assertEqual(EXTRA["installed"](str(tools)), ["DroidDeck-Proton 11-7.5"])
+
+    # a player log (vivo MT8799, ~100 KB/s): 'curl: (56) Recv failure: Software caused connection abort' after 2.5 MB of 596.5 MB,
+    # then 'download failed (curl 56)' and the install was given up until a later session; curl's --retry does not cover 56.
+    def _stub_curl(self, tmp, codes):
+        """A curl on PATH that appends 1000 bytes to its -o file (only when given '-C -') and exits with the next of [codes]."""
+        state = Path(tmp) / "calls"
+        script = Path(tmp) / "bin" / "curl"
+        script.parent.mkdir()
+        script.write_text("#!/bin/sh\n"
+                          "n=$(cat %s 2>/dev/null || echo 0); echo $((n + 1)) > %s\n"
+                          "out=; resume=; prev=\n"
+                          "for a in \"$@\"; do [ \"$prev\" = -o ] && out=$a; [ \"$prev\" = -C ] && [ \"$a\" = - ] && resume=1; prev=$a; done\n"
+                          "codes='%s'; set -- $codes; shift $n; rc=${1:-0}\n"
+                          "[ \"$rc\" = grow0 ] && exit 56\n"
+                          "[ -n \"$resume\" ] && head -c 1000 /dev/zero >> \"$out\"\n"
+                          "exit $rc\n" % (state, state, " ".join(codes)))
+        script.chmod(0o755)
+        return state, {"PATH": "%s:%s" % (script.parent, os.environ.get("PATH", ""))}
+
+    def test_a_dropped_connection_resumes_until_the_file_is_complete(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state, env = self._stub_curl(tmp, ["56", "56", "0"])
+            out = Path(tmp) / "DroidDeck-Proton-11-11.10-aarch64.tar.gz"
+            with mock.patch.dict(os.environ, env), mock.patch.dict(GLOBALS, {"_nap": lambda s: None}), \
+                    contextlib.redirect_stdout(io.StringIO()) as said:
+                try:
+                    EXTRA["download"]("https://example.invalid/x.tar.gz", str(out))
+                except SystemExit as e:
+                    self.fail("gave up after curl 56: %s (calls %s)" % (e, state.read_text().strip()))
+            calls = int(state.read_text())
+            print("dropped-connection: curl calls %d, file %d bytes" % (calls, out.stat().st_size))
+            self.assertEqual(calls, 3)
+            self.assertEqual(out.stat().st_size, 3000)
+            self.assertIn("interrupted (curl 56)", said.getvalue())
+
+    def test_no_growth_three_times_or_a_hard_error_gives_up(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state, env = self._stub_curl(tmp, ["grow0"] * 10)
+            with mock.patch.dict(os.environ, env), mock.patch.dict(GLOBALS, {"_nap": lambda s: None}), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises(SystemExit) as stop:
+                    EXTRA["download"]("https://example.invalid/x.tar.gz", str(Path(tmp) / "a.tar.gz"))
+            print("no-growth: curl calls %s" % state.read_text().strip())
+            self.assertEqual(int(state.read_text()), 3, "3 tries in a row without growth")
+            self.assertIn("curl 56", str(stop.exception))
+        with tempfile.TemporaryDirectory() as tmp:
+            state, env = self._stub_curl(tmp, ["22", "0"])
+            with mock.patch.dict(os.environ, env), mock.patch.dict(GLOBALS, {"_nap": lambda s: None}), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises(SystemExit):
+                    EXTRA["download"]("https://example.invalid/x.tar.gz", str(Path(tmp) / "b.tar.gz"))
+            self.assertEqual(int(state.read_text()), 1, "HTTP errors (curl 22) are not retried here")
 
 
 if __name__ == "__main__":

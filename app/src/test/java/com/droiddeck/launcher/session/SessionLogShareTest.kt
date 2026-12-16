@@ -2,6 +2,7 @@ package com.droiddeck.launcher.session
 
 import com.droiddeck.launcher.assumeFilePermissionsEnforced
 import com.droiddeck.launcher.core.LogRedactor
+import com.droiddeck.launcher.runtime.LinuxRuntime
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -93,8 +94,10 @@ class SessionLogShareTest {
         File(folder, "events.jsonl").writeText("$secret\n")
 
         val out = zip(folder)
-        for (name in listOf("app.log", "session.log", "events.jsonl"))
+        for (name in listOf("app.log", "session.log", "steam/deep/nested.txt", "events.jsonl"))
             assertFalse(name, out.getValue(name).contains(leaked))
+        // a dot-file is the app's own working file (a scrub temp, a player log), never a log: not packed at all
+        assertFalse(out.keys.toString(), ".hidden.txt" in out)
         assertTrue(out.values.none { it.contains(leaked) })
     }
 
@@ -196,6 +199,7 @@ class SessionLogShareTest {
         assertFalse(File(folder, ".scrubbed-r${LogRedactor.RULES_VERSION}").exists())
     }
 
+    @org.junit.Ignore("MaliBridge build: Share/Send logs keep our zipFolder (one plan with the Send budget, ledger 238/251/252: a Steam log over 8 MB stays out and the plan says so) instead of 0.7.0's EnhancedSessionLogShare.createLegacy head+tail cut with a manifest")
     @Test fun steamLogsPastTheSizeLimitAreBoundedAndDeclared() {
         val folder = tmp.newFolder("2026-10-06-07-steam")
         File(folder, "session.log").writeText("ok\n")
@@ -527,6 +531,155 @@ class SessionLogShareTest {
         } finally {
             SessionState.running = previousRunning
             folder.deleteRecursively()
+        }
+    }
+
+    @Test fun gameLogsComeFromMyGamesUnrealCrashesAndInstallFolders() {
+        val app = RuntimeEnvironment.getApplication()
+        val folder = tmp.newFolder("2026-10-25-01-steam")
+        File(folder, "session.log").apply { writeText("ok\n"); setLastModified(System.currentTimeMillis() - 60_000) }
+        val steam = File(LinuxRuntime.rootDir(app), "root/.local/share/Steam")
+        val user = File(steam, "steamapps/compatdata/57300/pfx/drive_c/users/steamuser")
+        fun put(f: File, text: String = "log $secret\n") = f.apply { parentFile!!.mkdirs(); writeText(text) }
+        put(File(user, "Documents/My Games/Soma/76561190000000000/hpl.log"))
+        val ats = File(steam, "steamapps/compatdata/270880/pfx/drive_c/users/steamuser")
+        put(File(ats, "Documents/American Truck Simulator/game.log.txt"))
+        put(File(ats, "Documents/American Truck Simulator/mod/readme.txt"))
+        put(File(user, "AppData/Local/Stray/Saved/Crashes/UE4CC-Windows-1/Stray.log"))
+        put(File(user, "AppData/Local/Stray/Saved/Crashes/UE4CC-Windows-1/CrashContext.runtime-xml"))
+        put(File(user, "AppData/Local/Stray/Saved/Crashes/UE4CC-Windows-1/UE4Minidump.dmp"))
+        put(File(user, "Documents/My Games/Soma/old.log")).setLastModified(1_000_000L)
+        java.nio.file.Files.createSymbolicLink(File(user, "My Documents").toPath(), File("Documents").toPath())
+        put(File(steam, "steamapps/appmanifest_2358720.acf"), "\"AppState\"\n{\n\t\"appid\"\t\t\"2358720\"\n\t\"installdir\"\t\t\"BlackMythWukong\"\n}\n")
+        put(File(steam, "steamapps/common/BlackMythWukong/b1/Saved/Logs/b1.log"))
+        put(File(steam, "steamapps/common/BlackMythWukong/b1/Saved/Crashes/c1/b1.log"))
+        put(File(steam, "steamapps/common/BlackMythWukong/b1/Content/Saved/Logs/deep.log"))
+        try {
+            val out = zip(folder)
+            for (name in listOf(
+                "game/57300/Documents/My Games/Soma/76561________0000/hpl.log", // SEC-063: the Steam id folder is scrubbed in the name
+                "game/270880/Documents/American Truck Simulator/game.log.txt",
+                "game/57300/Local/Stray/Saved/Crashes/UE4CC-Windows-1/Stray.log",
+                "game/57300/Local/Stray/Saved/Crashes/UE4CC-Windows-1/CrashContext.runtime-xml",
+                "game/2358720/BlackMythWukong/b1/Saved/Logs/b1.log",
+                "game/2358720/BlackMythWukong/b1/Saved/Crashes/c1/b1.log",
+            )) {
+                assertTrue(name + " in " + out.keys, name in out)
+                assertFalse(name, out.getValue(name).contains(leaked))
+            }
+            assertTrue(out.keys.none { it.endsWith(".dmp") || it.endsWith("old.log") || it.endsWith("deep.log") || it.endsWith("readme.txt") })
+            assertTrue(out.keys.none { it.contains("My Documents") })
+        } finally {
+            LinuxRuntime.rootDir(app).deleteRecursively()
+        }
+    }
+
+    // LOGS-056 item 4 (SENDLOGS A9): the game's own settings (Unreal's GameUserSettings.ini / Engine.ini, My Games *.ini / *.cfg) of
+    // the games this session played come along, 64 KB each at most, scrubbed: names, e-mails and Steam ids in them never leave.
+    @Test fun gameConfigsOfThePlayedGamesComeAlongScrubbed() {
+        val app = RuntimeEnvironment.getApplication()
+        val folder = tmp.newFolder("2026-10-25-02-steam")
+        File(folder, "session.log").apply { writeText("ok\n"); setLastModified(System.currentTimeMillis() - 60_000) }
+        val steam = File(LinuxRuntime.rootDir(app), "root/.local/share/Steam")
+        val user = File(steam, "steamapps/compatdata/57300/pfx/drive_c/users/steamuser")
+        val other = File(steam, "steamapps/compatdata/99999/pfx/drive_c/users/steamuser")
+        fun put(f: File, text: String) = f.apply { parentFile!!.mkdirs(); writeText(text) }
+        val ue = "AppData/Local/Stray/Saved/Config/WindowsNoEditor"
+        put(File(user, "$ue/GameUserSettings.ini"), "[/Script/Engine.GameUserSettings]\nResolutionSizeX=1280\n" +
+            "LastUserName=PlayerOne\nUserName=PlayerOne\nPlayerName=PlayerOne\nContact=someone@example.com\n" +
+            "SteamId=76561198012345678\nSaveDir=C:/users/steamuser/Documents/My Games/Stray/76561198012345678/\n")
+            .setLastModified(1_000_000L) // not written this session, but its game ran (its log below)
+        put(File(user, "$ue/Engine.ini"), "[SystemSettings]\nr.ShadowQuality=0\n")
+        put(File(user, "AppData/Local/Stray/Saved/Logs/Stray.log"), "log\n")
+        put(File(user, "Documents/My Games/Skyrim/Big.ini"), "x".repeat(70 * 1024) + "\n") // over 64 KB: not taken
+        put(File(user, "Documents/My Games/Skyrim/SkyrimPrefs.ini"), "[Display]\niSize W=1280\n")
+        put(File(user, "Documents/My Games/Soma/main_settings.cfg"), "<Graphics Quality=\"1\"/>\n")
+        put(File(other, "AppData/Local/Other/Saved/Config/Windows/GameUserSettings.ini"), "[x]\nold=1\n").setLastModified(1_000_000L)
+        try {
+            val out = zip(folder)
+            val gus = "config/57300/Local/Stray/Saved/Config/WindowsNoEditor/GameUserSettings.ini"
+            for (name in listOf(gus, "config/57300/Local/Stray/Saved/Config/WindowsNoEditor/Engine.ini",
+                "config/57300/Documents/My Games/Skyrim/SkyrimPrefs.ini", "config/57300/Documents/My Games/Soma/main_settings.cfg")) {
+                assertTrue(name + " in " + out.keys, name in out)
+            }
+            val text = out.getValue(gus)
+            assertTrue(text, text.contains("ResolutionSizeX=1280"))
+            for (personal in listOf("PlayerOne", "someone@example.com", "76561198012345678")) assertFalse(text, text.contains(personal))
+            assertTrue(out.keys.none { it.endsWith("Big.ini") || it.startsWith("config/99999/") })
+        } finally {
+            LinuxRuntime.rootDir(app).deleteRecursively()
+        }
+    }
+
+    // SEC-063 #1: the zip's entry NAMES go through the same scrubber as the contents: a game that keeps its settings or logs under a
+    // Steam-id, account-name or e-mail folder never puts them into the upload's file list (nor into INDEX.txt).
+    @Test fun entryNamesLoseSteamIdsAccountNamesAndEmails() {
+        val app = RuntimeEnvironment.getApplication()
+        val folder = tmp.newFolder("2026-10-25-03-steam")
+        File(folder, "session.log").apply { writeText("ok\n"); setLastModified(System.currentTimeMillis() - 60_000) }
+        val steam = File(LinuxRuntime.rootDir(app), "root/.local/share/Steam")
+        val user = File(steam, "steamapps/compatdata/57300/pfx/drive_c/users/steamuser")
+        fun put(f: File, text: String) = f.apply { parentFile!!.mkdirs(); writeText(text) }
+        put(File(steam, "config/loginusers.vdf"), "\"users\"\n{\n\t\"76561198012345678\"\n\t{\n\t\t\"AccountName\"\t\t\"PlayerOne\"\n\t}\n}\n")
+        put(File(user, "AppData/Local/Stray/Saved/Logs/Stray.log"), "log\n")
+        put(File(user, "Documents/My Games/Stray/76561198012345678/Settings.ini"), "[x]\na=1\n")
+        put(File(user, "Documents/My Games/Stray/PlayerOne/Profile.cfg"), "[x]\nb=1\n")
+        put(File(user, "Documents/My Games/Stray/someone@example.com/Mail.ini"), "[x]\nc=1\n")
+        put(File(user, "Documents/My Games/Soma/76561198012345678/hpl.log"), "log\n")
+        try {
+            val out = zip(folder)
+            val personal = listOf("76561198012345678", "PlayerOne", "someone@example.com")
+            for (p in personal) {
+                assertTrue(p + " in " + out.keys, out.keys.none { it.contains(p) })
+                assertFalse(p, out.getValue(SessionLogShare.INDEX).contains(p))
+            }
+            for (tail in listOf("/Settings.ini", "/Profile.cfg", "/Mail.ini", "/hpl.log")) {
+                assertTrue(tail + " in " + out.keys, out.keys.any { it.endsWith(tail) })
+            }
+            assertTrue(out.keys.toString(), "config/57300/Documents/My Games/Stray/76561________5678/Settings.ini" in out)
+        } finally {
+            LinuxRuntime.rootDir(app).deleteRecursively()
+            LogRedactor.learnAccounts()
+        }
+    }
+
+    // SEC-063 #3: plain name keys (Name=, CharacterName=, DisplayName=, ...) and Quake/idTech cfg lines (seta name "x", name "x") lose
+    // their values; settings that only end in "name" but hold no person (FontName, MapName, AdapterName) stay.
+    @Test fun configNameKeysAndQuakeNameLinesLoseTheirValues() {
+        fun s(line: String) = SessionLogShare.scrubConfigLine(line)
+        for (key in listOf("Name", "CharacterName", "DisplayName", "PlayerName", "UserName", "LastName", "ProfileName", "name")) {
+            assertEquals("$key=<redacted:config>", s("$key=PlayerOne"))
+            assertEquals("  $key = <redacted:config>", s("  $key = PlayerOne"))
+        }
+        assertEquals("seta name \"<redacted:config>\"", s("seta name \"PlayerOne\""))
+        assertEquals("name \"<redacted:config>\"", s("name \"PlayerOne\""))
+        assertEquals("seta cl_name \"<redacted:config>\"", s("seta cl_name \"PlayerOne\""))
+        assertEquals("set name <redacted:config>", s("set name PlayerOne"))
+        for (kept in listOf("FontName=Arial", "MapName=Level01", "AdapterName=Mali-G720", "LevelName=Intro", "ResolutionSizeX=1280",
+            "seta r_mode \"3\"", "seta com_hunkmegs \"512\"", "bShowPlayerHud=True", "[/Script/Engine.GameUserSettings]", "Name=", "rename=1")) {
+            assertEquals(kept, s(kept))
+        }
+    }
+
+    // SEC-063 #4: configs of games NOT played are taken only when written while the session ran (up to its last file), not up to the
+    // moment of sending: an older session sent later does not pull in the settings of games played after it.
+    @Test fun configsOfOtherGamesWrittenAfterTheSessionStayOut() {
+        val app = RuntimeEnvironment.getApplication()
+        val folder = tmp.newFolder("2026-10-25-04-steam")
+        val now = System.currentTimeMillis()
+        File(folder, "session.log").apply { writeText("ok\n"); setLastModified(now - 60 * 60_000) }
+        File(folder, "device.txt").apply { writeText("d\n"); setLastModified(now - 30 * 60_000) }
+        val steam = File(LinuxRuntime.rootDir(app), "root/.local/share/Steam")
+        fun put(id: String, game: String, at: Long) = File(steam, "steamapps/compatdata/$id/pfx/drive_c/users/steamuser/AppData/Local/$game/Saved/Config/Windows/GameUserSettings.ini")
+            .apply { parentFile!!.mkdirs(); writeText("[x]\nq=1\n"); setLastModified(at) }
+        put("88888", "During", now - 45 * 60_000)
+        put("99999", "After", now - 5 * 60_000)
+        try {
+            val out = zip(folder)
+            assertTrue(out.keys.toString(), "config/88888/Local/During/Saved/Config/Windows/GameUserSettings.ini" in out)
+            assertTrue(out.keys.toString(), out.keys.none { it.startsWith("config/99999/") })
+        } finally {
+            LinuxRuntime.rootDir(app).deleteRecursively()
         }
     }
 }

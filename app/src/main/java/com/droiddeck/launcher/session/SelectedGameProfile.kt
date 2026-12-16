@@ -18,6 +18,8 @@ data class SelectedGameProfile(
     val environmentOverrides: Int,
     val windowsComponentNames: List<String>,
     val startWithoutSteam: Boolean = false,
+    /** What MaliBridge's known-games table set for this game (KnownGamesApply.note), or null. */
+    val knownGames: String? = null,
     val frameGen: FrameGen.Mode = FrameGen.Mode.OFF,
     val frameGenInherited: Boolean = true,
 ) {
@@ -42,6 +44,7 @@ data class SelectedGameProfile(
             gameProtonId: String?,
             gameComponents: Map<String, String>,
             gameWindowsComponents: List<String>,
+            knownGames: String? = null,
             frameGenMode: FrameGen.Mode = FrameGen.Mode.OFF,
             frameGenInherited: Boolean = true,
         ): SelectedGameProfile? {
@@ -74,6 +77,7 @@ data class SelectedGameProfile(
                 environmentOverrides = otherEnvironment.size,
                 windowsComponentNames = gameWindowsComponents.map(WinComponentNames::of),
                 startWithoutSteam = GameEnvironment.gameNoSteam(environment, game.profileKey),
+                knownGames = knownGames,
                 frameGen = frameGenMode,
                 frameGenInherited = frameGenInherited,
             )

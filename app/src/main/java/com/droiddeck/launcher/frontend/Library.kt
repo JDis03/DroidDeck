@@ -1,5 +1,8 @@
 package com.droiddeck.launcher.frontend
 
+import com.droiddeck.launcher.files.guestFiles
+import com.droiddeck.launcher.files.guestNames
+import com.droiddeck.launcher.files.guestWalk
 import android.content.Context
 import com.droiddeck.launcher.R
 import com.droiddeck.launcher.runtime.LinuxRuntime
@@ -140,7 +143,7 @@ object Library {
         val out = LinkedHashMap<Int, SteamGame>()
         for ((library, label) in libraries) {
             val steamapps = File(library, "steamapps")
-            val manifests = steamapps.listFiles { f -> f.isFile && f.name.startsWith("appmanifest_") && f.name.endsWith(".acf") }
+            val manifests = steamapps.guestFiles { f -> f.isFile && f.name.startsWith("appmanifest_") && f.name.endsWith(".acf") }
             if (strictRead && steamapps.isDirectory) check(manifests != null) { context.getString(R.string.game_sync_err_manifests) }
             manifests?.sortedBy { it.name }?.forEach { manifest ->
                     val appId = manifest.name.removePrefix("appmanifest_").removeSuffix(".acf").toIntOrNull() ?: return@forEach
@@ -200,7 +203,7 @@ object Library {
 
     internal fun sharedApps(context: Context, arch: String): Set<Int> {
         val view = File(LinuxRuntime.rootDir(context), "root/.droiddeck-x64/shared/${if (arch == "x86_64") "arm64" else "x86-64"}/steamapps")
-        val entries = view.list()
+        val entries = view.guestNames()
         if (entries == null) {
             if (!view.exists()) return emptySet()
             throw IllegalStateException("Unable to read the shared Steam library.")
@@ -214,7 +217,7 @@ object Library {
         val root = SessionPrefs.activeSteamRoot(context)
         val cache = File(root, "appcache/librarycache")
         val concealed = concealedSteamApps(root)
-        return cache.listFiles().orEmpty().mapNotNull { dir ->
+        return cache.guestFiles().orEmpty().mapNotNull { dir ->
             val appId = dir.name.toIntOrNull()?.takeIf { it !in NOT_GAMES && it.toLong() !in concealed } ?: return@mapNotNull null
             steamCacheImage(cache, appId, STEAM_CAPSULES)?.let { appId to it }
         }
@@ -305,8 +308,8 @@ object Library {
     internal fun steamCacheImage(cache: File, appId: Int, names: List<String>): File? =
         SteamCacheImages(File(cache, appId.toString())).find(names)
 
-    internal class SteamCacheImages(appDir: File) {
-        private val entries = appDir.listFiles().orEmpty()
+    internal class SteamCacheImages(appDir: File, list: (File) -> Array<File>? = { it.guestFiles() }) {
+        private val entries = list(appDir).orEmpty()
         private val dirs = listOf(appDir) + entries.filter { it.isDirectory }.sortedBy { it.name }
 
         fun find(names: List<String>): File? = names.asSequence()
@@ -355,12 +358,12 @@ object Library {
         return specs.map { spec ->
             val games = ArrayList<Rom>()
             if (romsRoot != null && spec.exts.isNotEmpty()) {
-                val systemDirs = romsRoot.listFiles { f -> f.isDirectory && f.name.lowercase() in spec.folders }.orEmpty().toList()
+                val systemDirs = romsRoot.guestFiles { f -> f.isDirectory && f.name.lowercase() in spec.folders }.orEmpty().toList()
                 val dirs = LinkedHashSet<File>()
-                for (top in systemDirs) top.walkTopDown().maxDepth(3).onEnter { it.name.lowercase() !in firmwareFolders }
+                for (top in systemDirs) top.guestWalk(3) { it.name.lowercase() !in firmwareFolders }
                     .filter { it.isDirectory }.forEach { dirs.add(it) }
                 dirs.add(romsRoot)
-                romsRoot.listFiles { f -> f.isDirectory && f.name.lowercase() !in systemFolders }?.forEach { dirs.add(it) }
+                romsRoot.guestFiles { f -> f.isDirectory && f.name.lowercase() !in systemFolders }?.forEach { dirs.add(it) }
                 for (dir in dirs) {
                     if (spec.id == "rpcs3" && File(dir, "PS3_GAME").isDirectory) {
                         val rel = dir.relativeTo(romsRoot).path
@@ -368,7 +371,7 @@ object Library {
                             art = File(dir, "PS3_GAME/ICON0.PNG").takeIf { it.isFile }))
                         continue
                     }
-                    val files = dir.listFiles()?.sortedBy { it.name.lowercase() }.orEmpty()
+                    val files = dir.guestFiles()?.sortedBy { it.name.lowercase() }.orEmpty()
                     val parts = files.filter { it.isFile && it.extension.lowercase() in sheetExts }.flatMap(::sheetParts).toSet()
                     files.forEach { f ->
                         val ext = f.extension.lowercase()
@@ -404,7 +407,7 @@ object Library {
 
     private fun rpcs3Installed(context: Context): List<Rom> {
         val hdd = File(LinuxRuntime.rootDir(context), "root/.config/rpcs3/dev_hdd0/game")
-        return hdd.listFiles { f -> f.isDirectory }?.sortedBy { it.name }?.mapNotNull { dir ->
+        return hdd.guestFiles { f -> f.isDirectory }?.sortedBy { it.name }?.mapNotNull { dir ->
             val eboot = File(dir, "USRDIR/EBOOT.BIN")
             val sfo = File(dir, "PARAM.SFO")
             if (!eboot.isFile || !sfo.isFile) return@mapNotNull null

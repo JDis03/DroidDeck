@@ -17,6 +17,12 @@ class RuntimeAutoUpdateTest {
         assertTrue(RuntimeAutoUpdate.claim(context, "ubuntu-r1-rc1", "ubuntu-r1-rc2"))
     }
 
+    /** MaliBridge (catalog pin): no GPU gets its runtime swapped unasked; the Update button offers a different one. */
+    @Test fun theRuntimeIsNeverChangedWithoutAsking() {
+        assertFalse(RuntimeAutoUpdate.allowed(true))
+        assertFalse(RuntimeAutoUpdate.allowed(false))
+    }
+
     @Test fun aFirstLaunchInstallsTheRuntimeByItself() {
         assertTrue(RuntimeAutoUpdate.claim(context, null, "ubuntu-r1-rc2"))
     }

@@ -109,6 +109,7 @@ object SessionFiles {
         WinComponents.publish(context)
         val files = arrayOf(
             "usr/local/bin/droiddeck-game-env" to "usr/local/bin/droiddeck-game-env",
+            "usr/local/bin/droiddeck-pfxlinks" to "usr/local/bin/droiddeck-pfxlinks",
             "usr/local/bin/droiddeck-game-debug" to "usr/local/bin/droiddeck-game-debug",
             "usr/local/bin/droiddeck-game-gpu" to "usr/local/bin/droiddeck-game-gpu",
             "usr/local/bin/droiddeck-diagnostic-inventory" to "usr/local/bin/droiddeck-diagnostic-inventory",
@@ -128,12 +129,15 @@ object SessionFiles {
             "usr/local/bin/droiddeck-session" to "usr/local/bin/droiddeck-session",
             "usr/local/bin/droiddeck-fonts" to "usr/local/bin/droiddeck-fonts",
             "usr/local/bin/droiddeck-agent" to "usr/local/bin/droiddeck-agent",
+            "usr/local/bin/droiddeck-ui-memory" to "usr/local/bin/droiddeck-ui-memory",
             "usr/local/bin/steam-compatibility" to "usr/local/bin/steam-compatibility",
             "usr/local/bin/droiddeck-clipboard" to "usr/local/bin/droiddeck-clipboard",
             "usr/local/bin/droiddeck-desktop-clipboard" to "usr/local/bin/droiddeck-desktop-clipboard",
             "usr/local/bin/droiddeck-gpu-window" to "usr/local/bin/droiddeck-gpu-window",
+            "usr/local/bin/droiddeck-nonsteam-focus" to "usr/local/bin/droiddeck-nonsteam-focus",
             "usr/local/bin/droiddeck-steam-install" to "usr/local/bin/droiddeck-steam-install",
             "usr/local/bin/droiddeck-steam-preapply" to "usr/local/bin/droiddeck-steam-preapply",
+            "usr/local/bin/droiddeck-steam-pending" to "usr/local/bin/droiddeck-steam-pending",
             "usr/local/bin/droiddeck-steam-ui-scale" to "usr/local/bin/droiddeck-steam-ui-scale",
             "usr/local/bin/droiddeck-steam-language" to "usr/local/bin/droiddeck-steam-language",
             "usr/local/bin/droiddeck-steam-shaders" to "usr/local/bin/droiddeck-steam-shaders",
@@ -142,6 +146,7 @@ object SessionFiles {
             "usr/local/bin/droiddeck-steam-share" to "usr/local/bin/droiddeck-steam-share",
             "usr/local/bin/droiddeck-seed-redists" to "usr/local/bin/droiddeck-seed-redists",
             "usr/local/bin/droiddeck-launcher-cores" to "usr/local/bin/droiddeck-launcher-cores",
+            "usr/local/bin/droiddeck-cpu-placement" to "usr/local/bin/droiddeck-cpu-placement",
             "usr/local/bin/droiddeck-pace-cores" to "usr/local/bin/droiddeck-pace-cores",
             "usr/local/bin/droiddeck-proton-extra" to "usr/local/bin/droiddeck-proton-extra",
             "usr/local/bin/droiddeck-netmanager" to "usr/local/bin/droiddeck-netmanager",
@@ -157,6 +162,8 @@ object SessionFiles {
             "usr/local/bin/droiddeck-text" to "usr/local/bin/droiddeck-text",
             "usr/local/bin/droiddeck-snapd" to "usr/local/bin/droiddeck-snapd",
             "usr/local/bin/droiddeck-emulators" to "usr/local/bin/droiddeck-emulators",
+            "usr/local/bin/droiddeck-apt-recover" to "usr/local/bin/droiddeck-apt-recover",
+            "usr/local/bin/droiddeck-packagekitd" to "usr/local/bin/droiddeck-packagekitd",
             "usr/local/bin/droiddeck-snap-run" to "usr/local/bin/droiddeck-snap-run",
             "usr/local/bin/droiddeck-snap-confine" to "usr/local/bin/droiddeck-snap-confine",
             "usr/local/bin/droiddeck-diversion-stub" to "usr/local/bin/droiddeck-diversion-stub",
@@ -250,6 +257,10 @@ object SessionFiles {
         val gpuLoad = listOf(
             "usr/local/lib/droiddeck-gpuload/libVkLayer_droiddeck_gpuload.so" to "usr/local/lib/droiddeck-gpuload/libVkLayer_droiddeck_gpuload.so",
             "usr/local/lib/droiddeck-gpuload/VK_LAYER_DROIDDECK_gpu_load.json" to "usr/share/vulkan/implicit_layer.d/droiddeck_gpu_load.json",
+            // MaliBridge keeps the VRAM cap layer (Performance > VRAM cap, DD_VRAM_MB) that upstream's #2853 removed with the manual
+            // memory controls; staged only when the asset is in the APK (the filter below).
+            "usr/local/lib/droiddeck-gpuload/libVkLayer_droiddeck_vramcap.so" to "usr/local/lib/droiddeck-gpuload/libVkLayer_droiddeck_vramcap.so",
+            "usr/local/lib/droiddeck-gpuload/VK_LAYER_DROIDDECK_vram_cap.json" to "usr/share/vulkan/implicit_layer.d/droiddeck_vram_cap.json",
         )
         val fexPreloads = listOf("x86_64", "i386").flatMap { arch ->
             listOf("libddsession.so", "libfakeinput.so", "libfaultreport.so").map { "$arch/$it" to "usr/local/lib/droiddeck-fex/$arch/$it" }
@@ -263,17 +274,29 @@ object SessionFiles {
         ).map { it to it }
         val optional = (arrayOf(
             "usr/local/bin/gamescope" to "usr/local/bin/gamescope",
-            "usr/local/bin/droiddeck-glprobe" to "usr/local/bin/droiddeck-glprobe",
             "usr/lib/libVkLayer_FROG_gamescope_wsi_aarch64.so" to "usr/lib/libVkLayer_FROG_gamescope_wsi_aarch64.so",
             "usr/local/lib/vkbridge/libvulkan_droidbridge.so" to "usr/local/lib/vkbridge/libvulkan_droidbridge.so",
             "usr/local/share/vkbridge/droidbridge_icd.json" to "usr/local/share/vkbridge/droidbridge_icd.json",
             "usr/local/bin/droiddeck-vkbridge-smoke" to "usr/local/bin/droiddeck-vkbridge-smoke",
+            // session.log's Wine +seh filter (LOGFLOOD); droiddeck-session writes as before without it
+            "usr/local/bin/droiddeck-sehfilter" to "usr/local/bin/droiddeck-sehfilter",
             "usr/local/lib/droiddeck/uruntime" to "usr/local/lib/droiddeck/uruntime",
             "usr/local/lib/droiddeck/dwarfsextract" to "usr/local/lib/droiddeck/dwarfsextract",
             "usr/local/lib/droiddeck-pipewire.tzst" to "usr/local/lib/droiddeck-pipewire.tzst",
             "usr/local/share/licenses/dwarfs/LICENSE" to "usr/local/share/licenses/dwarfs/LICENSE",
             "usr/local/share/licenses/uruntime/LICENSE" to "usr/local/share/licenses/uruntime/LICENSE",
-        ) + mangoapp + xclipse.map { it to it } + maliCompat + msitools.map { it to it } + vr + gpuLoad + fexPreloads).filter { (asset, _) ->
+            // MaliBridge's FEX build that Resident Evil 5 needs; droiddeck-game-env swaps it in for that game only
+            "usr/local/lib/droiddeck-fex/re5/libwow64fex.dll" to "usr/local/lib/droiddeck-fex/re5/libwow64fex.dll",
+            // MaliBridge's winedmo for Resident Evil 5's movies; droiddeck-game-env swaps it in for that game only
+            "usr/local/lib/droiddeck-fex/re5/winedmo.dll" to "usr/local/lib/droiddeck-fex/re5/winedmo.dll",
+            "usr/local/lib/droiddeck-fex/re5/winedmo.so" to "usr/local/lib/droiddeck-fex/re5/winedmo.so",
+            // MaliBridge's FFmpeg n7.1.1 for proton-cachyos 10 (FIXES ledger 509); droiddeck-game-env mb_ffmpeg_patch copies them into
+            // that tool at launch (checks their sha256 first); the notice is the LGPL one
+            "usr/local/share/licenses/mb-ffmpeg/NOTICE" to "usr/local/share/licenses/mb-ffmpeg/NOTICE",
+            // MaliBridge's DXVK state-cache seed for Overwatch (D3D shader hashes + pipeline state, no game code); droiddeck-game-env
+            // points MaliBridge's DXVK at it for that game only (mb_dxvk_statecache_default); DXVK merges it with the player's own list
+            "usr/local/share/malibridge/mbsc/2357570.mbsc" to "usr/local/share/malibridge/mbsc/2357570.mbsc",
+        ) + FfmpegPatch.LIBS.map { "usr/local/lib/mb-ffmpeg/$it" to "usr/local/lib/mb-ffmpeg/$it" } + mangoapp + xclipse.map { it to it } + maliCompat + msitools.map { it to it } + vr + gpuLoad + fexPreloads).filter { (asset, _) ->
             val dir = asset.substringBeforeLast('/')
             runCatching { context.assets.list("linuxfs/$dir")?.contains(asset.substringAfterLast('/')) == true }.getOrDefault(false)
         }
@@ -298,8 +321,7 @@ object SessionFiles {
             if (installed) ledger.staged(relative, target) else Log.e(TAG, "$relative NOT staged")
         }
         File(root, "usr/local/bin/bannerlator-steam-compat").delete()
-        File(root, "usr/local/lib/droiddeck-gpuload/libVkLayer_droiddeck_vramcap.so").delete()
-        File(root, "usr/share/vulkan/implicit_layer.d/droiddeck_vram_cap.json").delete()
+        // upstream #2853 deletes the VRAM cap layer here; MaliBridge keeps it (staged above), so it is not deleted
         LegacyNames.migrateRootfs(root)
         ComponentsManager.migrateLaunchDir(context)
         runCatching { ComponentsManager.migrateBattleNetFex(context) }.onFailure { Log.w(TAG, "Battle.net FEX selection", it) }
@@ -357,6 +379,15 @@ object SessionFiles {
         if (!FileUtils.writeString(File(etc, "steam-compatibility-label"), context.getString(R.string.steam_compat_label))) {
             Log.e(TAG, "could not write steam-compatibility-label")
         }
+        // Steam's menu names a build MaliBridge did not test (an untested DroidDeck-Proton build, an imported one) with this
+        // text instead of the label above, as the app's Proton list does (steam-compatibility display_name / untested_extra).
+        if (!FileUtils.writeString(File(etc, "steam-compatibility-label-untested"), context.getString(R.string.proton_versions_untested))) {
+            Log.e(TAG, "could not write steam-compatibility-label-untested")
+        }
+        writeImportedProtons(root, runCatching { ProtonExtras.importedDirs(context) }.getOrDefault(emptySet()))
+        // The DroidDeck-Proton builds MaliBridge validated: steam-compatibility and droiddeck-proton-extra read it (they fall back to
+        // their own copy of the same list when it is missing; DD_PROTON_PIN=off in droiddeck-env turns the pin off there).
+        writeValidatedProtons(root)
         writeCjkFontConfig(root, etc)
         writeDesktopStrings(context, File(etc, "droiddeck").apply { mkdirs() })
         val droiddeckEtc = File(etc, "droiddeck").apply { mkdirs() }
@@ -417,6 +448,40 @@ object SessionFiles {
         seen?.let { SessionPrefs.setBootMovieSteamSeen(context, it) }
     }
 
+    /** The folders of the Proton builds the player imported, one per line, for steam-compatibility (none: no file). */
+    internal fun writeImportedProtons(root: File, imported: Set<String>) {
+        val file = File(root, ProtonExtras.IMPORTED_GUEST_FILE)
+        if (imported.isEmpty()) {
+            file.delete()
+            return
+        }
+        file.parentFile?.mkdirs()
+        val staged = File(file.parentFile, file.name + ".staged")
+        if (!FileUtils.writeString(staged, imported.sorted().joinToString("\n") + "\n") || !staged.renameTo(file)) {
+            staged.delete()
+            Log.e(TAG, "could not write ${ProtonExtras.IMPORTED_GUEST_FILE}")
+        }
+    }
+
+    internal fun writeValidatedProtons(root: File, validated: List<String>? = ProtonExtras.validatedOwn) {
+        val file = File(root, ProtonExtras.VALIDATED_GUEST_FILE)
+        if (validated == null) {
+            file.delete()
+            return
+        }
+        file.parentFile?.mkdirs()
+        val staged = File(file.parentFile, file.name + ".staged")
+        if (!FileUtils.writeString(staged, validated.joinToString("\n") + "\n") || !staged.renameTo(file)) {
+            staged.delete()
+            Log.e(TAG, "could not write ${ProtonExtras.VALIDATED_GUEST_FILE}")
+        }
+    }
+
+    /**
+     * Points Steam's startup movie back at its own default when it names a movie that is gone: DroidDeck's staged copy that
+     * could not be prepared, or (when a pick here is waiting) a movie removed from Steam's folder. True when Steam's config
+     * no longer names a missing movie.
+     */
     internal fun resetMissingStartupMovie(config: File, force: Boolean): Boolean {
         synchronized(STEAM_CONFIG) {
             if (!config.isFile) return true

@@ -1,11 +1,41 @@
 #!/usr/bin/python3
+"""Runs a Windows program with the Proton the Steam client has chosen for it.
+
+    droiddeck-proton-run [--window] [--prefix ID] [--verb run] [--game-id ID] [--desktop WxH] PROGRAM [ARGS...]
+    droiddeck-proton-run --app ID [--dir FOLDER] [--options TEXT] [PROGRAM [ARGS...]]
+
+The program belongs to an installed Steam game when it sits in one's folder, to a prefix when it
+sits in one's drive_c, or to a non-Steam shortcut that names it; any other program gets a prefix of
+its own, under the id the client gives a new shortcut. That title's CompatToolMapping entry in
+config.vdf picks the tool, else the client's default for all other titles ("0"). The tool is
+started as the client starts it - its toolmanifest's command line, the waitforexitandrun verb and
+the STEAM_COMPAT_* environment - so its wrapper applies the game's settings, components and audio.
+--window keeps the program in the desktop's own window, drawn with WineD3D on the desktop's software
+GL (llvmpipe): KWin there composites in software, and the session's zink finds no device.
+--prefix ID puts the program in compatdata/ID whatever it is. --verb run starts it beside what already
+runs in the prefix, which waitforexitandrun would wait for; the wrapper's launch-time steps are skipped.
+--game-id ID keeps the id of the launch it runs for: gamescope shows the windows that carry the id Steam launched.
+--app starts one game without the Steam client (its Start without Steam): a Steam game's default
+Windows launch option from appinfo.vdf when no program is given, else the program in that
+shortcut's own prefix, started in --dir with the shortcut's launch options (--options). Without
+--options it takes the launch options set in the client's Properties for that game or shortcut.
+For a Steam game or a shortcut, MaliBridge's own planning can decide instead of the mapping (steam-compatibility launch_tool):
+a title with no prefix yet starts on the pinned DroidDeck-Proton, and a title it moved after two starts without a frame on
+Proton Experimental starts on the tool it moved it to; a tool the player picked always wins. With --app on the Mali bridge
+the tool runs as a child, so that a start that closes without a frame is counted the way Steam's own runs are
+(DD_PROTON_FALLBACK=0 keeps all of it off).
+"""
 import json
 import os
 import re
 import runpy
 import shlex
+import signal
 import struct
+import subprocess
 import sys
+import threading
+import time
 import zlib
 
 HOME = os.environ.get("HOME") or "/root"
@@ -100,6 +130,15 @@ def tools(root):
     return found
 
 
+def register_tools(root):
+    """steam-compatibility writes the DroidDeck Proton wrapper; the session runs it only in Steam mode."""
+    try:
+        subprocess.run([sys.executable, os.path.join(BIN_DIR, "steam-compatibility"), root],
+                       stdout=sys.stderr, stderr=sys.stderr, timeout=120, check=False)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
 def state_default():
     try:
         with open(STATE, encoding="utf-8") as f:
@@ -110,27 +149,343 @@ def state_default():
 
 
 def newest_own(available):
-    c = compat()
-    builds = c["own_builds"]([{"name": name, "dir": os.path.basename(folder)} for name, (folder, _) in available.items()])
-    return max(builds, key=lambda t: (c["build_key"](t["dir"]), t["dir"]))["name"] if builds else None
+    """The DroidDeck-Proton build that replaces a removed one: MaliBridge's validated build first (newest_own_proton),
+    else the newest installed."""
+    return compat()["newest_own_proton"]([{"name": name, "dir": os.path.basename(folder)} for name, (folder, _) in available.items()])
 
 
 def choose_tool(appid, current, available):
     c = compat()
     newest = newest_own(available)
+    lost = None
     for key, why in ((appid, "Steam's choice for this title"), ("0", "Steam's default")):
         name = current.get(key)
         if name in available:
-            return name, why
+            return name, why + gone(lost)
         if newest and isinstance(name, str) and name.startswith(c["OWN_PROTON"]):
             return newest, "%s, replacing the removed %s" % (why, name)
+        if lost is None and isinstance(name, str) and name:
+            lost = (key, name)
     default = state_default()
     if newest and isinstance(default, str) and default.startswith(c["OWN_PROTON"]) and default not in available:
         return newest, "the default, replacing the removed %s" % default
     for name in (default, c["TOOL"], c["TOOL_11"]):
         if name in available:
-            return name, "the default ARM64 Proton"
-    return (sorted(available)[0], "the only one installed") if available else (None, None)
+            return name, "the default ARM64 Proton" + gone(lost)
+    return (sorted(available)[0], "the only one installed" + gone(lost)) if available else (None, None)
+
+
+def replaced_pick(appid, current, available, chosen):
+    """The tool Steam's mapping names for this title (not its default) when the launch could not use it, else None."""
+    name = current.get(appid)
+    return name if isinstance(name, str) and name and name not in available and name != chosen and \
+        not name.startswith(compat()["OWN_PROTON"]) else None
+
+
+def gone(lost):
+    """The launch line's words for a pick of Steam's that is not here (pick508): the player is told it was not used."""
+    return "; %s of %s is not installed here and was not used" % ("your pick" if lost and lost[0] != "0" else "Steam's default", lost[1]) if lost else ""
+
+
+# Titles the app plans like Steam's own (steam-compatibility launch_tool): a Steam game or a non-Steam shortcut.
+PLANNED_KINDS = ("steam", "shortcut")
+
+
+def planned_tool(target, current, available, root):
+    """(tool, why) when MaliBridge's own planning decides the tool of this launch (a move it made after the title closed twice
+    without a frame, or the pinned DroidDeck-Proton for a title with no prefix yet), else (None, None). Saved in its state, so the
+    next Steam session writes the same tool into config.vdf."""
+    if target.kind not in PLANNED_KINDS or os.path.realpath(root) != os.path.realpath(STEAM_ROOT):
+        return None, None  # the state belongs to the ARM64 client's library (an x86-64 client keeps its own)
+    c = compat()
+    try:
+        with c["locked"]():
+            path = c["state_path"]("state.json")
+            state = c["read_json"](path)
+            requests = {app: r for app, r in c["game_requests"]().items() if r is not None and c["valid_game_request"](app, r)}
+            name, why = c["launch_tool"](state, root, target.appid, current, set(available), requests)
+            if name is not None:
+                c["write_json"](path, state)
+            return name, why
+    except Exception as e:
+        say("MaliBridge's compatibility state could not be read (%s); the client's choice applies" % e)
+        return None, None
+
+
+def judged(app, target):
+    """Whether this launch is counted by the start-failure guard: a game started without the Steam client (--app), which has the
+    session to itself (Steam's game log, which the guard reads in a Steam session, has no line for it), on the Mali bridge."""
+    c = compat()
+    return (app is not None and target.kind in PLANNED_KINDS and not os.environ.get("DD_DESKTOP") and c["fallback_enabled"]()
+            and os.path.realpath(os.environ.get("STEAM_COMPAT_CLIENT_INSTALL_PATH") or STEAM_ROOT) == os.path.realpath(STEAM_ROOT)
+            and os.path.isdir(c["frames_directory"]() or "/nonexistent"))
+
+
+def needs_steam(target, tool_dir, root, start_wall, end_wall, code, env, exe, log_from, link, lines, api=None):
+    """A start that ended because the game asked the Steam client to start it (watch_steam_links, or Wine's lines), or because
+    its Steam API found no client ([api]: what it said, a test case): not Proton's fault, so it is not counted (no move to another
+    Proton, no exit diagnostics); the at-exit file names it, the app is told."""
+    c = compat()
+    app, life, title = target.appid, int(end_wall - start_wall), c["app_title"](root, target.appid)
+    if api is not None:
+        said = "droiddeck-proton-run: " + steam_api_said(target, root, api)
+        if not any(c["STEAM_API_SAID"] in line for line in lines):
+            lines = lines + [said]
+    else:
+        said = "droiddeck-proton-run: " + steam_link_said(target, root, link)
+    if api is None and not any(c["STEAM_LINK_SAID"] in line for line in lines):
+        lines = lines + [said]
+    reasons = c["exit_reasons"](lines)
+    say("%s (%s): closed after %d s on %s without showing a frame; not counted against %s, %s%s" % (
+        app, title, life, tool_dir, tool_dir, c["exit_summary"](code, reasons, lines=lines, exe=exe), c["reasons_text"](reasons)))
+    snapshot = c["write_at_exit"](app, title, tool_dir, 0, life, code=code, exe=exe, start_wall=start_wall, log_from=log_from,
+                                  env=env, lines=lines,
+                                  headline="%s (%s): a start without the Steam client that the game ended %s; "
+                                           "not counted against %s" % (app, title, "when its Steam API found no client" if api is not None
+                                                                       else "to ask Steam to start it", tool_dir))
+    if snapshot:
+        say("%s (%s): what it left at its exit is in %s" % (app, title, snapshot))
+    c["write_notice"]("needs_steam", app, title, "")
+
+
+def judge(target, tool_dir, root, start_mono, start_wall, end_wall, code=None, env=None, exe=None, log_from=None, asked=None):
+    c = compat()
+    seconds = c["env_int"]("DD_START_FAIL_SECONDS", c["START_FAIL_SECONDS"], 5, 600)
+    limit = c["env_int"]("DD_START_FAIL_LIMIT", c["START_FAIL_LIMIT"], 1, 10)
+    evidence = c["launch_evidence"](c["frames_directory"](), start_mono, start_wall)
+    if evidence != "presented":
+        lines = c["launch_log_lines"](log_from, app=target.appid, since=start_wall)
+        if asked is None and c["steam_link_in_log"](lines):  # the request process was gone before the watcher saw it
+            asked = "a steam:// link, seen in Wine's lines"
+            say(steam_link_said(target, root, asked))
+        if asked is not None:
+            needs_steam(target, tool_dir, root, start_wall, end_wall, code, env, exe, log_from, asked, lines)
+            return
+        api = c["steam_api_fail_in_log"](lines)
+        if api is not None:  # a test case: no request, the game's Steam API said it found no client and the game ended itself
+            say(steam_api_said(target, root, api))
+            needs_steam(target, tool_dir, root, start_wall, end_wall, code, env, exe, log_from, None, lines, api=api)
+            return
+    if evidence == "unknown":
+        return
+    app, life = target.appid, int(end_wall - start_wall)
+    title = c["app_title"](root, app)
+    # a start that closed with status 0 and only showed a 2D window (window_start) is not a failed start
+    window = c["window_start"](code, lines, (), exe) if evidence == "nothing" else None
+    with c["locked"]():
+        path = c["state_path"]("state.json")
+        state = c["read_json"](path)
+        before = c["start_fail_count"](state, app, tool_dir)
+        requests = {a: r for a, r in c["game_requests"]().items() if r is not None and c["valid_game_request"](a, r)}
+        kind, decision, record = c["judge_launch"](state, root, app, tool_dir, int(start_wall), int(end_wall), evidence, requests,
+                                                   seconds, limit, window=window)
+        if kind == "window":
+            said = c["WINDOW_SAID"] % window
+            say("%s (%s): closed after %d s on %s without a frame; %s" % (app, title, life, tool_dir, said))
+            snapshot = c["write_at_exit"](app, title, tool_dir, 0, life, code=code, exe=exe, start_wall=start_wall, log_from=log_from,
+                                          env=env, lines=lines,
+                                          headline="%s (%s): a start that closed without showing a frame; a 2D window only (%s), "
+                                                   "not counted against %s" % (app, title, window, tool_dir),
+                                          why="this start %s" % said)
+            if snapshot:
+                say("%s (%s): what it left at its exit is in %s" % (app, title, snapshot))
+        if kind == "fail":
+            # a move takes the count out of state["start_runs"]; the record keeps it
+            fails = record["fails"] if isinstance(record, dict) and "fails" in record else c["start_fail_count"](state, app, tool_dir)
+            lines = c["launch_log_lines"](log_from, app=target.appid, since=start_wall)
+            reasons = c["exit_reasons"](lines)
+            say("%s (%s): closed after %d s on %s without showing a frame (%d in a row); %s%s" % (
+                app, title, life, tool_dir, fails, c["exit_summary"](code, reasons, lines=lines, exe=exe), c["reasons_text"](reasons)))
+            snapshot = c["write_at_exit"](app, title, tool_dir, fails, life, code=code, exe=exe, start_wall=start_wall,
+                                          log_from=log_from, env=env, lines=lines)
+            if snapshot:
+                say("%s (%s): what it left at its exit is in %s" % (app, title, snapshot))
+            if c["arm_exit_diag"](app):
+                say("%s (%s): %s" % (app, title, c["EXIT_DIAG_SAID"]))
+            # KNOWN-GAME-PICK: a known game on the player's own tool (any tool) gets the one-tap offer instead
+            offer, written = c["offer_known_pick"](state, root, app, tool_dir, requests)
+            if offer is not None:
+                say(c["known_pick_said"](app, offer, written))
+                decision = None  # an offer needs her own pick, so decide_fallback only had "picked" to say: the offer says it
+        if kind == "ok":
+            # a run that closed soon after its first frames gets the diagnostic launch too (LOG-AUDIT); a longer one clears it
+            read = []  # the launch's lines, read at most once (only when the window is open)
+
+            def launch_lines():
+                if not read:
+                    read.append(c["launch_log_lines"](log_from, app=target.appid, since=start_wall))
+                return read[0]
+            armed, reasons = c["exit_diag_after_frames"](app, life, launch_lines, code=code)
+            if armed or reasons:
+                say("%s (%s): closed %d s after its start, after showing frames, on %s; %s%s" % (
+                    app, title, life, tool_dir, c["exit_summary"](code, reasons, lines=launch_lines(), exe=exe),
+                    c["reasons_text"](reasons)))
+            if armed:
+                snapshot = c["write_at_exit"](app, title, tool_dir, 0, life, code=code, exe=exe, start_wall=start_wall,
+                                              log_from=log_from, env=env,
+                                              headline="%s (%s): closed %d s after its start, after showing frames" % (app, title, life),
+                                              why=c["tso_why"](reasons))
+                if snapshot:
+                    say("%s (%s): what it left at its exit is in %s" % (app, title, snapshot))
+                say("%s (%s): %s" % (app, title, c["EXIT_DIAG_SAID"]))
+        if kind == "ok" and before:
+            say("%s (%s): showed frames on %s, so its count of starts without a frame is reset" % (app, title, tool_dir))
+        if decision == "picked":
+            if c["write_notice"]("picked", app, title, "", replace=False):
+                c["remember_pick_notice"](state, app, record["tool"])
+            say("%s (%s): closed before showing anything on Proton Experimental %d times in a row; you picked this tool for it, so "
+                "MaliBridge leaves it as it is" % (app, title, record["fails"]))
+        c["write_json"](path, state)
+    if decision == "switch":
+        say("%s (%s): closed before showing anything on Proton Experimental %d times in a row, so MaliBridge starts it on %s from "
+            "the next launch (its own decision, not yours; a tool you pick for it wins)" % (app, title, record["fails"], record["to"]))
+        c["write_notice"]("switched", app, title, record["to"])
+    elif decision == "missing":
+        say("%s (%s): closed before showing anything on Proton Experimental %d times in a row, but no DroidDeck-Proton is installed "
+            "to move it to; the move waits for one, and the app is asked to get it" % (app, title, record["fails"]))
+        c["write_notice"]("install", app, title, "", reason="failed", replace=False)
+
+
+STEAM_LINK_POLL = 1.0
+STEAM_LINK_KILL_AFTER = 3.0
+# Steamworks asks for the client at the game's start (SteamAPI_RestartAppIfNecessary): the watch reads /proc for the first 180 s
+# of a launch only (Proton's first prefix setup included), so a running game pays nothing for it after that.
+STEAM_LINK_WINDOW = 180.0
+
+
+def steam_link_said(target, root, link):
+    c = compat()
+    return "%s (%s): %s (%s) and closed; this launch has no Steam client to answer it" % (
+        target.appid, c["app_title"](root, target.appid), c["STEAM_LINK_SAID"], link)
+
+
+def steam_api_said(target, root, api):
+    c = compat()
+    return "%s (%s): %s (%s) and closed; this launch has no Steam client" % (
+        target.appid, c["app_title"](root, target.appid), c["STEAM_API_SAID"], api)
+
+
+def watch_steam_links(stop, asked, target, root, program):
+    """RE3-REPRO: in a launch without the Steam client, a game whose Steamworks wants the client asks Steam to start it (a
+    '...\\Steam\\steam.exe steam://run/<id>' process of this prefix) and ends itself; nothing here answers, and the request process
+    keeps the launch alive on a black screen (S10+ 11-09: 365 s, never judged). Once the game's own processes are gone, say it
+    once and end only those request processes (SIGTERM, SIGKILL after 3 s), so the launch ends and judge() names why. Reads
+    $DD_PROC_ROOT (tests: a fake /proc holding only their own children) or /proc, once a second for the launch's first
+    STEAM_LINK_WINDOW seconds (a request seen later is still named from Wine's lines by judge())."""
+    c = compat()
+    proc = os.environ.get("DD_PROC_ROOT") or "/proc"
+    prefix = os.path.join(target.compatdata, "pfx")
+    exe = os.path.basename(program or "")
+    termed, until = {}, time.monotonic() + STEAM_LINK_WINDOW
+    while not stop.wait(STEAM_LINK_POLL):
+        if time.monotonic() > until + (STEAM_LINK_KILL_AFTER + 2 if termed else 0):
+            return  # past the window (and past the SIGKILL of a request ended near its end)
+        try:
+            links, game_alive = c["steam_link_scan"](proc, prefix, exe)
+        except Exception:
+            continue
+        if not links or game_alive:
+            continue
+        if not asked:
+            asked.append(links[0][1])
+            say(steam_link_said(target, root, links[0][1]) + ", so the request is ended")
+        now = time.monotonic()
+        for pid, _ in links:
+            sent = termed.get(pid)
+            try:
+                if sent is None:
+                    termed[pid] = (now, process_start(pid))
+                    os.kill(pid, signal.SIGTERM)
+                elif sent[1] is not None and now - sent[0] >= STEAM_LINK_KILL_AFTER and process_start(pid) == sent[1]:
+                    termed[pid] = (now, None)  # once: the same process (its start time), never a pid used again since
+                    os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+
+
+def process_start(pid):
+    """The process's start time (field 22 of /proc/<pid>/stat), or None when it is gone."""
+    try:
+        with open("/proc/%d/stat" % pid, encoding="utf-8", errors="replace") as f:
+            return f.read().rsplit(") ", 1)[1].split()[19]
+    except (OSError, IndexError):
+        return None
+
+
+def run_judged(entry, argv, env, target, tool_dir, root, program=None):
+    """Runs the tool as a child instead of in place, so that how the game ended can be counted (judge). Signals the session sends
+    go on to the tool; a launch the session or the player stopped is not counted."""
+    stopped = []
+    start_mono, start_wall = time.monotonic(), time.time()
+    try:
+        folder = os.environ.get("DD_DEBUG_DIR") or "/nonexistent"
+        desktop = os.path.join(folder, "desktop.log")  # a desktop session's launch writes there (steam-compatibility session_log_path)
+        log_from = os.path.getsize(desktop if os.environ.get("DD_DESKTOP") == "1" and os.path.isfile(desktop) else
+                                   os.environ.get("DD_LOG") or os.path.join(folder, "session.log"))
+    except OSError:
+        log_from = None
+    parent = os.getpid()
+
+    def tied_to_parent():
+        # Killed with this process, as it was when the tool ran in its place (os.execve): a session that kills this pid
+        # outright must not leave the game running without it.
+        try:
+            import ctypes
+            ctypes.CDLL(None, use_errno=True).prctl(1, signal.SIGKILL, 0, 0, 0)  # PR_SET_PDEATHSIG
+        except (OSError, AttributeError):
+            pass
+        if os.getppid() != parent:
+            os._exit(1)
+
+    child = subprocess.Popen(argv, executable=entry, env=env, preexec_fn=tied_to_parent)
+
+    def forward(signum, _frame):
+        stopped.append(signum)
+        try:
+            child.send_signal(signum)
+        except OSError:
+            pass
+
+    for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGQUIT):
+        signal.signal(signum, forward)
+    # the spam watch of the launch log defaults (steam-compatibility LogSpamWatch): a look at session.log's size every 5 s
+    watching = threading.Event()
+
+    def watch():
+        c, spam = compat(), None
+        while not watching.wait(5):
+            spam = spam or c["LogSpamWatch"]()
+            if spam.feed(time.monotonic()) and c["log_defaults_off"](target.appid):
+                say("%s: %s" % (target.appid, c["LOG_SPAM_SAID"]))
+            try:
+                for line in c["cap_exit_diag_logs"]():  # the exit diagnostics' Proton log: cut at 32 MB
+                    say("%s: %s" % (target.appid, line))
+            except Exception as e:
+                say("could not check the exit diagnostics' size (%s)" % e)
+
+    threading.Thread(target=watch, name="log-spam-watch", daemon=True).start()
+    asked = []
+    threading.Thread(target=watch_steam_links, args=(watching, asked, target, root, program), name="steam-link-watch",
+                     daemon=True).start()
+    code = child.wait()
+    watching.set()
+    try:
+        c = compat()
+        for line in c["cap_exit_diag_logs"]():
+            say("%s: %s" % (target.appid, line))
+        line = c["collect_crash_reports"](since=start_wall)
+        if line:
+            say("%s: %s" % (target.appid, line))
+    except Exception as e:
+        say("could not check the exit diagnostics or Proton's crash reports (%s)" % e)
+    launch_dir = os.environ.get("DD_LAUNCH_DIR")
+    if not stopped and not (launch_dir and os.path.exists(os.path.join(launch_dir, "steam-stop"))):
+        try:
+            judge(target, tool_dir, root, start_mono, start_wall, time.time(), code=code, env=env,
+                  exe=program, log_from=log_from, asked=asked[0] if asked else None)
+        except Exception as e:
+            say("could not judge how %s ended (%s)" % (target.appid, e))
+    return code if code >= 0 else 128 - code
 
 
 class Target:
@@ -431,6 +786,17 @@ def environment(env, target, tool_folder, root, window=False, game_id=None):
     return env
 
 
+def client_free(env, app):
+    """[env] for the program: an --app launch has no Steam client behind it, and says so to droiddeck-game-env (DD_NO_STEAM_CLIENT,
+    ledger 347: an added game then gets no Proton Steam bridge in front of its own files)."""
+    env = dict(env)
+    if app is not None:
+        env["DD_NO_STEAM_CLIENT"] = "1"
+    else:
+        env.pop("DD_NO_STEAM_CLIENT", None)
+    return env
+
+
 def windows_path(path, compatdata=None):
     if compatdata:
         drive = os.path.join(compatdata, "pfx", "drive_c")
@@ -518,11 +884,25 @@ def main(argv):
     available = tools(root)
     name, why = choose_tool(target.appid, mapping(root), available)
     if name is None:
+        register_tools(root)
+        available = tools(root)
+        name, why = choose_tool(target.appid, mapping(root), available)
+    if name is None:
         say("no Proton is installed yet; open Steam once and it is downloaded for you")
         return 69
+    lost = replaced_pick(target.appid, mapping(root), available, name)
+    if lost:
+        try:  # a note never stops the launch
+            compat()["note_replaced"]([{"app": str(target.appid), "what": "proton", "pick": lost, "to": name,
+                                        "reason": compat()["replaced_reason"](lost, {n.lower() for n in available})}], root)
+        except Exception as error:
+            say("replaced pick not noted (%s)" % error)
+    own, own_why = planned_tool(target, mapping(root), available, root)
+    if own in available:
+        name, why = own, own_why
     folder, command = available[name]
     os.makedirs(target.compatdata, exist_ok=True)
-    env = environment(os.environ, target, folder, root, window, game_id)
+    env = client_free(environment(os.environ, target, folder, root, window, game_id), app)
     env.update(extra)
     if app is None and verb == VERB:
         env["DROIDDECK_DESKTOP_PROGRAM"] = program
@@ -533,7 +913,10 @@ def main(argv):
     except OSError:
         os.chdir(os.path.dirname(program))
     entry = os.path.join(folder, command)
-    os.execve(entry, [entry, verb] + arguments(program, args, desktop, target.compatdata), env)
+    argv = [entry, verb] + arguments(program, args, desktop, target.compatdata)
+    if judged(app, target):
+        return run_judged(entry, argv, env, target, os.path.basename(folder), root, program)
+    os.execve(entry, argv, env)
 
 
 if __name__ == "__main__":

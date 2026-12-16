@@ -1,20 +1,27 @@
 #!/usr/bin/python3
 import fcntl
+import collections
 import hashlib
 import json
 import os
 import platform
 import re
+import shlex
 import runpy
+import shutil
 import signal
 import stat
 import struct
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 GAME_PREFIX = "DROIDDECK_GAME_"
+# The game's own value of a variable the session sets for its client (DROIDDECK_GAME_<KEY>; empty = not set for games). MESA_NO_ERROR:
+# the app's "Skip GL error checks" is for the client interface and Chromium apps; games keep Mesa's GL error checks (idea from
+# DroidDeck #2562, MaxsTechReview, rebuilt here).
 GAME_SPLIT_KEYS = ("TU_DEBUG", "MESA_NO_ERROR")
 CHROMIUM_FILES = {"chrome-sandbox", "chrome_100_percent.pak", "v8_context_snapshot.bin"}
 SYNC_KEYS = ("DD_SYNC", "DD_SYNC_FALLBACK", "DD_FSYNC_FIRST", "DD_SYNC_MIN_NOFILE", "PROTON_NO_ESYNC", "PROTON_NO_FSYNC", "PROTON_NO_NTSYNC", "WINEESYNC")
@@ -102,6 +109,8 @@ STORE_SIDECAR = ".droiddeck-store.json"
 
 
 def store_game_exe(exe):
+    """The game's own exe for a store title started through .droiddeck-launch.bat (the validated 'exe' of the
+    .droiddeck-store.json beside it), so exe-based fixes see the game; any other path comes back unchanged."""
     if os.path.basename(exe).lower() != STORE_LAUNCHER:
         return exe
     folder = os.path.dirname(exe)
@@ -151,11 +160,12 @@ def game_files(exe):
 
 class Game:
 
-    def __init__(self, exe, args, app_id=""):
+    def __init__(self, exe, args, app_id=None, bridge=False):
         exe = store_game_exe(exe)
         self.exe = exe
         self.args = args
         self.app_id = app_id
+        self.bridge = bridge
         self.stem = os.path.splitext(os.path.basename(exe))[0].lower()
         self.files = game_files(exe)
 
@@ -187,6 +197,47 @@ def unity_memory_ordering(game):
         return {"FEX_TSOENABLED": "1"}, [], "Unity: FEX with TSO"
 
 
+# Main TSO and the half barriers on, the slow vector and memcpy ordering off: the ordering a game
+# needs when its threads hand data to each other without the fences x86 never needed.
+ORDERED_FEX = {"FEX_TSOENABLED": "1", "FEX_HALFBARRIERTSOENABLED": "1"}
+
+
+def is_re_engine(game):
+    return "re_chunk_000.pak" in game.files
+
+
+@fix
+def re_engine_memory_ordering(game):
+    """RE Engine games (RE2/3/4/7/8, DMC5, Monster Hunter Rise...) hang minutes in with a Wine
+    critical-section error when x86 memory ordering is not kept (box64 issue 1124: frequent at
+    STRONGMEM=0, rare at 1). Main TSO and the half barriers stay on whatever the general FEX
+    preset says; a game's own FEX preset still wins."""
+    if is_re_engine(game):
+        return ORDERED_FEX, [], "RE Engine: FEX main TSO and half barriers kept on (it hangs without)"
+
+
+# The FEX choices DROIDDECK_CPU_PRESETS=off turns off (the .NET and Unity ones predate the switch and stay).
+CPU_FIXES = (re_engine_memory_ordering,)
+CPU_PRESETS = "DROIDDECK_CPU_PRESETS"
+CPU_LEVELS = ("off", "on")
+
+
+def cpu_preset_level(env, app_id, path):
+    """DROIDDECK_CPU_PRESETS from the game's own environment, else the shared one, else the
+    session's: off (no per-engine FEX choice) or on (the default: what keeps a game from hanging)."""
+    value = env.get(CPU_PRESETS)
+    try:
+        with open(path, encoding="utf-8") as source:
+            config = json.load(source)
+        value = config.get("shared", {}).get(CPU_PRESETS, value)
+        value = config.get("games", {}).get(app_id, {}).get(CPU_PRESETS, value)
+    except (OSError, ValueError, AttributeError):
+        pass
+    value = (value or "on").strip().lower() if isinstance(value, str) or value is None else "on"
+    value = {"0": "off", "false": "off", "no": "off", "1": "on", "true": "on", "yes": "on"}.get(value, value)
+    return value if value in CPU_LEVELS else "on"
+
+
 @fix
 def godot_vulkan(game):
     if is_godot(game) and not game.has_arg("--rendering-driver"):
@@ -205,6 +256,49 @@ def godot_sentry(game):
 def d3dgear_hook(game):
     if "d3dgear64.dll" in game.files:
         return {"WINEDLLOVERRIDES": "d3dgear64=d"}, [], "D3DGear capture hook off (it stops the game drawing)"
+
+
+@fix
+def unity_webrtc_cuda(game):
+    """Unity's WebRTC plugin (<game>_Data/Plugins[/x86_64]/webrtc.dll) delay-loads NVIDIA's nvcuda.dll for hardware
+    video encoding. Windows without an NVIDIA GPU has no nvcuda.dll and the plugin goes on without it; Wine ships a
+    builtin stub, the plugin takes it as present, calls a function the stub lacks and the delay-load raises 0xc06d007f
+    (Overcooked! 2, Xbox copy: closed right after its logo). No phone has an NVIDIA GPU: the stub is turned off."""
+    if "unityplayer.dll" not in game.files:
+        return None
+    data = os.path.join(os.path.dirname(game.exe), os.path.splitext(os.path.basename(game.exe))[0] + "_Data", "Plugins")
+    for folder in (data, os.path.join(data, "x86_64")):
+        try:
+            if any(e.name.lower() == "webrtc.dll" for e in os.scandir(folder)):
+                return {"WINEDLLOVERRIDES": "nvcuda=d"}, [], "Unity WebRTC plugin: no CUDA stub (Wine's nvcuda made it crash at start)"
+        except OSError:
+            continue  # no such Plugins folder: nothing to check there
+    return None
+
+
+# Microsoft's native d3dx9_43.dll gives these games wrong world matrices under FEX (PR #35, yujikaido, RP4 Pro: Ys Origin's
+# rooms white, Ys: The Oath in Felghana's world NaN with only the HUD drawn); Wine's builtin d3dx9_43 draws both right. Per
+# title only: another game may need something the builtin lacks.
+BUILTIN_D3DX9_GAMES = {"207350": "Ys Origin", "207370": "Ys: The Oath in Felghana"}
+BUILTIN_D3DX9_EXES = {"yso_win": "Ys Origin", "ysf_win": "Ys: The Oath in Felghana"}
+
+
+@fix
+def ys_builtin_d3dx9(game):
+    name = BUILTIN_D3DX9_GAMES.get(game.app_id or "") or BUILTIN_D3DX9_EXES.get(game.stem)
+    if name:
+        return {"WINEDLLOVERRIDES": "d3dx9_43=b"}, [], "%s: Wine's own d3dx9_43 (the native one's matrices come out wrong under FEX)" % name
+
+
+@fix
+def slay_the_spire_java(game):
+    """Slay the Spire (646570, its Windows build: SlayTheSpire.exe starts jre\\bin\\javaw.exe) closed ~7 s after its first frames
+    on every start (a player, Dimensity 9500): Java's JIT-compiled code under FEX. -Xint (no JIT) ran but stuttered for good;
+    his run with C1 only (-XX:TieredStopAtLevel=1) and FEX_SMCCHECKS=full (FEX re-checks code that Java rewrites) stuttered a few
+    minutes, then ran much better (11-03/11-04). Both, for this title only; a player's own value wins."""
+    if game.app_id == "646570" or game.stem == "slaythespire":
+        return ({"FEX_SMCCHECKS": "full", "JAVA_TOOL_OPTIONS": "-XX:TieredStopAtLevel=1"}, [],
+                "Slay the Spire: Java's code compiler limited to C1 and FEX checks rewritten code (it closed at start)")
 
 
 @fix
@@ -260,6 +354,23 @@ def inno_setup_stability(game):
     if is_inno_setup(game.exe):
         return STABILITY_FEX, [], "Inno Setup installer: FEX Stability settings (under Performance + TSO the 32-bit setup stub corrupts its own paths)"
 
+@fix
+def resident_evil5_protector(game):
+    """Resident Evil 5 (21690; Launcher.exe starts re5dx9.exe or re5dx10.exe beside it) ends itself ~0.6 s after its protector's
+    loader starts on FEX, every start, no frame, no message (Galaxy A34: a player log, exit-diag/steam-21690.log:8785
+    'NtTerminateProcess ... exit_code 54930661' from the game's own thread, no exception before it; 12 starts on 4 Protons).
+    The loader is Delphi code (the Enigma Protector) with a virtual-machine check. The hypervisor bit (FEXCore CPUID.cpp Function_01h)
+    stays hidden for this title as harmless; that the check needs it is not shown (no CPUID in the protector's executed blocks,
+    RE5-N4 IR1). Full 80-bit x87 was set here too as a guess
+    for its 8-byte x87 copies; the start failures were FEX's missing 0x82 decode and #DE (ledger 362), and 80-bit x87 made
+    gameplay 4x slower (ledger 365: 5.8 fps forced vs 24-28.5 fps reduced at the same spot, the protector started fine), so x87
+    stays at the shared reduced precision.
+    For this title only; a player's own per-game value wins."""
+    if game.app_id == "21690" or {"re5dx9.exe", "re5dx10.exe"} & game.files:
+        return ({"FEX_HIDEHYPERVISORBIT": "1"}, [],
+                "Resident Evil 5: FEX shows no hypervisor bit (its protector closed the game at start)")
+
+
 
 @fix
 def doom_2016_swapchain_images(game):
@@ -291,9 +402,319 @@ def black_ops_ii_steam_exec(game):
 
 
 @fix
-def little_nightmares_threads(game):
+def little_nightmares_render_thread(game):
+    """umu-protonfixes' fix for Little Nightmares (424840) is one line, append_argument('-onethread'), written
+    for desktops where the game crashed with more than one CPU thread. On phones it puts the game and its
+    renderer on one thread (R353, D9500 ~10 fps; +12.7% without it on a Retroid Pocket Duo, and the X8 Pro ran it
+    without it). Protonfixes off for this exe drops exactly that argument. Little Nightmares II has no protonfix."""
     if game.stem == "littlenightmares":
-        return {"PROTONFIXES_DISABLE": "1"}, [], "Little Nightmares: umu-protonfixes off (its -onethread puts the game and renderer on one thread)"
+        return {"PROTONFIXES_DISABLE": "1"}, [], "Little Nightmares: umu-protonfixes off (its only fix, -onethread, runs game and renderer on one thread)"
+
+
+@fix
+def caravan_sandwitch_feature_level(game):
+    if "caravansandwitch.exe" in game.files or game.stem == "caravansandwitch-win64-shipping":
+        return {"VKD3D_FEATURE_LEVEL": "12_1"}, [], "Caravan SandWitch: D3D12 feature level 12_1 (12_2 hands it mesh shader pipelines vkd3d-proton cannot build)"
+
+
+@fix
+def robocop_rogue_city_feature_level(game):
+    """vkd3d-proton turns mesh shaders off on Adreno, but 12_2 still advertises them, and UE5 then builds mesh
+    pipelines with no pipeline layout that crash Turnip on launch."""
+    if "robocop.exe" in game.files or game.stem == "robocop-win64-shipping":
+        return {"VKD3D_FEATURE_LEVEL": "12_1"}, [], "RoboCop: Rogue City: D3D12 feature level 12_1"
+
+
+@fix
+def reskate_feature_level(game):
+    if "skate.exe" in game.files and "reskate.dll" in game.files:
+        return {"VKD3D_FEATURE_LEVEL": "12_1"}, [], "ReSkate (skate.): D3D12 feature level 12_1"
+
+
+@fix
+def cyberpunk_feature_level(game):
+    if game.stem == "cyberpunk2077" or (
+        game.stem == "redprelauncher"
+        and os.path.isfile(os.path.join(os.path.dirname(game.exe), "bin", "x64", "Cyberpunk2077.exe"))
+    ):
+        return {"VKD3D_FEATURE_LEVEL": "12_1"}, [], "Cyberpunk 2077: D3D12 feature level 12_1"
+
+
+HPL_SHADOW_GAMES = {
+    "282140": "SOMA",
+    "57300": "Amnesia: The Dark Descent",
+    "239200": "Amnesia: A Machine for Pigs",
+}
+
+
+@fix
+def hpl_shadow_maps(game):
+    name = HPL_SHADOW_GAMES.get(game.app_id or "")
+    if name and game.bridge:
+        return ({"MESA_EXTENSION_OVERRIDE": "-GL_ATI_fragment_shader"}, [],
+                "%s (HPL engine): GL_ATI_fragment_shader hidden on the Mali bridge, so its shadow maps work on Zink" % name,
+                "%s (HPL engine): GL_ATI_fragment_shader left as the player set it in MESA_EXTENSION_OVERRIDE "
+                "(nothing added)" % name)
+
+
+TILER_OFF_GAMES = {
+    "1332010": "Stray",
+}
+
+
+@fix
+def dxvk_tiler_mode_off(game):
+    name = TILER_OFF_GAMES.get(game.app_id or "")
+    if name and game.bridge:
+        return ({"DXVK_CONFIG": "dxvk.tilerMode=False"}, [],
+                "%s: DXVK tiler mode off on the Mali bridge, so the GPU doesn't wait on the render thread" % name,
+                "%s: DXVK tiler mode left as the player set it in DXVK_CONFIG (nothing added)" % name)
+
+
+# DX11 games whose graphics UAV barriers made DXVK end the render pass at nearly every draw (Mali is a tiler: each end and
+# begin stores and loads every attachment). Lies of P DX11 on a G925 tablet (r49p1, 11-25 A B B A, GPU profile):
+# 'pass 1280x720 c6 ... load 0xbf' ~280 times a frame with only barriers between ('idle/barriers x20009, 0 commands' per
+# 5 s), 14.2 fps; with d3d11.relaxedGraphicsBarriers 112 passes per 5 s, 22.3 fps, the same picture. DXVK reads it on the
+# DX11 path only (vkd3d-proton ignores DXVK_CONFIG). Per game: relaxed UAV ordering can show in a game that needs it.
+RELAXED_UAV_GAMES = {
+    "1627720": "Lies of P",
+}
+
+
+@fix
+def dxvk_relaxed_graphics_barriers(game):
+    name = RELAXED_UAV_GAMES.get(game.app_id or "")
+    if name and game.bridge:
+        return ({"DXVK_CONFIG": "d3d11.relaxedGraphicsBarriers=True"}, [],
+                "%s: DXVK's graphics UAV barriers relaxed on the Mali bridge, so its main pass is not split at every draw" % name,
+                "%s: DXVK's graphics UAV barriers left as the player set them in DXVK_CONFIG (nothing added)" % name)
+
+
+# D3D11 games that refuse feature level 11_0 ("You need at least D3D_FEATURE_LEVEL_11_1"). DXVK
+# offers 11_1 only with vertexPipelineStoresAndAtomics, which no Mali driver reports (so the bridge
+# reports it off; r44p1 and older lack logicOp, the other 11_1 need, too); d3d11.maxFeatureLevel takes
+# precedence over that check. Per game: a game that runs at 11_0 today and asks for 11_1 first would be
+# moved to 11_1 by a blanket setting. Listed games get it from their first start; any other title gets it
+# once its own DXVK log, from the diagnostic launch after a start without a frame, shows it stopped at
+# 11_0 (learned_fl11_1), and keeps it (<compat>/fl11_1/<app>). A title that runs is never touched.
+FL11_1_GAMES = {
+    "1593500": ("God of War", "gow"),
+}
+
+
+def exe_names(exe, name, limit=512 << 20, chunk=4 << 20):
+    """True when the executable carries the game's name (ASCII or UTF-16, as a window title or version
+    resource does). Read in chunks, stopping at the first hit; a file it cannot read names nothing."""
+    needles = [name.encode("ascii"), name.encode("utf-16-le")]
+    keep = max(len(n) for n in needles) - 1
+    try:
+        with open(exe, "rb") as source:
+            tail, seen = b"", 0
+            while seen < limit:
+                block = source.read(chunk)
+                if not block:
+                    return False
+                window = tail + block
+                if any(n in window for n in needles):
+                    return True
+                tail, seen = window[-keep:], seen + len(block)
+    except OSError as error:
+        print("droiddeck-game-env: could not read %s (%s)" % (exe, error), file=sys.stderr)
+    return False
+
+
+def app_id_beside(game):
+    """The Steam app id a file beside the executable names (steam_appid.txt, or AppId= in flt.ini)."""
+    folder = os.path.dirname(game.exe)
+    for name, pattern in (("steam_appid.txt", r"\s*([0-9]{1,10})\s*"), ("flt.ini", r"(?ims).*?^\s*AppId\s*=\s*([0-9]{1,10})\s*$.*")):
+        if name not in game.files:
+            continue
+        try:
+            real = next((n for n in os.listdir(folder) if n.lower() == name), name)
+            with open(os.path.join(folder, real), encoding="utf-8", errors="replace") as source:
+                match = re.fullmatch(pattern, source.read(4096))
+        except OSError:
+            continue
+        if match:
+            return match.group(1)
+    return None
+
+
+FL11_1_DIR = "fl11_1"
+FL11_1_LOG_MAX = 16 << 20
+FL11_1_NAMED = "D3D11InternalCreateDevice: Maximum supported feature level: "
+
+
+def compat_root(home=None):
+    return os.path.join(str(home or Path.home()), ".local/share/droiddeck-compat")
+
+
+def dxvk_wants_fl11_1(text):
+    """Why DXVK's own log (DXVK_LOG_LEVEL=info) shows the game stopping at feature level 11_0 for want of 11_1, or None.
+    The last device made counts. DXVK 1.10.3+ logs these lines (d3d11_main.cpp D3D11InternalCreateDevice)."""
+    at = text.rfind(FL11_1_NAMED)
+    if at < 0:
+        return None
+    first, _, rest = text[at + len(FL11_1_NAMED):].partition("\n")
+    if first.strip() != "D3D_FEATURE_LEVEL_11_0":
+        return None  # DXVK offered more (or less): 11_1 is not what was missing
+    if re.search(r"Minimum required feature level D3D_FEATURE_LEVEL_11_1 not supported", rest):
+        return "DXVK made no device: the game asks for at least D3D_FEATURE_LEVEL_11_1"
+    if "Using feature level D3D_FEATURE_LEVEL_11_0" in rest and "Presenter:" not in rest:
+        return "the game took a feature level 11_0 device and closed before making a swapchain"
+    return None
+
+
+def remember_diag_logs(app_id, path, home=None):
+    """Called when the diagnostic launch is taken: where its DXVK logs go and since when, so the launch after it can
+    read what this title's game said (an exit-diag folder holds every diagnostic launch of that session)."""
+    if not path or not os.path.isabs(path):
+        return
+    folder = os.path.join(compat_root(home), "exit-diag")
+    try:
+        with open(os.path.join(folder, app_id + ".logs.tmp"), "w", encoding="utf-8") as out:
+            json.dump({"dir": path, "since": time.time()}, out)
+        os.replace(os.path.join(folder, app_id + ".logs.tmp"), os.path.join(folder, app_id + ".logs"))
+    except OSError:
+        pass
+
+
+def diag_d3d11_logs(app_id, home=None):
+    """The <exe>_d3d11.log files this title's diagnostic launch wrote: its marks still there (no run showed frames
+    since), written from its start until the next diagnostic launch into the same folder began."""
+    folder = os.path.join(compat_root(home), "exit-diag")
+    if not os.path.exists(os.path.join(folder, app_id + ".used")):
+        return []
+    marks = {}
+    try:
+        for name in os.listdir(folder):
+            if name.endswith(".logs") and len(name) <= 32:
+                try:
+                    with open(os.path.join(folder, name), encoding="utf-8") as source:
+                        mark = json.loads(source.read(4096))
+                    marks[name[:-5]] = (str(mark["dir"]), float(mark["since"]))
+                except (OSError, ValueError, KeyError, TypeError):
+                    continue
+    except OSError:
+        return []
+    if app_id not in marks:
+        return []
+    path, since = marks[app_id]
+    until = min([s for a, (p, s) in marks.items() if a != app_id and p == path and s > since], default=float("inf"))
+    found = []
+    try:
+        with os.scandir(path) as entries:
+            for entry in entries:
+                if entry.name.lower().endswith("_d3d11.log") and entry.is_file(follow_symlinks=False):
+                    stat = entry.stat(follow_symlinks=False)
+                    if since - 2 <= stat.st_mtime < until:
+                        found.append((entry.path, stat.st_size))
+    except OSError:
+        return []
+    return sorted(found)
+
+
+def learned_fl11_1(app_id, home=None):
+    """(why, log) for a title whose own DXVK log showed it needs feature level 11_1, remembered from then on; or None."""
+    if not app_id or not re.fullmatch(r"[0-9]+", app_id):
+        return None
+    flag = os.path.join(compat_root(home), FL11_1_DIR, app_id)
+    try:
+        with open(flag, encoding="utf-8") as source:
+            why, _, log = source.read(4096).partition("\n")
+        return why, log.strip()
+    except OSError:
+        pass
+    for log, size in diag_d3d11_logs(app_id, home):
+        if size > FL11_1_LOG_MAX:
+            continue  # not read whole: a swapchain line past the read part would go unseen
+        try:
+            with open(log, encoding="utf-8", errors="replace") as source:
+                why = dxvk_wants_fl11_1(source.read())
+        except OSError:
+            continue
+        if why:
+            try:
+                os.makedirs(os.path.dirname(flag), exist_ok=True)
+                with open(flag + ".tmp", "w", encoding="utf-8") as out:
+                    out.write("%s\n%s\n" % (why, log))
+                os.replace(flag + ".tmp", flag)
+            except OSError:
+                pass
+            return why, log
+    return None
+
+
+@fix
+def d3d11_feature_level_11_1(game):
+    if not game.bridge:
+        return None
+    entry = FL11_1_GAMES.get(game.app_id or "")
+    if not entry:
+        learned = learned_fl11_1(game.app_id)
+        if learned:
+            return ({"DXVK_CONFIG": "d3d11.maxFeatureLevel=11_1"}, [],
+                    "app %s: D3D11 feature level 11_1 offered on the Mali bridge (its diagnostic start stopped at 11_0: %s; %s)"
+                    % (game.app_id, learned[0], learned[1]),
+                    "app %s: D3D11 feature level left as the player set it in DXVK_CONFIG (nothing added; 11_1 would be "
+                    "offered: %s)" % (game.app_id, learned[0]))
+    if not entry:
+        named = [e for e in FL11_1_GAMES.items() if e[1][1] == game.stem]
+        if named:
+            app_id, (name, _) = named[0]
+            beside = app_id_beside(game)
+            if beside == app_id or (beside is None and exe_names(game.exe, name)):
+                entry = named[0][1]
+            else:
+                # Same file name, but nothing says it is this game: said, so a log shows why 11_0 stayed.
+                print("droiddeck-game-env: %s is not taken for %s (%s); D3D11 feature level left at the default"
+                      % (os.path.basename(game.exe), name,
+                         "the id file beside it names %s" % beside if beside else "no id file beside it and no %r in it" % name),
+                      file=sys.stderr)
+    if entry:
+        name = entry[0]
+        return ({"DXVK_CONFIG": "d3d11.maxFeatureLevel=11_1"}, [],
+                "%s: D3D11 feature level 11_1 offered on the Mali bridge (the game will not start at 11_0)" % name,
+                "%s: D3D11 feature level left as the player set it in DXVK_CONFIG (nothing added)" % name)
+
+
+def add_words(own, words):
+    """The player's MESA_EXTENSION_OVERRIDE with the fix's words added; an extension the player names stays theirs."""
+    own_words = (own or "").split()
+    named = {w.lstrip("+-") for w in own_words}
+    added = [w for w in words.split() if w.lstrip("+-") not in named]
+    return " ".join(own_words + added)
+
+
+def add_dxvk_options(own, options):
+    """The player's DXVK_CONFIG with the fix's options added; an option the player sets stays theirs."""
+    def key(entry):
+        return entry.split("=", 1)[0].strip()
+    own = (own or "").strip().rstrip(";").strip()
+    named = {key(e) for e in own.split(";") if e.strip()}
+    added = [e.strip() for e in options.split(";") if e.strip() and key(e) not in named]
+    return "; ".join(([own] if own else []) + added)
+
+
+ADDED_FIXES = {
+    "MESA_EXTENSION_OVERRIDE": add_words,
+    "DXVK_CONFIG": add_dxvk_options,
+}
+
+
+class Note(str):
+    """A fix's session log line, with the line said instead when the player's value already had everything."""
+    def __new__(cls, text, names=(), kept=None):
+        note = super().__new__(cls, text)
+        note.names = frozenset(names)
+        note.kept = kept
+        return note
+
+    def line(self, kept_names):
+        added = [name for name in self.names if name in ADDED_FIXES]
+        if self.kept and added and all(name in kept_names for name in added):
+            return self.kept
+        return str(self)
 
 
 def names_module(overrides, names):
@@ -304,6 +725,10 @@ def names_module(overrides, names):
 
 
 def keyboard_helper_off(env):
+    # MaliBridge: upstream #2595 (tabtip.exe off for every game) is held back until measured on our line;
+    # DD_UPSTREAM_TABTIP_OFF=1 (droiddeck-env) turns it on.
+    if env.get("DD_UPSTREAM_TABTIP_OFF") != "1":
+        return None
     if env.get("SteamDeck") == "1" or names_module(env.get("WINEDLLOVERRIDES"), {"tabtip.exe"}):
         return None
     own = env.get("WINEDLLOVERRIDES")
@@ -426,6 +851,457 @@ def ubisoft_overlay_off(env):
         print("droiddeck-game-env: Ubisoft Connect overlay left as is (%s)" % error, file=sys.stderr)
 
 
+# Proton's migrate_user_paths (every Proton launch, in setup_prefix; Valve proton `def migrate_user_paths`, DroidDeck-Proton
+# 11-11.10 line 1203) merges each XP-style user folder of the prefix into its new place and then renames it to '<name> BACKUP'
+# when it is a real folder (not Proton's symlink). If an earlier move (another Proton, an older build) left '<name> BACKUP' and it
+# is not an empty folder, os.rename fails ("[Errno 39] Directory not empty") and every launch of that game ends in Proton's
+# traceback before the exe starts (H101, a player log Brotato: 12 starts, 4 s each). The stale BACKUP is moved aside to
+# '<name> BACKUP <time>' so Proton's rename finds its name free. Nothing is deleted: saves can be in either folder.
+USER_PATHS = ("drive_c/users/steamuser/Local Settings/Application Data",
+              "drive_c/users/steamuser/Application Data",
+              "drive_c/users/steamuser/My Documents")
+
+
+def _blocks_rename(old, backup):
+    """Whether os.rename(old, backup) fails: `backup` exists and is not an empty folder that a folder `old` may replace.
+    A file `old` over a file `backup` would succeed, but would drop the old BACKUP file, so that counts too."""
+    if not os.path.lexists(backup):
+        return False
+    if os.path.isdir(old) and os.path.isdir(backup) and not os.path.islink(backup):
+        try:
+            return bool(os.listdir(backup))
+        except OSError:
+            return True
+    return True
+
+
+def free_user_path_backups(env, stamp=None):
+    """Moves a stale '<name> BACKUP' aside where Proton's rename of '<name>' would fail; returns the session.log line, or None."""
+    compat = env.get("STEAM_COMPAT_DATA_PATH", "")
+    if not compat:
+        return None
+    prefix = os.path.join(compat, "pfx")
+    if not os.path.isdir(prefix):
+        return None
+    stamp = stamp or time.strftime("%Y%m%d-%H%M%S")
+    moved, failed = [], []
+    for rel in USER_PATHS:
+        old = os.path.join(prefix, rel)
+        backup = old + " BACKUP"
+        if not os.path.lexists(old) or os.path.islink(old) or not _blocks_rename(old, backup):
+            continue
+        aside, n = "%s %s" % (backup, stamp), 2
+        while os.path.lexists(aside):
+            aside, n = "%s %s-%d" % (backup, stamp, n), n + 1
+        try:
+            os.rename(backup, aside)
+            moved.append("'%s' -> '%s'" % (os.path.basename(backup), os.path.basename(aside)))
+        except OSError as error:
+            failed.append("'%s' (%s)" % (os.path.basename(backup), error.strerror or error))
+    if not moved and not failed:
+        return None
+    line = "prefix user folders: "
+    if moved:
+        line += "moved a stale backup aside so Proton can finish moving the old user folders (nothing deleted): " + ", ".join(moved)
+    if failed:
+        line += ("; " if moved else "") + "could not move aside: " + ", ".join(failed)
+    return line
+
+
+# Capcom's MT Framework PC games (Resident Evil 5 21690, Resident Evil 6 and its benchmark 229950, ...) keep [CPU] JobThread
+# in Documents/CAPCOM/<game>/config.ini, written on the first start from the reported core count (RE5 8, RE6 benchmark 7 on an
+# 8-core phone). Under FEX every job hand-off is a sleep/wake through Wine, and with 8 job threads the hand-offs cost more than the
+# parallel work gives: RE5 Ch1-1 on a G720 tablet ran 26 fps at 8, 33 at 4, 58.6 at 2 job threads, CPU per frame 78 -> 40 ms
+# (FIXES ledger 373); a phone with fewer than 4 cores online gets 1. Only the game's own default is lowered, once; a marker beside the file remembers it, so a value the player
+# sets later (even 8 again) is theirs and is never touched.
+MT_JOB_THREADS = 2
+MT_JOB_MARKER = ".droiddeck-jobthread"
+
+
+def mt_framework_job_threads(env, cores=None, wanted=None):
+    """Lowers MT Framework's default JobThread in this prefix's Capcom config files; returns the session.log lines.
+    2 job threads, or 1 while fewer than 4 cores are online (the main thread and the render thread need the others)."""
+    if wanted is None:
+        wanted = 1 if len(online_cores()) < 4 else MT_JOB_THREADS
+    compat = env.get("STEAM_COMPAT_DATA_PATH", "")
+    folder = os.path.join(compat, "pfx/drive_c/users/steamuser/Documents/CAPCOM") if compat else ""
+    if not folder or not os.path.isdir(folder):
+        return []
+    counts = {cores} if cores else set()
+    if not cores:  # the game counted the cores at its first start; a phone may park some later ('online' drops, 'possible' stays)
+        try:
+            with open("/sys/devices/system/cpu/possible") as f:
+                counts.add(len(parse_cores(f.read().strip()) or ()))
+        except OSError:
+            pass
+        counts.add(len(online_cores()))
+        counts.discard(0)
+        cores = max(counts)
+    defaults = {n for c in counts for n in (c, c - 1)}
+    lines = []
+    for game in sorted(os.listdir(folder)):
+        ini = os.path.join(folder, game, "config.ini")
+        marker = ini + MT_JOB_MARKER
+        try:
+            with open(ini, "rb") as source:
+                data = source.read()
+            match = re.search(rb"(?m)^\[CPU\][^\[]*?^JobThread=(\d+)", data)
+            if not match or os.path.lexists(marker):
+                if match and os.path.isfile(marker):
+                    with open(marker, encoding="utf-8") as f:
+                        mine = f.read().split()
+                    if mine[:2] == ["set", str(wanted)] and int(match.group(1)) != wanted:
+                        with open(marker, "w", encoding="utf-8") as f:  # the player changed it: theirs from now on
+                            f.write("player %s\n" % match.group(1).decode())
+                continue
+            value = int(match.group(1))
+            if value <= wanted or value not in defaults:
+                continue
+            new = data[:match.start(1)] + str(wanted).encode() + data[match.end(1):]
+            temp = ini + ".droiddeck-new"
+            with open(temp, "wb") as target:
+                target.write(new)
+            shutil.copymode(ini, temp)
+            os.replace(temp, ini)
+            with open(marker, "w", encoding="utf-8") as f:
+                f.write("set %d was %d\n" % (wanted, value))
+            lines.append("MT Framework job threads in %s: %d -> %d (the game's default for %d cores; "
+                         "a value you set yourself is kept)" % (game, value, wanted, value + (value in {c - 1 for c in counts} and value not in counts)))
+        except (OSError, ValueError) as error:
+            lines.append("MT Framework job threads in %s left as is (%s)" % (game, error))
+    return lines
+
+
+# Resident Evil 5 (21690) closes itself ~1.3 s after start through its copy protection unless FEX decodes x86 0x82 and raises
+# #DE on divide errors (FIXES ledger 362). MaliBridge's FEX build (libwow64fex.dll 890ad6f7, fex fix/wow64-divide-error d7aa86313)
+# ships in the APK; it goes into DroidDeck-Proton 11-11.10 for an RE5 launch only, when that Proton still has its own file
+# (sha checked before and after), and the stock file is put back when the game ends. A crash that leaves ours in place is undone
+# by the next launch once the RE5 run that swapped it is gone. Other Protons and changed files: nothing is touched.
+RE5_FEX_DLL = "/usr/local/lib/droiddeck-fex/re5/libwow64fex.dll"
+RE5_FEX_SHA = "890ad6f76aee157ed0abfb3e0dabd607a76df1133fe12d487b6e26b15cd880e6"
+RE5_FEX_STOCK = {"DroidDeck-Proton 11-11.10": "1a33f42a295c150a0048a91defbe0f38718c8af7eb6e1ebb1968b31a69bcada4"}
+RE5_FEX_STOCK_COPY = ".droiddeck-stock"
+RE5_FEX_OWNER = ".droiddeck-re5"
+Re5Swap = collections.namedtuple("Re5Swap", "line swapped")
+
+
+def _sha256(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as source:
+        for block in iter(lambda: source.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _proton_tool(command):
+    proton = next((c for c in command[:3] if os.path.basename(str(c)) == "proton"), None)
+    return os.path.dirname(os.path.abspath(proton)) if proton else None
+
+
+def _fex_dll(tool):
+    return os.path.join(tool, "files/lib/wine/aarch64-windows/libwow64fex.dll")
+
+
+def _replace(source, target):
+    temp = target + ".droiddeck-new"
+    shutil.copyfile(source, temp)
+    shutil.copymode(target, temp)
+    os.replace(temp, target)
+
+
+def re5_fex_swap(command, app_id):
+    """Puts MaliBridge's FEX into this launch's DroidDeck-Proton 11-11.10 for Resident Evil 5; None for any other game."""
+    if app_id != "21690":
+        return None
+    tool = _proton_tool(command)
+    if not tool:
+        return None
+    version = os.path.basename(tool)
+    dll = _fex_dll(tool)
+    stock = RE5_FEX_STOCK.get(version)
+    try:
+        if not stock:
+            return Re5Swap("Resident Evil 5: FEX not swapped (Proton '%s' is not DroidDeck-Proton 11-11.10); its copy protection "
+                           "may close the game" % version, False)
+        current = _sha256(dll)
+        if _sha256(RE5_FEX_DLL) != RE5_FEX_SHA:
+            return Re5Swap("Resident Evil 5: FEX not swapped (MaliBridge's FEX build is missing or damaged)", False)
+        saved = None
+        if current != RE5_FEX_SHA:
+            # stock, or the player's own FEX in this Proton (the app's components picks write theirs into its files; a player
+            # log: refusing it left RE5 to its protector at every start): it steps aside for this launch and comes back after
+            shutil.copyfile(dll, dll + RE5_FEX_STOCK_COPY)
+            if _sha256(dll + RE5_FEX_STOCK_COPY) != current:
+                os.remove(dll + RE5_FEX_STOCK_COPY)
+                return Re5Swap("Resident Evil 5: FEX not swapped (the saved copy did not match; this Proton's FEX kept)", False)
+            _replace(RE5_FEX_DLL, dll)
+            saved = current
+        with open(dll + RE5_FEX_OWNER, "w", encoding="utf-8") as f:
+            f.write("%d\n%s\n" % (os.getpid(), saved or ""))
+        if _sha256(dll) != RE5_FEX_SHA:
+            re5_fex_restore(command, mine=True)
+            return Re5Swap("Resident Evil 5: FEX not swapped (the copy did not match; this Proton's FEX kept)", False)
+    except OSError as error:
+        return Re5Swap("Resident Evil 5: FEX not swapped (%s)" % error, False)
+    if saved and saved != stock:
+        return Re5Swap("Resident Evil 5: MaliBridge's FEX build for its copy protection; your own FEX in %s (%s) is put back "
+                       "after the game" % (version, saved[:16]), True)
+    return Re5Swap("Resident Evil 5: MaliBridge's FEX build for its copy protection (other games keep the stock one)", True)
+
+
+# FEX cache split (11-29): FEX's DiskCache key is its FormatVersion + host features, NOT the FEX build, so two FEX builds in one game's
+# cache folder (<STEAM_COMPAT_SHADER_PATH>/fex-emu/) run each other's cached code. For the games that get MaliBridge's FEX build
+# (GameFexPin: Overwatch 2) the cache goes to a folder of the FEX build actually in this launch's Proton (libarm64ecfex.dll sha),
+# so our build never reads code another build wrote, and a switch back finds its own cache. Other games: unchanged.
+# DD_FEX_CACHE_SPLIT=0 (droiddeck-env) = the shared folder as before.
+FEX_CACHE_SPLIT_GAMES = {"2357570": "Overwatch 2"}
+
+
+def fex_cache_split(command, app_id, env):
+    """Sets FEX_APP_CACHE_LOCATION to a per-FEX-build folder for a listed game; the log line, or None for any other game."""
+    name = FEX_CACHE_SPLIT_GAMES.get(app_id)
+    if not name:
+        return None
+    if env.get("DD_FEX_CACHE_SPLIT") == "0":
+        return "%s: FEX code cache shared by every FEX build (DD_FEX_CACHE_SPLIT=0)" % name
+    if env.get("FEX_APP_CACHE_LOCATION"):
+        return "%s: FEX code cache kept where FEX_APP_CACHE_LOCATION says (%s)" % (name, env["FEX_APP_CACHE_LOCATION"])
+    tool = _proton_tool(command)
+    shader = env.get("STEAM_COMPAT_SHADER_PATH")
+    dll = os.path.join(tool, "files/lib/wine/aarch64-windows/libarm64ecfex.dll") if tool else None
+    if not shader or not dll or not os.path.isfile(dll):
+        return None
+    folder = os.path.join(shader, "fex-emu-" + _sha256(dll)[:16]) + "/"
+    env["FEX_APP_CACHE_LOCATION"] = folder
+    return "%s: FEX code cache of this FEX build only (%s)" % (name, folder)
+
+
+def _alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def re5_fex_restore(command, mine=False, home=None):
+    """Puts DroidDeck-Proton 11-11.10's own FEX back after an RE5 run (mine) or when the RE5 run that swapped it is gone."""
+    tools = {_proton_tool(command)} if _proton_tool(command) else set()
+    steam = os.path.join(str(home or Path.home()), ".local/share/Steam/compatibilitytools.d")
+    tools |= {os.path.join(steam, version) for version in RE5_FEX_STOCK}
+    lines = []
+    for tool in sorted(t for t in tools if t):
+        dll = _fex_dll(tool)
+        owner, copy = dll + RE5_FEX_OWNER, dll + RE5_FEX_STOCK_COPY
+        if not os.path.exists(copy):
+            continue
+        saved = ""
+        try:
+            with open(owner, encoding="utf-8") as f:
+                first, _, rest = f.read().partition("\n")
+            pid = int(first.strip() or 0)
+            saved = rest.strip()
+        except (OSError, ValueError):
+            pid = 0
+        if not mine and pid and pid != os.getpid() and _alive(pid):
+            continue  # RE5 still running
+        try:
+            stock = RE5_FEX_STOCK.get(os.path.basename(tool))
+            kept = _sha256(copy)
+            if kept in (stock, saved) and _sha256(dll) in (RE5_FEX_SHA, kept):
+                _replace(copy, dll)
+            os.remove(copy)
+            if os.path.exists(owner):
+                os.remove(owner)
+            lines.append("Resident Evil 5 ended: %s FEX of %s back" % ("stock" if kept == stock else "your own (%s)" % kept[:16],
+                                                                        os.path.basename(tool)))
+        except OSError as error:
+            lines.append("Resident Evil 5: stock FEX of %s not put back (%s)" % (os.path.basename(tool), error))
+    return "; ".join(lines) or None
+
+
+# MaliBridge's FFmpeg n7.1.1 (LGPL, unmodified, aarch64 NEON; FIXES ledger 509) for proton-cachyos 10: its winegstreamer plays game movies
+# through gst-libav over its own FFmpeg 7.1, which has no VC-1 / WMA Pro decoder on the guest ("Missing decoder: Windows Media Video 9").
+# At launch, in a cachyos-family tool whose libavcodec is a KNOWN stock build, our 5 libs go over / beside it (the originals stay as
+# <name>.mb-orig, a marker lists what was done, the app's "restore original Proton files" and mb_ffmpeg_revert undo it). Any other
+# tool (DroidDeck-Proton, Valve Proton) and any cachyos build we have not checked stays untouched with one log line.
+MB_FFMPEG_DIR = "/usr/local/lib/mb-ffmpeg"
+MB_FFMPEG_LIBS = {
+    "libavcodec.so.61.19.101": "2c7d404b3bb74943769808e77ccbe2751093f1025a6641183e18660dc40c93ff",
+    "libavformat.so.61.7.100": "1971641a7089e0a2b683ab7019d3dfc2c8447331f476370ff705b03896fe138b",
+    "libavfilter.so.10.4.100": "657354117c121993279ff43cacf69d81deef017d5ca55d8fa2464fb60dde99c2",
+    "libavutil.so.59.39.100": "c4f6ce67e27b3f848a524163764eb06e814e64dbba45f601baaca7b5e43ab4f4",
+    "libswresample.so.5.3.100": "6f6558b4a427e0fb41cb6bdcd1e31033c46d2c15120ab6ce5f524d9f69315e19",
+}
+# sha256 of the stock libavcodec.so.61.19.101 of each proton-cachyos release we checked (our pull: 10.0-20260425-slr-arm64).
+# Only avcodec is on record; the other four are not gated one by one (a release ships them together; their stock shas go into the marker).
+MB_FFMPEG_CACHYOS_AVCODEC = {"f40244e0ee14ee07668013ad63cbda184b89a50af1a05f0745e0323cdee7061d"}
+MB_FFMPEG_MARKER = "files/lib/.malibridge-ffmpeg"
+MB_FFMPEG_OFF = "files/lib/.malibridge-ffmpeg-off"  # written by the restore: the player took the files back, do not patch again
+MB_FFMPEG_ORIG = ".mb-orig"
+MB_FFMPEG_STAMP = ".malibridge-ffmpeg"  # in the prefix's gstreamer-1.0 folder: the libs the registry there was scanned with
+
+
+def _mb_ffmpeg_libdir(tool):
+    """The tool's lib folder that holds gstreamer-1.0/libgstlibav.so (proton-cachyos: files/lib/aarch64-linux-gnu), else None."""
+    for sub in ("files/lib/aarch64-linux-gnu", "files/lib"):
+        if os.path.isfile(os.path.join(tool, sub, "gstreamer-1.0/libgstlibav.so")):
+            return os.path.join(tool, sub)
+    return None
+
+
+def _mb_ffmpeg_write(path, text):
+    temp = path + ".droiddeck-new"
+    with open(temp, "w", encoding="utf-8") as f:
+        f.write(text)
+    os.replace(temp, path)
+
+
+def _mb_ffmpeg_registry(env, state):
+    """The prefix's gst registry caches which decoders gst-libav found; it is rescanned (cache deleted) when the libs under it changed."""
+    compat = (env or {}).get("STEAM_COMPAT_DATA_PATH")
+    if not compat:
+        return
+    folder = os.path.join(compat, "gstreamer-1.0")
+    stamp = os.path.join(folder, MB_FFMPEG_STAMP)
+    try:
+        with open(stamp, encoding="utf-8") as f:
+            had = f.read().strip()
+    except OSError:
+        had = ""
+    if had == state or not os.path.isdir(folder):
+        return
+    for name in os.listdir(folder):
+        if name.startswith("registry") and name.endswith(".bin"):
+            os.remove(os.path.join(folder, name))
+    if state:
+        _mb_ffmpeg_write(stamp, state + "\n")
+    elif os.path.exists(stamp):
+        os.remove(stamp)
+
+
+def mb_ffmpeg_patch(command, env=None):
+    """Patches the cachyos-family tool of this launch; returns one log line when something happened or was refused, else None."""
+    tool = _proton_tool(command)
+    libdir = _mb_ffmpeg_libdir(tool) if tool else None
+    if not libdir:
+        return None  # DroidDeck-Proton, Valve Proton: no gst-libav in its files, nothing to do
+    name = os.path.basename(tool)
+    root = os.path.dirname(libdir) if libdir.endswith("aarch64-linux-gnu") else libdir
+    marker = os.path.join(tool, MB_FFMPEG_MARKER)
+    avcodec = next(lib for lib in MB_FFMPEG_LIBS if lib.startswith("libavcodec."))
+    try:
+        if os.path.exists(os.path.join(tool, MB_FFMPEG_OFF)):
+            _mb_ffmpeg_registry(env, "")
+            return None
+        current = {lib: (_sha256(os.path.join(libdir, lib)) if os.path.isfile(os.path.join(libdir, lib)) else None) for lib in MB_FFMPEG_LIBS}
+        half_done = current[avcodec] == MB_FFMPEG_LIBS[avcodec] and not os.path.exists(marker)
+        if current[avcodec] == MB_FFMPEG_LIBS[avcodec] and os.path.exists(marker):  # ours already (a lib the player changed since stays)
+            _mb_ffmpeg_registry(env, MB_FFMPEG_LIBS[avcodec])
+            return None
+        stock = current[avcodec]
+        if half_done:  # a launch killed half way: the avcodec original is the .mb-orig it kept
+            kept = os.path.join(libdir, avcodec + MB_FFMPEG_ORIG)
+            stock = _sha256(kept) if os.path.isfile(kept) else None
+        if stock not in MB_FFMPEG_CACHYOS_AVCODEC:
+            _mb_ffmpeg_registry(env, "")
+            return ("MaliBridge FFmpeg not patched into %s: its %s (sha256 %s) is not a build we checked" %
+                    (name, avcodec, stock[:16] if stock else "missing"))
+        for lib, want in MB_FFMPEG_LIBS.items():
+            source = os.path.join(MB_FFMPEG_DIR, lib)
+            if not os.path.isfile(source):
+                return "MaliBridge FFmpeg not patched into %s: our %s is missing" % (name, lib)
+            if _sha256(source) != want:
+                return "MaliBridge FFmpeg not patched into %s: our %s is damaged" % (name, lib)
+        files, links = [], []
+        done = []
+        try:
+            for lib, want in MB_FFMPEG_LIBS.items():
+                target = os.path.join(libdir, lib)
+                keep = target + MB_FFMPEG_ORIG
+                original = current[lib]
+                if original == want:  # this one was done before a kill: its original is the kept copy (or there was none)
+                    original = _sha256(keep) if os.path.isfile(keep) else None
+                elif original and not os.path.exists(keep):
+                    shutil.copy2(target, keep + ".droiddeck-new")
+                    if _sha256(keep + ".droiddeck-new") != original:  # another launch got to it first: never keep ours as the original
+                        os.remove(keep + ".droiddeck-new")
+                        raise OSError("%s changed while it was kept" % lib)
+                    os.replace(keep + ".droiddeck-new", keep)
+                    done.append(keep)
+                if current[lib] != want:
+                    existed = os.path.exists(target)
+                    _replace(os.path.join(MB_FFMPEG_DIR, lib), target) if existed else shutil.copyfile(os.path.join(MB_FFMPEG_DIR, lib), target)
+                    if not existed:
+                        os.chmod(target, 0o755)
+                    done.append(target)
+                    if _sha256(target) != want:
+                        raise OSError("%s did not copy right" % lib)
+                files.append({"path": os.path.relpath(target, tool), "ours": want, "original": original})
+                link = os.path.join(libdir, lib.rsplit(".", 2)[0])
+                if not os.path.lexists(link):
+                    os.symlink(lib, link)
+                    links.append(os.path.relpath(link, tool))
+                    done.append(link)
+        except OSError as error:
+            _mb_ffmpeg_undo(tool, done)
+            return "MaliBridge FFmpeg not patched into %s (%s); its own files are back" % (name, error)
+        _mb_ffmpeg_write(marker, json.dumps({"version": 1, "date": time.strftime("%Y-%m-%d %H:%M:%S"), "files": files,
+                                             "links": links}, indent=1) + "\n")
+        _mb_ffmpeg_registry(env, MB_FFMPEG_LIBS[avcodec])
+        return "MaliBridge FFmpeg 7.1.1 (VC-1 / WMA Pro decoders, NEON) put into %s; its own files are kept as *%s" % (name, MB_FFMPEG_ORIG)
+    except OSError as error:
+        return "MaliBridge FFmpeg not patched into %s (%s)" % (name, error)
+
+
+def _mb_ffmpeg_undo(tool, done):
+    for path in reversed(done):
+        try:
+            if path.endswith(MB_FFMPEG_ORIG):
+                os.replace(path, path[:-len(MB_FFMPEG_ORIG)])
+            else:
+                os.remove(path)
+        except OSError:
+            pass
+
+
+def mb_ffmpeg_revert(tool):
+    """Puts the tool's own libs back (the app's "restore original Proton files"); the restore stays: no patching of this tool again."""
+    marker = os.path.join(tool, MB_FFMPEG_MARKER)
+    try:
+        with open(marker, encoding="utf-8") as f:
+            info = json.load(f)
+    except (OSError, ValueError):
+        return None
+    problems = []
+    for entry in info.get("files", []):
+        target = os.path.join(tool, entry["path"])
+        keep = target + MB_FFMPEG_ORIG
+        try:
+            if entry.get("original"):
+                if os.path.isfile(keep):
+                    os.replace(keep, target)
+            elif os.path.isfile(target) and _sha256(target) == entry["ours"]:
+                os.remove(target)
+        except OSError as error:
+            problems.append(str(error))
+    for link in info.get("links", []):
+        try:
+            os.remove(os.path.join(tool, link))
+        except OSError:
+            pass
+    try:
+        os.remove(marker)
+        _mb_ffmpeg_write(os.path.join(tool, MB_FFMPEG_OFF), "restored by the player; MaliBridge does not patch this tool again\n")
+    except OSError as error:
+        problems.append(str(error))
+    name = os.path.basename(tool)
+    return "MaliBridge FFmpeg restored in %s: its own files are back%s" % (name, " (problems: %s)" % "; ".join(problems) if problems else "")
+
+
+
 def ubisoft_composition_off(proton, env):
     prefix = Path(env.get("STEAM_COMPAT_DATA_PATH", "/nonexistent")) / "pfx"
     if not (prefix / UBISOFT_LAUNCHER).is_dir() or not (prefix / "user.reg").is_file():
@@ -493,37 +1369,196 @@ def project_zomboid_jvm(command):
         print("droiddeck-game-env: Project Zomboid JVM settings left as is (%s)" % error, file=sys.stderr)
 
 
+# Resident Evil 5's opening movies (WMV through wmvcore -> winedmo) froze, repeated a part or went black in DroidDeck-Proton
+# 11-11.10 (FIXES ledger 378: 'Failed to seek demuxer ... error -1'). Four winedmo bugs on the seek path the game
+# uses (IWMSyncReader SetRange): the reader returned no data to the seek's own reads, the demuxer and the VC1 decoder both
+# restarted the clip's timestamps at 0 after a seek, and frames from the key frame before the seek target were delivered.
+# Fifth (ledger 382, black after Start during the title movie): the demux thread could read right after a seek while the
+# reader was still resetting, got a false end of file and ended a movie that had just opened.
+# MaliBridge's fixed winedmo (source: third_party/winedmo-malibridge) goes in for an RE5 launch only, both files or none,
+# when that Proton still has its own files (sha checked before and after); the stock files go back when the game ends,
+# or at the next launch if a crash left ours in place. Other Protons and changed files: nothing is touched, one line says why.
+RE5_MOVIE_DIR = "/usr/local/lib/droiddeck-fex/re5"
+RE5_MOVIE_FILES = (
+    # (file in the Proton, ours in the APK, our sha, the stock sha per Proton)
+    ("files/lib/wine/i386-windows/winedmo.dll", "winedmo.dll",
+     "2e6fcff8993a3de1d4d8808780f6e2942a1071b51e28c9e8a0b24394db39d7fa",
+     {"DroidDeck-Proton 11-11.10": "8534c1832ec6df0eb3d9a3a3efe6ed523c84d6be2398daab92373fbea6f504c8"}),
+    ("files/lib/wine/aarch64-unix/winedmo.so", "winedmo.so",
+     "52d07b51f232d0cc6060a8351b09976dcaef6c1d3d53cbd7edcb1c5730a16dcd",
+     {"DroidDeck-Proton 11-11.10": "230951f67535db7030fdd99105b871a31d0e869f7bbd6de35ec11cd02373d6b0"}),
+)
+# Our earlier builds of those files (a crash can leave one in the Proton; the next launch still puts stock back).
+# winedmo.dll 60744ca1 (earlier builds) had the skip-black race: a read right after a seek could end a movie that had just
+# opened (Resident Evil 5 black after Start during the title movie, FIXES ledger 382).
+RE5_MOVIE_OLDER = {"winedmo.dll": ("60744ca1f2220b414e1258a03232eeb223d9965a6dbf933b67df26e8d2e670ff",)}
+
+
+def re5_movie_swap(command, app_id):
+    """Puts MaliBridge's winedmo (RE5's movies) into this launch's DroidDeck-Proton 11-11.10; None for any other game or Proton."""
+    if app_id != "21690":
+        return None
+    tool = _proton_tool(command)
+    if not tool:
+        return None
+    version = os.path.basename(tool)
+    if not all(version in stocks for _, _, _, stocks in RE5_MOVIE_FILES):
+        return None  # the FEX line already names the Proton
+    done = []
+    try:
+        for rel, name, ours_sha, stocks in RE5_MOVIE_FILES:
+            target, ours = os.path.join(tool, rel), os.path.join(RE5_MOVIE_DIR, name)
+            current = _sha256(target)
+            if current not in (stocks[version], ours_sha):
+                return Re5Swap("Resident Evil 5: movie fix not used (this Proton's %s was changed: %s)" % (name, current[:16]), False)
+            if _sha256(ours) != ours_sha:
+                return Re5Swap("Resident Evil 5: movie fix not used (MaliBridge's %s is missing or damaged)" % name, False)
+        for rel, name, ours_sha, stocks in RE5_MOVIE_FILES:
+            target, ours = os.path.join(tool, rel), os.path.join(RE5_MOVIE_DIR, name)
+            if _sha256(target) == stocks[version]:
+                shutil.copyfile(target, target + RE5_FEX_STOCK_COPY)
+                _replace(ours, target)
+            with open(target + RE5_FEX_OWNER, "w", encoding="utf-8") as f:
+                f.write("%d\n" % os.getpid())
+            done.append(name)
+            if _sha256(target) != ours_sha:
+                re5_movie_restore(command, mine=True)
+                return Re5Swap("Resident Evil 5: movie fix not used (the copy of %s did not match; stock kept)" % name, False)
+    except OSError as error:
+        if done:
+            re5_movie_restore(command, mine=True)
+        return Re5Swap("Resident Evil 5: movie fix not used (%s)" % error, False)
+    return Re5Swap("Resident Evil 5: MaliBridge's movie playback fix (winedmo; other games keep the stock one)", True)
+
+
+def re5_movie_restore(command, mine=False, home=None):
+    """Puts DroidDeck-Proton 11-11.10's own winedmo back after an RE5 run (mine) or when the RE5 run that swapped it is gone."""
+    tools = {_proton_tool(command)} if _proton_tool(command) else set()
+    steam = os.path.join(str(home or Path.home()), ".local/share/Steam/compatibilitytools.d")
+    tools |= {os.path.join(steam, version) for _, _, _, stocks in RE5_MOVIE_FILES for version in stocks}
+    lines = []
+    for tool in sorted(t for t in tools if t):
+        version = os.path.basename(tool)
+        back = []
+        for rel, name, ours_sha, stocks in RE5_MOVIE_FILES:
+            target = os.path.join(tool, rel)
+            owner, copy = target + RE5_FEX_OWNER, target + RE5_FEX_STOCK_COPY
+            if not os.path.exists(copy):
+                continue
+            try:
+                with open(owner, encoding="utf-8") as f:
+                    pid = int(f.read().strip() or 0)
+            except (OSError, ValueError):
+                pid = 0
+            if not mine and pid and pid != os.getpid() and _alive(pid):
+                continue  # RE5 still running
+            try:
+                stock = stocks.get(version)
+                if _sha256(copy) == stock and _sha256(target) in (ours_sha, stock) + RE5_MOVIE_OLDER.get(name, ()):
+                    _replace(copy, target)
+                os.remove(copy)
+                if os.path.exists(owner):
+                    os.remove(owner)
+                back.append(name)
+            except OSError as error:
+                lines.append("Resident Evil 5: stock %s of %s not put back (%s)" % (name, version, error))
+        if back:
+            lines.append("Resident Evil 5 ended: stock %s of %s back" % (" + ".join(back), version))
+    return "; ".join(lines) or None
+
+
+def _entry_any_case(folder, name):
+    """[folder]/[name] as on disk: the exact name when it exists, else the entry whose name matches ignoring case (first
+    in sorted order if several), else None. Games ship Windows names (EasyAntiCheat/Settings.json) and the guest
+    filesystem is case-sensitive."""
+    if folder is None:
+        return None
+    exact = os.path.join(folder, name)
+    if os.path.lexists(exact):
+        return exact
+    try:
+        found = sorted(entry for entry in os.listdir(folder) if entry.casefold() == name.casefold())
+    except OSError:
+        return None
+    return os.path.join(folder, found[0]) if found else None
+
+
 def offline_without_anticheat(command, env):
+    """Start the configured game executable when the player opts into launching without EAC. When the switch is on and the
+    bootstrapper stays, one line says why (MSGBOX-WHY, a player log: Hero Siege's start_protected_game.exe ran with the switch on and
+    nothing said why)."""
     if (env.get("DROIDDECK_ANTICHEAT_OFFLINE") != "1" or len(command) <= 2
             or command[1] != "waitforexitandrun"
             or not re.fullmatch(r"start_protected_game(?:_?x64|_?64)?\.exe",
                                 os.path.basename(command[2]), re.IGNORECASE)):
         return command
+
+    def stays(why):
+        print("droiddeck-game-env: Easy Anti-Cheat stays on for this launch (%s)" % why, file=sys.stderr)
+        return command
     folder = os.path.dirname(command[2])
     try:
-        with open(os.path.join(folder, "EasyAntiCheat", "settings.json"), encoding="utf-8-sig") as source:
+        settings = _entry_any_case(_entry_any_case(folder, "EasyAntiCheat"), "settings.json")
+        if settings is None:
+            raise FileNotFoundError("EasyAntiCheat/settings.json")
+        with open(settings, encoding="utf-8-sig") as source:
             executable = json.load(source).get("executable")
-    except (OSError, ValueError, AttributeError):
-        return command
+    except OSError:
+        return stays("no EasyAntiCheat/settings.json next to %s" % os.path.basename(command[2]))
+    except (ValueError, AttributeError):
+        return stays("EasyAntiCheat/settings.json is not readable JSON")
     if not isinstance(executable, str) or not executable:
-        return command
+        return stays("EasyAntiCheat/settings.json names no game executable")
     relative = os.path.normpath(executable.replace("\\", "/"))
-    game = os.path.join(folder, relative)
-    if os.path.isabs(relative) or relative.startswith("..") or not os.path.isfile(game):
-        return command
+    outside = "the game executable it names (%s) is not in the game's folder" % executable[:120]
+    if os.path.isabs(relative) or relative.startswith(".."):
+        return stays(outside)
+    game = folder
+    for part in relative.split("/"):  # Windows paths ignore case: each part in any case, the exact name first
+        game = _entry_any_case(game, part)
+    if game is None or not os.path.isfile(game):
+        return stays(outside)
+    # Resolve symlinks before accepting an executable inside the game directory.
     root = os.path.realpath(folder)
     if os.path.commonpath((root, os.path.realpath(game))) != root:
-        return command
-    if os.path.normcase(os.path.abspath(game)) == os.path.normcase(os.path.abspath(command[2])):
-        return command
+        return stays(outside)
+    if (os.path.normcase(os.path.abspath(game)) == os.path.normcase(os.path.abspath(command[2]))
+            or os.path.realpath(game) == os.path.realpath(command[2])):
+        return stays("it names the bootstrapper itself")
     print("droiddeck-game-env: started without Easy Anti-Cheat (offline only)", file=sys.stderr)
     return command[:2] + [game] + command[3:]
 
 
-def engine_fixes(exe, args, app_id=""):
-    game = Game(exe, args, app_id)
+EAC_ARM_MARKER = "eac-arm.notice"
+
+
+def anticheat_cannot_run(command, env, app_id=None):
+    """OUTLASTFIX B: Easy Anti-Cheat's launcher still starts (the offline-only switch is off, or the game could not be
+    started without it) on an ARM64 Proton, where EAC's Linux part cannot run: the launcher stops at its own error box and
+    nothing else told the player why. One session line, and a marker in the session folder that the app turns into a
+    notice for this launch."""
+    if (len(command) <= 2 or command[1] != "waitforexitandrun"
+            or not re.fullmatch(r"start_protected_game(?:_?x64|_?64)?\.exe", os.path.basename(command[2]), re.IGNORECASE)
+            or not os.path.isdir(os.path.join(os.path.dirname(command[0]), "files/lib/wine/aarch64-unix"))):
+        return
+    print("droiddeck-game-env: Easy Anti-Cheat cannot run on this ARM64 Proton; its launcher will show an error box",
+          file=sys.stderr)
+    folder = env.get("DD_DEBUG_DIR") or env.get("BL_DEBUG_DIR", "")
+    if not isinstance(folder, str) or "\0" in folder or not os.path.isabs(folder) or not os.path.isdir(folder):
+        return
+    try:
+        with open(os.path.join(folder, EAC_ARM_MARKER), "w", encoding="utf-8") as out:
+            out.write("%s %d\n" % (app_id or "?", int(time.time())))
+    except OSError:
+        pass
+
+
+def engine_fixes(exe, args, app_id=None, bridge=False, level="on"):
+    """Environment and extra arguments a game needs because of what it is built with. [level]:
+    DROIDDECK_CPU_PRESETS (cpu_preset_level); off leaves out the CPU_FIXES."""
+    game = Game(exe, args, app_id, bridge)
     env, extra, notes = {}, [], []
-    for check in FIXES:
+    for check in (FIXES if level != "off" else [f for f in FIXES if f not in CPU_FIXES]):
         found = check(game)
         if found:
             for name, value in found[0].items():
@@ -531,7 +1566,7 @@ def engine_fixes(exe, args, app_id=""):
                     value = env[name] + ";" + value
                 env[name] = value
             extra += found[1]
-            notes.append(found[2])
+            notes.append(Note(found[2], found[0], found[3] if len(found) > 3 else None))
     return env, extra, notes
 
 
@@ -579,6 +1614,112 @@ def win_components(compat, app_id, proton=None, env=None):
         return ""
 
 
+VC_DLLS = ("msvcp140.dll", "msvcp140_2.dll", "vcruntime140.dll", "vcruntime140_1.dll")
+VC_CPU_TOKENS = ("asimd", "aes", "pmull", "sha1", "sha2", "crc32", "atomics", "fphp", "asimdhp", "asimddp", "sve", "sve2", "bf16", "i8mm", "ssbs")
+
+
+def pe_file_version(path):
+    """FileVersion of a PE file (VS_FIXEDFILEINFO in its .rsrc section) as 'a.b.c.d', or None."""
+    with open(path, "rb") as source:
+        head = source.read(4096)
+        if head[:2] != b"MZ":
+            return None
+        pe = int.from_bytes(head[60:64], "little")
+        if head[pe:pe + 4] != b"PE\0\0":
+            return None
+        count = int.from_bytes(head[pe + 6:pe + 8], "little")
+        table = pe + 24 + int.from_bytes(head[pe + 20:pe + 22], "little")
+        for index in range(count):
+            entry = head[table + 40 * index:table + 40 * index + 40]
+            if entry[:5] == b".rsrc":
+                size = min(int.from_bytes(entry[16:20], "little"), 1 << 20)
+                source.seek(int.from_bytes(entry[20:24], "little"))
+                data = source.read(size)
+                at = data.find(b"\xbd\x04\xef\xfe")
+                if at < 0 or at + 16 > len(data):
+                    return None
+                ms, ls = int.from_bytes(data[at + 8:at + 12], "little"), int.from_bytes(data[at + 12:at + 16], "little")
+                return "%d.%d.%d.%d" % (ms >> 16, ms & 0xFFFF, ls >> 16, ls & 0xFFFF)
+    return None
+
+
+def vc_dll_state(folder, name):
+    path = os.path.join(folder, name)
+    try:
+        link = os.path.islink(path)
+        size = os.stat(path).st_size
+    except OSError:
+        return "%s missing" % name[:-4]
+    try:
+        version = pe_file_version(path)
+    except (OSError, ValueError):
+        version = None
+    return "%s %d %s%s" % (name[:-4], size, version or "noversion", " link->store" if link else "")
+
+
+def vc_registry_state(system_reg):
+    """'64-bit view arm64 14.51.36247 Installed=1, x64 absent, ...; 32-bit view ...' from the Visual C++ Runtimes keys."""
+    found = {}
+    wanted = {}
+    for view, base in (("64", "software"), ("32", "software\\\\wow6432node")):
+        for arch in ("arm64", "x64", "x86"):
+            wanted["[%s\\\\microsoft\\\\visualstudio\\\\14.0\\\\vc\\\\runtimes\\\\%s]" % (base, arch)] = (view, arch)
+    try:
+        with open(system_reg, encoding="utf-8", errors="replace") as source:
+            current = None
+            for line in source:
+                if line.startswith("["):
+                    key = line.split("]", 1)[0].lower() + "]"
+                    current = found.setdefault(wanted[key], {}) if key in wanted else None
+                elif current is not None and line.startswith('"'):
+                    name, _, value = line.rstrip("\n").partition("=dword:")
+                    if value and name.strip('"') in ("Major", "Minor", "Bld", "Installed"):
+                        current[name.strip('"')] = int(value, 16)
+    except (OSError, ValueError):
+        return "system.reg unreadable"
+    parts = []
+    for view in ("64", "32"):
+        items = []
+        for arch in ("arm64", "x64", "x86"):
+            values = found.get((view, arch))
+            items.append("%s absent" % arch if values is None else "%s %s.%s.%s Installed=%s" % (
+                arch, values.get("Major", "?"), values.get("Minor", "?"), values.get("Bld", "?"), values.get("Installed", "?")))
+        parts.append("%s-bit view %s" % (view, ", ".join(items)))
+    return "; ".join(parts)
+
+
+def vc_runtime_state_line(prefix_path, command, env, cpuinfo="/proc/cpuinfo"):
+    """One log line: this game's Visual C++ runtime DLLs, registry Runtimes keys, and the CPU/Proton setup it starts with."""
+    pfx = os.path.join(prefix_path, "pfx")
+    windows = os.path.join(pfx, "drive_c", "windows")
+    system32 = "; ".join(vc_dll_state(os.path.join(windows, "system32"), name) for name in VC_DLLS)
+    syswow64 = "; ".join(vc_dll_state(os.path.join(windows, "syswow64"), name) for name in VC_DLLS)
+    tool = os.path.dirname(command[0]) if command else ""
+    arm64 = os.path.isdir(os.path.join(tool, "files/bin-arm64")) and env.get("PROTON_USE_ARM64", "1") == "1"
+    try:
+        with open(os.path.join(tool, "version"), encoding="utf-8") as source:
+            version = source.read().split()[-1]
+    except (OSError, IndexError):
+        version = "unknown"
+    features = []
+    try:
+        with open(cpuinfo, encoding="utf-8", errors="replace") as source:
+            for line in source:
+                if line.lower().startswith(("features", "flags")):
+                    have = line.partition(":")[2].split()
+                    features = [token for token in VC_CPU_TOKENS if token in have]
+                    break
+    except OSError:
+        pass
+    fex = ["%s=%s" % (key, env[key]) for key in sorted(env) if key.startswith("FEX_")][:8]
+    cpu = "%s proton %s %s" % (platform.machine(), version, "arm64ec" if arm64 else "x86_64")
+    if env.get("WINEARCH"):
+        cpu += " WINEARCH=" + env["WINEARCH"]
+    return "droiddeck-game-env: vc runtime state: system32 %s; syswow64 %s; registry %s; cpu: %s %s%s" % (
+        system32, syswow64, vc_registry_state(os.path.join(pfx, "system.reg")), cpu,
+        " ".join(features) or "no-host-features", (" " + " ".join(fex)) if fex else "")
+
+
 def chromium_app(folder):
     root = os.path.realpath(folder)
     for top, dirs, files in os.walk(root):
@@ -590,6 +1731,8 @@ def chromium_app(folder):
 
 
 def game_gpu(env, keep=False):
+    """A game's own TU_DEBUG / MESA_NO_ERROR (DROIDDECK_GAME_<KEY>, see GAME_SPLIT_KEYS) in place of the session's; keep: a Chromium app
+    keeps the session's values. Without the split key (the player's own session value) nothing changes."""
     if not any(GAME_PREFIX + key in env for key in GAME_SPLIT_KEYS):
         return env
     result = env.copy()
@@ -616,6 +1759,20 @@ def split_game_gpu(entries):
     return result
 
 
+# MaliBridge: kept although DroidDeck #2853 removed the VRAM cap; our VRAM cap setting (DD_VRAM_MB) still uses it.
+def vram_cap(env):
+    value = env.get("DD_VRAM_MB", "")
+    if not re.fullmatch(r"[1-9][0-9]{0,6}", value):
+        return env
+    result = env.copy()
+    cap = "dxgi.maxDeviceMemory = %d" % int(value)
+    own = result.get("DXVK_CONFIG", "").strip().strip(";").strip()
+    result["DXVK_CONFIG"] = cap + "; " + own if own else cap
+    result["DROIDDECK_VRAM_CAP"] = "1"
+    result["DROIDDECK_VRAM_CAP_MB"] = value
+    return result
+
+
 def parse_cores(text):
     cores = set()
     for part in text.replace(" ", "").split(","):
@@ -635,7 +1792,35 @@ def online_cores():
             cores = parse_cores(f.read().strip())
     except OSError:
         cores = None
-    return cores or os.sched_getaffinity(0) | set(range(os.cpu_count() or 0))
+    return cores or (allowed_cores() or set()) | os.sched_getaffinity(0) | set(range(os.cpu_count() or 0))
+
+
+# The cores this process may run on. sched_getaffinity gives the task's own mask AND the cores active right now: a core the kernel
+# paused at launch (GKI core pausing: WALT/core_ctl and vendor versions) is missing from it although it comes back seconds later.
+# Player logs showed 'Windows sees 5 cores' on one launch and 6 on the next on the same phone, and auto_game_cores pinned the game
+# off the paused (prime) core for the whole session. Cpus_allowed_list in /proc/self/status is the task's own mask (upstream
+# DroidDeck #3404 had the idea for the topology). A player's or the game's pick (sched_setaffinity) shows in both.
+TASK_STATUS = "/proc/self/status"
+
+
+def allowed_cores(status=None):
+    try:
+        with open(status or TASK_STATUS) as f:
+            for line in f:
+                if line.startswith("Cpus_allowed_list:"):
+                    return parse_cores(line.split(":", 1)[1].strip())
+    except OSError:
+        pass
+    return None
+
+
+def task_cores():
+    """The task's own mask (paused cores included) within the online (hotplug) cores; the active mask when that cannot be read
+    or does not cover it."""
+    active = set(os.sched_getaffinity(0))
+    allowed = allowed_cores()
+    cores = allowed & online_cores() if allowed else None
+    return cores if cores and cores >= active else active
 
 
 def game_cores(env):
@@ -652,6 +1837,49 @@ def game_cores(env):
         print("droiddeck-game-env: game cores %s" % ",".join(map(str, sorted(chosen))), file=sys.stderr)
     except OSError as error:
         print("droiddeck-game-env: could not use game cores %r (%s)" % (text, error), file=sys.stderr)
+
+
+def placement():
+    return runpy.run_path(str(Path(__file__).resolve().parent / "droiddeck-cpu-placement"))
+
+
+def auto_game_cores(env, module=None):
+    """On a chip with small in-order cores the game runs on the others, so Windows does not hand half its
+    workers to the A510s (droiddeck-cpu-placement). A pick of the player's or the game's wins. A game
+    started by a Steam thread that droiddeck-cpu-placement holds on the small cores inherited that hold;
+    it gets its own cores back either way."""
+    if game_id(env) is None:
+        return
+    if any(env.get(name, "").strip() for name in ("DROIDDECK_GAME_CORES", "DD_GAME_CPUS", "BL_GAME_CPUS")):
+        return
+    try:
+        module = module or placement()
+        modes = module["mode"](env)
+        if not modes:
+            return
+        topology = module["Topology"]()
+        small = topology.little()
+        if not small:
+            return
+        current = task_cores()
+        own = "WINE_CPU_TOPOLOGY" in env or "PROTON_CPU_TOPOLOGY" in env
+        wanted = topology.game() if "game" in modes and not own else set()
+        if wanted:
+            chosen = current & wanted or wanted
+        elif "stack" in modes and current <= small:
+            chosen = set(topology.cores)
+        else:
+            return
+        if chosen == current:
+            return
+        os.sched_setaffinity(0, chosen)
+        if wanted:
+            print("droiddeck-game-env: game on cores %s, the small cores %s are left to Steam (DD_AUTO_CORES=0 turns this off)"
+                  % (",".join(map(str, sorted(chosen))), ",".join(map(str, sorted(small)))), file=sys.stderr)
+        else:
+            print("droiddeck-game-env: game on every core (it inherited Steam's hold on the small cores)", file=sys.stderr)
+    except Exception as error:
+        print("droiddeck-game-env: automatic game cores not applied (%s)" % error, file=sys.stderr)
 
 
 def core_speeds(cores, root="/sys/devices/system/cpu"):
@@ -705,7 +1933,7 @@ def cpu_topology(env, command=()):
     if not (picked or fastest):
         return
     try:
-        cores = sorted(os.sched_getaffinity(0))
+        cores = sorted(task_cores())
     except OSError:
         return
     online = online_cores()
@@ -722,7 +1950,12 @@ def cpu_topology(env, command=()):
     if cores == sorted(online):
         return
     env["WINE_CPU_TOPOLOGY"] = env["PROTON_CPU_TOPOLOGY"] = "%d:%s" % (len(cores), ",".join(map(str, cores)))
-    print("droiddeck-game-env: Windows sees %d cores (%s)" % (len(cores), env["WINE_CPU_TOPOLOGY"]), file=sys.stderr)
+    try:
+        paused = sorted(set(cores) - set(os.sched_getaffinity(0)))
+    except OSError:
+        paused = []
+    print("droiddeck-game-env: Windows sees %d cores (%s)%s" % (len(cores), env["WINE_CPU_TOPOLOGY"],
+          "; paused at launch, kept: %s" % ",".join(map(str, paused)) if paused else ""), file=sys.stderr)
 
 
 def gl_vsync(env):
@@ -740,18 +1973,33 @@ def game_images(env):
     return True
 
 
-def apply_config(env, config, app_id, fixes=None):
+def apply_config(env, config, app_id, fixes=None, kept=None, player=None):
+    """The launch's environment: the shared values, then the game's fixes, then the words the player typed in Steam's launch
+    options for this game (player: player_launch_words; kept only where Steam passed them, i.e. the incoming env holds the same
+    value), then the app's own per-game entries."""
     if config.get("version") != 1:
         raise ValueError("unsupported environment configuration")
     result = env.copy()
     entries = split_game_gpu(config.get("shared", {}))
-    for name, value in (fixes or {}).items():
+    fixes = dict(fixes or {})
+    added = {name: fixes.pop(name) for name in ADDED_FIXES if name in fixes}
+    for name, value in fixes.items():
         if name == "WINEDLLOVERRIDES" and entries.get(name, env.get(name)):
             value = entries.get(name, env.get(name)) + ";" + value
         entries[name] = value
+    for name, value in (player or {}).items():
+        if env.get(name) == value:
+            entries.pop(name, None)
+            added.pop(name, None)
     game = split_game_gpu(config.get("games", {}).get(app_id, {}))
-    fix = (fixes or {}).get("WINEDLLOVERRIDES")
-    if fix and isinstance(game.get("WINEDLLOVERRIDES"), str):
+    fix = fixes.get("WINEDLLOVERRIDES")
+    # MaliBridge: upstream #2332 (DroidDeck's fix overrides in front of a game's own per-game WINEDLLOVERRIDES) is held
+    # back until measured on our line; DD_UPSTREAM_DLL_OVERRIDE_MERGE=1 (droiddeck-env) turns it on. Off: the game's own
+    # value replaces them, as before.
+    if fix and isinstance(game.get("WINEDLLOVERRIDES"), str) and env.get("DD_UPSTREAM_DLL_OVERRIDE_MERGE") != "1":
+        print("droiddeck-game-env: the game's own WINEDLLOVERRIDES replaces DroidDeck's (upstream's merge off; "
+              "DD_UPSTREAM_DLL_OVERRIDE_MERGE=1 turns it on)", file=sys.stderr)
+    elif fix and isinstance(game.get("WINEDLLOVERRIDES"), str):
         own = game["WINEDLLOVERRIDES"]
         combined = fix + ";" + own if own else fix
         if len(combined) > 8192:
@@ -768,6 +2016,11 @@ def apply_config(env, config, app_id, fixes=None):
             result[name] = value
         else:
             raise ValueError("invalid environment value")
+    for name, value in added.items():
+        own = result.get(name)
+        result[name] = ADDED_FIXES[name](own, value)
+        if kept is not None and result[name] == ADDED_FIXES[name](own, ""):
+            kept.add(name)
     game_dxvk = config.get("dxvkConfigGames", {})
     if not isinstance(game_dxvk, dict):
         raise ValueError("invalid game dxvk configuration")
@@ -818,12 +2071,924 @@ def render_path_defaults(command, env):
     return "Spintires: DXVK tiler heuristics off on Adreno 722"
 
 
+def note_replaced_env(app_id, what, pick, to, reason, home=None, launch_dir=None):
+    """pick508: tells the player once per change (replaced.json in the compat folder, shared with steam-compatibility and the app)
+    that the app changed a pick of his for this launch: one session.log line and a compat-notice of kind "replaced" (a Toast).
+    Returns the line, or None when this change was told before."""
+    folder = Path(compat_root(home))
+    path = folder / "replaced.json"
+    try:
+        games = json.loads(path.read_text()).get("games", {}) if path.exists() else {}
+    except (OSError, ValueError, AttributeError):
+        games = {}
+    if not folder.is_dir() or not isinstance(games, dict):
+        return None
+    kinds = games.setdefault(app_id, {})
+    record = kinds.get(what) if isinstance(kinds, dict) else None
+    same = isinstance(record, dict) and (record.get("pick"), record.get("to"), record.get("reason")) == (pick, to, reason)
+    if same and record.get("told"):
+        return None
+    record = record if same else {"pick": pick, "to": to, "reason": reason, "at": int(time.time() * 1000), "told": False}
+    kinds[what] = record
+    directory = launch_dir or os.environ.get("DD_LAUNCH_DIR") or os.environ.get("BL_LAUNCH_DIR")
+    if directory and os.path.isdir(directory) and not os.path.exists(os.path.join(directory, "compat-notice")):
+        note = {"kind": "replaced", "app": app_id, "title": app_id, "from": pick, "to": to, "reason": reason, "what": what, "more": 0}
+        try:
+            with open(os.path.join(directory, "compat-notice.tmp"), "w", encoding="utf-8") as f:
+                f.write(json.dumps(note) + "\n")
+            os.replace(os.path.join(directory, "compat-notice.tmp"), os.path.join(directory, "compat-notice"))
+            record["told"] = True
+        except OSError:
+            pass
+    try:
+        with open(str(path) + ".tmp", "w", encoding="utf-8") as f:
+            json.dump({"version": 1, "games": games}, f)
+        os.replace(str(path) + ".tmp", path)
+    except OSError:
+        pass
+    if same:
+        return None
+    if reason == "kept":
+        return "app %s: your VKD3D_FEATURE_LEVEL %s is kept as you set it; ray tracing and mesh shaders may not work on this GPU" % (app_id, pick)
+    return "app %s: your VKD3D_FEATURE_LEVEL %s is limited to %s on this GPU (%s)" % (app_id, pick, to, "no ray tracing or mesh shaders")
+
+
 def bridge_feature_level(env):
     if env.get("DD_VKBRIDGE") != "1" or env.get("VKD3D_FEATURE_LEVEL") not in ("12_1", "12_2"):
         return None
     was = env["VKD3D_FEATURE_LEVEL"]
     env["VKD3D_FEATURE_LEVEL"] = "12_0"
     return "Mali bridge: VKD3D_FEATURE_LEVEL %s capped at 12_0 (no ray tracing or mesh shaders)" % was
+
+
+# MaliBridge: game_debug_channels / apply_game_debug_logs below replace the droiddeck-game-debug ones imported at the top for
+# game launches (our +process/+msgbox channels, VKD3D at warn, FEX_SILENTLOG=0); store clients use droiddeck-game-debug's own.
+# LOGS-056 item 5 (SENDLOGS A1): +process (which program a launcher started, with its command line) joins +seh here, so with Game
+# debug logs or Enhanced diagnostics on the first launch already carries what the exit diagnostics' second launch adds. Only behind
+# those switches: +process also traces per call in some games (see EXIT_DIAG_ENV), +seh per frame in others (LOG_DEFAULTS_DIAG).
+GAME_DEBUG_CHANNELS = (
+    "timestamp", "pid", "tid", "seh", "unwind", "threadname", "debugstr", "process", "steamclient", "loaddll", "mscoree", "msgbox",
+)
+WINE_DEBUG_SELECTOR = re.compile(r"(?:(trace|warn|err|fixme))?([+-])([A-Za-z_][A-Za-z0-9_]*)")
+
+
+def game_debug_channels(*values):
+    selectors = {}
+    for value in values:
+        if not isinstance(value, str) or "\0" in value or len(value) > 8192:
+            continue
+        for part in value.split(","):
+            part = part.strip()
+            match = WINE_DEBUG_SELECTOR.fullmatch(part)
+            if match is None:
+                continue
+            key = (match[1] or "", match[3])
+            selectors.pop(key, None)
+            selectors[key] = part
+    for channel in GAME_DEBUG_CHANNELS:
+        key = ("", channel)
+        selectors.pop(key, None)
+        selectors[key] = "+" + channel
+    formatted = ",".join(selectors.values())
+    if len(formatted) > 8192:
+        formatted = ",".join("+" + channel for channel in GAME_DEBUG_CHANNELS)
+    return formatted
+
+
+def apply_game_debug_logs(env, config, debug_dir):
+    if not isinstance(config, dict) or config.get("version") != 1 or config.get("gameDebugLogs") is not True:
+        return env
+    if (not isinstance(debug_dir, str) or "\0" in debug_dir or len(debug_dir) > 8192
+            or not os.path.isabs(debug_dir) or not os.path.isdir(debug_dir)):
+        print("droiddeck-game-env: game debug logs skipped; session log directory unavailable", file=sys.stderr)
+        return env
+    result = dict(env)
+    result.update({
+        "PROTON_LOG": "1",
+        "PROTON_LOG_DIR": debug_dir,
+        "PROTON_CRASH_REPORT_DIR": debug_dir,
+        "DXVK_LOG_PATH": debug_dir,
+        "DXVK_LOG_LEVEL": "debug",
+        # vkd3d-proton: none < err < info < fixme < warn < trace; "info" left out every FIXME/WARN (11-21: RE8's FP64 warning)
+        "VKD3D_DEBUG": "warn",
+        "WINEDEBUG": game_debug_channels(env.get("WINEDEBUG"), env.get("PROTON_LOG")),
+    })
+    # SENDLOGS A3: FEX's own error/warn/info lines (an x86 instruction it cannot run, ...) into the same Proton log, as the exit
+    # diagnostics do (EXIT_DIAG_ENV): once per compiled block, not per frame. The player's own value is kept.
+    if not env.get("FEX_SILENTLOG"):
+        result["FEX_SILENTLOG"] = "0"
+    return result
+
+
+# Exit-at-start diagnostics (steam-compatibility arm_exit_diag): the title closed at its last start without showing a frame,
+# so this launch, and only this one, writes Proton's log, DXVK at info and vkd3d warnings into <session log folder>/exit-diag,
+# which Send logs packs (each file cut to its last 4 MB). The flag is taken with one rename: a launch without one costs a
+# single failed rename and gets nothing. The player's own log settings are kept. DD_EXIT_DIAG=0 turns it off.
+# WINEDEBUG: Proton's own PROTON_LOG set without +unwind (Proton only setdefaults it): T29 S10+, one Portal launch wrote 235 MB
+# in 6 min, 68 % of it trace:unwind, every frame; +seh stays (the exceptions around the exit). steam-compatibility's
+# cap_exit_diag_logs cuts the file at 32 MB whatever is set.
+# FEX_SILENTLOG=0 (FEX-SIGILL-LOG, a player log Resident Evil 5: FEX refused an x86 instruction, the game's handler took it, it closed):
+# FEX's own error/warn/info lines go to Wine's debug output = this Proton log (FEX Source/Windows/Common/Logging.cpp: SilentLog
+# defaults on and then logs nothing), among them "Invalid instruction in entry block: <x86 address>" once per compile of the block
+# holding an instruction it cannot run (FEXCore Frontend.cpp). Only this launch: a handful of lines, nothing per frame.
+# +process (LOG-AUDIT): which program a launcher or bootstrapper started and with what command line (wine-11.0 kernelbase/process.c
+# CreateProcessInternalW traces); only here, because ntdll's NtQueryInformationProcess and kernelbase's GetEnvironmentVariableW trace
+# on the same channel per call.
+EXIT_DIAG_ENV = (("PROTON_LOG", "1"), ("PROTON_LOG_DIR", None), ("DXVK_LOG_PATH", None), ("DXVK_LOG_LEVEL", "info"),
+                 ("VKD3D_DEBUG", "warn"), ("WINEDEBUG", "+timestamp,+pid,+tid,+seh,+threadname,+debugstr,+loaddll,+mscoree,+msgbox,+process"),
+                 ("FEX_SILENTLOG", "0"))
+
+
+# Watched titles (RE5-FABLE): a title that closes at its start on every phone we have a log from, cause not shown yet. The one
+# diagnostic launch per failure streak missed it twice (a player log was sent before that launch, a player log after the mark was used), so
+# for these every start is a diagnostic launch until a run of the title shows a frame on this install (steam-compatibility
+# writes <app>.ok then, EXIT_DIAG_WATCH there holds the same ids). Their launch also traces what a protector asks Windows right
+# before it gives up: drives, modules and exports it looks up, Windows version, registry, process and service lists, network
+# adapters, WMI, and files or memory it was refused (warn class only). All quiet once a game runs; nothing for any other title.
+EXIT_DIAG_WATCH = {"21690": "+volume,+module,+ver,+reg,+toolhelp,+service,+iphlpapi,+wbemprox,warn+file,warn+virtual"}
+
+
+# TSORETRY (a player log, KOTOR II: closed after 1 frame in 3 of 3 starts with the per-game FEX preset 'Performance' = TSO off, ran in
+# 9 of 9 with TSO on, same build and Proton): every game launch notes whether FEX TSO is off for it (<compat>/tso-retry/<app>.last,
+# "<ms> off|on|retry <preset>"), which steam-compatibility's judge reads when the run ends early. When it armed one retry
+# (<compat>/tso-retry/<app>, taken with one rename like the exit diagnostics' flag), THIS launch only gets FEX_TSOENABLED=1; the
+# player's saved preset is not changed. DD_TSO_RETRY=0 turns it off.
+TSO_RETRY_DIR = "tso-retry"
+
+
+def fex_preset_name(env):
+    """The preset the FEX values of [env] with TSO off match (names as the app shows them), best effort."""
+    if env.get("FEX_SMCCHECKS") == "none":
+        return "Extreme"
+    if env.get("FEX_SMCCHECKS") == "full" or env.get("FEX_HIDEHYPERVISORBIT") == "1":
+        return "Denuvo"
+    if env.get("FEX_SMALLTSCSCALE") == "1":
+        return "Extreme-gn"
+    return "Performance"
+
+
+def take_tso_retry(app_id, env, home=None):
+    """Returns (env, line): the environment for this launch and the session log line, or (env, None)."""
+    if (env.get("DD_TSO_RETRY", "1").strip().lower() in ("0", "off", "false", "no")
+            or not re.fullmatch(r"[0-9]+", app_id or "")):
+        return env, None
+    folder = os.path.join(str(home or Path.home()), ".local/share/droiddeck-compat", TSO_RETRY_DIR)
+    flag, last = os.path.join(folder, app_id), os.path.join(folder, app_id + ".last")
+    off = env.get("FEX_TSOENABLED") == "0"
+    preset = fex_preset_name(env) if off else ""
+    state, line = ("off " + preset) if off else "on", None
+    try:
+        os.makedirs(folder, exist_ok=True)
+        try:
+            with open(flag, encoding="utf-8", errors="replace") as f:
+                said = f.read(200).strip()
+            os.replace(flag, flag + ".used")
+            if off:
+                env = dict(env, FEX_TSOENABLED="1")
+                state = "retry " + preset
+                line = ("app %s: its last start closed early with FEX TSO off (preset %s); this start runs once with TSO on "
+                        "(retry, your saved preset is not changed)" % (app_id, preset))
+        except OSError:
+            pass
+        with open(last, "w", encoding="utf-8") as f:
+            f.write("%d %s\n" % (int(time.time() * 1000), state))
+    except OSError:
+        pass
+    return env, line
+
+
+# +snoop (a player log, Mafia II: the exe quits 0.17 s after loading steamclient.dll, no exception, no traced Steam API call): Wine's
+# +relay traces only builtin DLLs; +snoop traces the calls into NATIVE ones with their return values, and the prefix registry value
+# HKCU\\Software\\Wine\\Debug "SnoopInclude" limits it to the game's own steam_api.dll (read by ntdll at process start; there is no
+# environment form). Proved on a G720 tablet (wow64 + FEX, 11-27): 'CALL steam_api.SteamAPI_RestartAppIfNecessary(0000c3d2)' /
+# 'RET ... retval=00000001', a second native DLL not traced. Only in the exit-diagnostics launch, and +snoop only when the value reads
+# back from user.reg: an unfiltered +snoop would trace every call into every native DLL. The value stays in the prefix (it only
+# filters; without +snoop it does nothing).
+SNOOP_INCLUDE = "steam_api.*"
+WINE_DEBUG_KEY = "[Software\\\\Wine\\\\Debug]"
+
+
+def snoop_steam_api(env):
+    """Writes SnoopInclude=steam_api.* into the game prefix's user.reg; True when it reads back."""
+    compat = env.get("STEAM_COMPAT_DATA_PATH", "")
+    if not compat or not os.path.isabs(compat):
+        return False
+    reg = os.path.join(compat, "pfx", "user.reg")
+    value = '"SnoopInclude"="%s"' % SNOOP_INCLUDE
+    try:
+        with open(reg, encoding="utf-8", errors="surrogateescape") as f:
+            text = f.read()
+        if value not in text:
+            lines = text.split("\n")
+            head = next((i for i, line in enumerate(lines) if line.startswith(WINE_DEBUG_KEY)), None)
+            if head is None:
+                text = text.rstrip("\n") + "\n\n%s %d\n%s\n" % (WINE_DEBUG_KEY, int(time.time()), value)
+            else:
+                end = head + 1
+                while end < len(lines) and lines[end].strip() and not lines[end].startswith("["):
+                    end += 1
+                body = [line for line in lines[head + 1:end] if not line.startswith('"SnoopInclude"=')]
+                lines[head + 1:end] = body + [value]
+                text = "\n".join(lines)
+            tmp = reg + ".dd-snoop"
+            with open(tmp, "w", encoding="utf-8", errors="surrogateescape") as f:
+                f.write(text)
+            os.replace(tmp, reg)
+        with open(reg, encoding="utf-8", errors="surrogateescape") as f:
+            return value in f.read()
+    except OSError:
+        return False
+
+
+def take_exit_diag(app_id, env, debug_dir, home=None):
+    """Returns (env, line): the environment for this launch and the session log line, or (env, None) when not armed."""
+    if (env.get("DD_EXIT_DIAG", "1").strip().lower() in ("0", "off", "false", "no")
+            or not re.fullmatch(r"[0-9]+", app_id or "")):
+        return env, None
+    flag = os.path.join(str(home or Path.home()), ".local/share/droiddeck-compat/exit-diag", app_id)
+    watch, watched = EXIT_DIAG_WATCH.get(app_id), False
+    try:
+        os.replace(flag, flag + ".used")
+    except OSError:
+        if watch is None or os.path.exists(flag + ".ok"):
+            return env, None
+        watched = True  # not armed, but a watched title that has not shown a frame here yet
+    try:  # "<ms> v<N> early": armed after a run that closed soon after its first frames (steam-compatibility exit_diag_after_frames)
+        with open(flag + ".used", encoding="utf-8", errors="replace") as f:
+            mark = f.read(200)
+            early = " early" in mark
+            late = " late" in mark
+    except OSError:
+        early = late = False
+    why = ("closed soon after its first frames at its last start" if early
+           else "closed with a crash sign or an error exit at its last start" if late
+           else "closed at its last start without showing a frame")
+    if (not isinstance(debug_dir, str) or "\0" in debug_dir or not os.path.isabs(debug_dir)
+            or not os.path.isdir(debug_dir)):
+        return env, ("app %s %s; exit diagnostics skipped (no session log folder)" % (app_id, why))
+    out = os.path.join(debug_dir, "exit-diag")
+    try:
+        os.makedirs(out, exist_ok=True)
+    except OSError as error:
+        return env, "app %s: exit diagnostics skipped (%s)" % (app_id, error)
+    result, kept = dict(env), []
+    for key, value in EXIT_DIAG_ENV:
+        if result.get(key) and not (key == "PROTON_LOG" and result[key] == "0"):
+            kept.append(key)
+            continue
+        result[key] = out if value is None else value
+    if watch and "WINEDEBUG" not in kept:
+        result["WINEDEBUG"] += "," + watch
+    snoop = "WINEDEBUG" not in kept and snoop_steam_api(result)
+    if snoop:
+        result["WINEDEBUG"] += ",+snoop"
+    remember_diag_logs(app_id, result.get("DXVK_LOG_PATH"), home)
+    if watched:
+        why = "has not shown a frame on this install yet"
+    return result, ("app %s %s: Proton's log, DXVK info, vkd3d warnings and FEX's errors are on for this launch only (%s%s%s)" % (
+        app_id, why, out, "; the calls into the game's steam_api.dll too (+snoop, SnoopInclude=%s)" % SNOOP_INCLUDE if snoop else "",
+        "; kept your " + ", ".join(kept) if kept else ""))
+
+
+# What a game says about why it stopped, at every launch (LOG-DESIGN G1, LOG-REVIEW P5): without PROTON_LOG, Proton sets
+# WINEDEBUG=-all, DXVK_LOG_LEVEL=none and VKD3D_DEBUG=none, but only with setdefault (Proton Experimental 11.0-20261027b's
+# script, read on the PC: a value already in the environment is kept), so set here, before Proton runs, they reach the game:
+# Wine's err class (fixme off, warn and trace stay off), DXVK at info to stderr only (no <exe>_d3d11.log in the game folder),
+# vkd3d errors. Their lines land in session.log, where the at-exit snapshot and Send logs read them; they are written at the
+# start (adapter, feature level, device creation) and on errors, not per frame. Nothing is set that the player, PROTON_LOG,
+# the exit diagnostics or Game debug logs set (each pair is set together or not at all). A title whose session log grew too
+# fast is turned off by the spam watch (log-defaults-off/<app>); DD_GAME_LOG_DEFAULTS=0 turns it off for every title.
+# +msgbox (MSGBOX-WHY, a player log: Hero Siege's start closed on a Windows box the log never named): Wine prints a message box's text
+# once, when the box is shown (wine-11.0 dlls/user32/msgbox.c:120, the channel's only user); nothing per frame or per call, a game
+# that shows no box writes nothing more. steam-compatibility's exit_reasons names it first. In every set below and in the exit
+# diagnostics' and Game debug logs' sets.
+LOG_DEFAULTS = ((("DXVK_LOG_LEVEL", "info"), ("DXVK_LOG_PATH", "none")), (("VKD3D_DEBUG", "err"), ("VKD3D_SHADER_DEBUG", "none")),
+                (("WINEDEBUG", "fixme-all,+msgbox"),))
+LOG_DEFAULTS_OFF = ".local/share/droiddeck-compat/log-defaults-off"
+# DIAG-EVERYTHING (test builds: the app sets DD_DIAG_ALL=1): the same pairs with a wider Wine set, so the first Send logs carries what a
+# player would otherwise be asked to turn on PROTON_LOG for: every line with its time, process and thread, the DLLs loaded, Wine's
+# thread names and .NET's start; Wine's err class stays on (unhandled exceptions, err:seh). Left out because they print every frame
+# in some games: +seh (T29 S10+ Portal: ~1960 lines/s from the game's own thread all game long, the engine's setjmp/longjmp unwinds;
+# diag on measured -2.1 % fps), +debugstr (OutputDebugString per frame), +unwind, +relay. +seh is on in the exit diagnostics (the
+# launch after a start that closed without a frame). A title whose log still grows too fast (spam watch, 2 MB within a minute) keeps
+# today's quiet set (err, DXVK info, vkd3d err) from its next launch, so it still has its reason line at exit. PROTON_LOG=1 itself is not set: Proton
+# then sends the game's stderr to steam-<appid>.log instead of session.log (the at-exit reason and the spam watch read session.log),
+# and a second launch of the title in the session deletes the first one's log.
+# vkd3d-proton (LOG-AUDIT): "info" and shader errors on a test build. Its levels are none < err < info < fixme < warn < trace
+# (libs/vkd3d-common/debug.c, v3.0b), so info adds no FIXME; every INFO outside the VKD3D_CONFIG debug flags (log_memory_budget,
+# pipeline_library_log, debug_latency) is printed once per device, queue or swapchain: the build, VKD3D_CONFIG, the game's quirks,
+# shader model and DXR enablement, the memory topology. VKD3D_SHADER_DEBUG=err: a shader that failed to translate, once per failure.
+# 11-21: warn, not info: FIXME/WARN carry the cause lines (RE8 'FP64 ... not supported'); a whole RE8 run at warn = 351 lines, 36 KB
+# (tools/tests/fixtures/vkd3d-re8-warn.log), and the 2 MB/min spam watch still reverts a runaway title to the quiet set.
+LOG_DEFAULTS_DIAG = ((("DXVK_LOG_LEVEL", "info"), ("DXVK_LOG_PATH", "none")), (("VKD3D_DEBUG", "warn"), ("VKD3D_SHADER_DEBUG", "err")),
+                     (("WINEDEBUG", "+timestamp,+pid,+tid,+threadname,+loaddll,+mscoree,fixme-all,+msgbox"),))
+
+
+def diag_all(env):
+    """A test build: the app asks for every recorder (DIAG-EVERYTHING)."""
+    return env.get("DD_DIAG_ALL", "").strip().lower() in ("1", "on", "true", "yes")
+
+
+def proton_crash_dir(env, debug_dir):
+    """Returns (env, line): Proton's crash reports (WINE_CRASH_REPORT_DIR) into <session>/proton-crash on a test build. Costs nothing
+    until a crash. Send logs takes the text files; binary dumps stay on the phone (they cannot be scrubbed)."""
+    if not diag_all(env) or env.get("PROTON_CRASH_REPORT_DIR"):
+        return env, None
+    if not isinstance(debug_dir, str) or "\0" in debug_dir or not os.path.isabs(debug_dir) or not os.path.isdir(debug_dir):
+        return env, None
+    out = os.path.join(debug_dir, "proton-crash")
+    try:
+        os.makedirs(out, exist_ok=True)
+    except OSError as error:
+        return env, "Proton crash reports not kept (%s)" % error
+    result = dict(env)
+    result["PROTON_CRASH_REPORT_DIR"] = out
+    return result, "Proton crash reports go to %s" % out
+
+
+# Ledger 347 (a player log, a player's added RE3; a player log): an ADDED game (a non-Steam shortcut, id >= 2^31) started without the Steam client
+# (droiddeck-proton-run --app marks it DD_NO_STEAM_CLIENT=1) had Proton's Steam bridge in front of its own files, which other
+# Windows-on-Android apps do not have: Proton's steam.exe helper loads lsteamclient, which asserts with no client on Proton
+# Experimental (exit 3 before the game, 01-re3 session.log:397-402); Proton's ntdll hands the game's own steamclient64.dll to
+# lsteamclient; and the game's steam_api64 loads the steamclient named by HKCU\Software\Valve\Steam\ActiveProcess (Proton's wine.inf
+# puts Proton's own there) - 'SteamAPI_Init() failed; create pipe failed' (GE-Proton, steam-1042...log:4665-4747). Host proof on
+# Proton Experimental: lsteamclient=d makes the helper skip its Steam setup and start the game and keeps
+# lsteamclient off the game's own steamclient64.dll; PROTON_DISABLE_LSTEAMCLIENT=1 alone does not stop the helper's assert.
+SHORTCUT_IDS = 2 ** 31
+NO_CLIENT = "DD_NO_STEAM_CLIENT"
+STEAM_FILES = ("steam_api64.dll", "steam_api.dll", "steamclient64.dll", "steamclient.dll")
+ACTIVE_PROCESS = re.compile(r"^\[Software\\\\Valve\\\\Steam\\\\ActiveProcess\][^\n]*\n(?:[^\[\n][^\n]*\n|\n(?!\[))*\n?",
+                            re.MULTILINE | re.IGNORECASE)
+PREFIX_VERSION = re.compile(r'^CURRENT_PREFIX_VERSION\s*=\s*"([^"]+)"', re.MULTILINE)
+# Ledger 342 (a player log, 11-12): the names loaders ship next to a game's exe; the same list as steam-compatibility's at-exit
+# reason. Windows takes a copy from the exe's folder first for these (they are not KnownDLLs).
+APP_LOCAL_PROXY_DLLS = ("winmm", "version", "dinput8", "winhttp", "dsound")
+
+
+def added_game(app_id):
+    return bool(app_id) and app_id.isdigit() and int(app_id) >= SHORTCUT_IDS
+
+
+def override_names(value):
+    """The DLL names a WINEDLLOVERRIDES value already sets, lower-case."""
+    names = set()
+    for entry in (value or "").split(";"):
+        if "=" in entry:
+            names.update(n.strip().lower() for n in entry.split("=", 1)[0].split(",") if n.strip())
+    return names
+
+
+def with_overrides(env, entries):
+    """[env] with the (name, mode) entries added to WINEDLLOVERRIDES, except names it already sets: the player's choice wins."""
+    taken = override_names(env.get("WINEDLLOVERRIDES"))
+    added = [(n, m) for n, m in entries if n.lower() not in taken]
+    if not added:
+        return env, []
+    result = dict(env)
+    text = ";".join("%s=%s" % pair for pair in added)
+    result["WINEDLLOVERRIDES"] = result["WINEDLLOVERRIDES"] + ";" + text if result.get("WINEDLLOVERRIDES") else text
+    return result, [n for n, _ in added]
+
+
+def folder_files(exe):
+    try:
+        return {name.lower() for name in os.listdir(os.path.dirname(exe))}
+    except OSError:
+        return set()
+
+
+def no_frame_before(app_id, home=None):
+    """Whether the title's last start on some tool closed without a frame (steam-compatibility's state["start_runs"])."""
+    path = Path(home or Path.home()) / ".local/share/droiddeck-compat/state.json"
+    try:
+        with path.open(encoding="utf-8") as source:
+            runs = json.load(source).get("start_runs", {})
+        return any(isinstance(v, dict) and int(v.get("fails", 0) or 0) > 0 for v in (runs.get(app_id) or {}).values())
+    except (OSError, ValueError, TypeError, AttributeError):
+        return False
+
+
+def own_loader_dlls(command, env, app_id, home=None):
+    """Returns (env, line): the game folder's own copies of loader DLLs native-first, for an added game or a Steam game whose last
+    start showed no frame (ledger 342). A Steam game that starts keeps today's launch."""
+    if len(command) < 3 or not command[2].lower().endswith(".exe"):
+        return env, None
+    present = folder_files(command[2])
+    found = [name for name in APP_LOCAL_PROXY_DLLS if name + ".dll" in present]
+    if not found:
+        return env, None
+    if added_game(app_id):
+        why = "a game added from a folder"
+    elif no_frame_before(app_id, home):
+        why = "its last start closed without a frame"
+    else:
+        return env, None
+    env, added = with_overrides(env, [(name, "n,b") for name in found])
+    if not added:
+        return env, None
+    return env, "the game's own %s from its folder first, as Windows loads it (%s)" % (
+        ", ".join(name + ".dll" for name in added), why)
+
+
+def wineserver_of(proton):
+    folder = os.path.dirname(proton)
+    for sub in (("files/bin-arm64/",) if os.uname().machine == "aarch64" else ()) + ("files/bin/",):
+        path = os.path.join(folder, sub, "wineserver")
+        if os.access(path, os.X_OK):
+            return path
+    return None
+
+
+def pfx_links():
+    """droiddeck-pfxlinks (v2), or None when it is not installed beside this script."""
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "droiddeck-pfxlinks")
+    return runpy.run_path(path) if os.path.isfile(path) else None
+
+
+def pfx_materialize(prefix_path, env, links=None):
+    """Before any Proton verb: the prefix's linked redist/default copies are real files again (DD_PFX_LINKS=1). With the app's
+    switch off (DD_PFX_LINKS=0) the whole prefix is made real (every kind), waiting while the session start's revert-all works on
+    it, so Proton never sees a prefix half reverted. Unset: nothing."""
+    links = links or pfx_links()
+    if not prefix_path or not links:
+        return None
+    if not links["enabled"](env):
+        if "switched_off" not in links or not links["switched_off"](env):
+            return None
+        stats = links["revert_before_launch"](prefix_path, links["STORE"])
+        pfx_lost_line(prefix_path, stats)
+        if stats and (stats["materialized"] or stats["skipped"]):
+            line = "prefix sharing off: %d file(s), %d MB made real again in %d ms" % (stats["materialized"], stats["bytes"] >> 20,
+                                                                                      stats["ms"])
+            if stats["skipped"]:
+                line += "; %d kept as links (%s)" % (stats["links_kept"], stats["skipped"])
+            print("droiddeck-game-env: " + line, file=sys.stderr, flush=True)
+        return stats
+    stats = links["materialize"](prefix_path, links["STORE"])
+    pfx_lost_line(prefix_path, stats)
+    if stats["materialized"] or stats["skipped"]:
+        line = "prefix links: %d file(s), %d MB made real again in %d ms" % (stats["materialized"], stats["bytes"] >> 20, stats["ms"])
+        if stats["skipped"]:
+            line += "; %d kept as links (%s)" % (stats["links_kept"], stats["skipped"])
+        print("droiddeck-game-env: " + line, file=sys.stderr, flush=True)
+    return stats
+
+
+def pfx_lost_line(prefix_path, stats):
+    """Loud: linked files whose store file was gone (the app reinstalled, a lost file), and what was done about each."""
+    if not stats or not (stats.get("restored") or stats.get("missing")):
+        return
+    missing = stats.get("missing") or []
+    line = "prefix links: WARNING %d linked file(s) of %s had no store file any more: %d put back from the Proton's own copy" % (
+        stats.get("restored", 0) + len(missing), prefix_path, stats.get("restored", 0))
+    if missing:
+        line += "; %d removed so Proton copies its own again at this launch (config_info cleared): %s%s" % (
+            len(missing), ", ".join(missing[:12]), " ..." if len(missing) > 12 else "")
+    print("droiddeck-game-env: " + line, file=sys.stderr, flush=True)
+
+
+def pfx_relink(prefix_path, proton, env, links=None, detach=True):
+    """After the game: once the prefix's wineserver is gone (<= 15 s), its copies of shared files become links into the
+    store again and unused store files go. Runs in a detached child so Steam sees the game end at once."""
+    links = links or pfx_links()
+    if not prefix_path or not links or not links["enabled"](env):
+        return None
+    if detach:
+        if os.fork():
+            return None
+        try:
+            os.setsid()
+            if os.fork():
+                os._exit(0)
+        except OSError:
+            os._exit(0)
+    stats = None
+    try:
+        server = wineserver_of(proton)
+        if server:
+            try:
+                subprocess.run([server, "-w"], env=dict(env, WINEPREFIX=os.path.join(prefix_path, "pfx")), stdin=subprocess.DEVNULL,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15, check=False)
+            except subprocess.TimeoutExpired:
+                pass
+        stats = links["relink"](prefix_path, links["STORE"])
+        removed = links["gc"](links["STORE"], os.path.dirname(prefix_path))
+        if stats["skipped"] == "other volume":
+            print("droiddeck-game-env: prefix links: %s is on another volume than the store: kept as real files (an uninstall "
+                  "would leave its links without targets)" % prefix_path, file=sys.stderr, flush=True)
+        else:
+            print("droiddeck-game-env: prefix links after the game: %d linked (%d MB), %d kept, store files removed %d%s" % (
+                stats["linked"], stats["saved"] >> 20, stats["kept"], removed,
+                "; skipped: " + stats["skipped"] if stats["skipped"] else ""), file=sys.stderr, flush=True)
+    except Exception as error:  # never in the way of the game or Steam
+        print("droiddeck-game-env: prefix links after the game not made (%s)" % error, file=sys.stderr, flush=True)
+    if detach:
+        os._exit(0)
+    return stats
+
+
+def prefix_ready(compat, proton):
+    """Whether Proton finds [compat] set up for its version, so it neither makes nor upgrades the prefix (wine.inf) in this launch."""
+    pfx = os.path.join(compat, "pfx")
+    try:
+        with open(proton, encoding="utf-8", errors="replace") as source:
+            m = PREFIX_VERSION.search(source.read())
+        with open(os.path.join(compat, "version"), encoding="utf-8") as source:
+            version = source.readline().strip()
+        with open(os.path.join(pfx, ".update-timestamp"), encoding="utf-8") as source:
+            stamp = source.read().strip()
+    except OSError:
+        return False
+    if m and version != m.group(1):
+        return False
+    inf = os.path.join(os.path.dirname(proton), "files/share/wine/wine.inf")
+    try:
+        if stamp != "disable" and stamp != str(int(os.stat(inf).st_mtime)):
+            return False
+    except OSError:
+        pass
+    return os.path.exists(os.path.join(pfx, "creation_sync_guard")) and os.path.exists(os.path.join(pfx, "user.reg"))
+
+
+def prepare_prefix(command, env):
+    """Proton's own prefix setup (its getcompatpath verb runs it), then waits for that prefix's wineserver to write the registry out."""
+    subprocess.run([command[0], "getcompatpath", os.path.dirname(command[2])], env=env, stdin=subprocess.DEVNULL,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=600, check=False)
+    server = wineserver_of(command[0])
+    if server:
+        subprocess.run([server, "-w"], env=dict(env, WINEPREFIX=os.path.join(env["STEAM_COMPAT_DATA_PATH"], "pfx")),
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120, check=False)
+
+
+def drop_active_process(user_reg):
+    """Takes HKCU\\Software\\Valve\\Steam\\ActiveProcess out of a prefix's user.reg; True when it was there."""
+    with open(user_reg, encoding="utf-8", errors="surrogateescape", newline="") as source:
+        text = source.read()
+    kept = ACTIVE_PROCESS.sub("", text)
+    if kept == text:
+        return False
+    temporary = user_reg + ".droiddeck"
+    with open(temporary, "w", encoding="utf-8", errors="surrogateescape", newline="") as out:
+        out.write(kept)
+    os.replace(temporary, user_reg)
+    return True
+
+
+def without_steam_client(command, env, app_id):
+    """Returns (env, line): an added game started without the client gets no Proton Steam bridge in front of its own files."""
+    if env.get(NO_CLIENT) != "1" or not added_game(app_id) or len(command) < 3:
+        return env, None
+    env, added = with_overrides(env, [("lsteamclient", "d")])
+    env = dict(env)
+    env.setdefault("PROTON_DISABLE_LSTEAMCLIENT", "1")
+    parts = ["Proton's Steam bridge off (lsteamclient)" if added else "lsteamclient left as set in the game's settings"]
+    compat = env.get("STEAM_COMPAT_DATA_PATH", "")
+    files = folder_files(command[2])
+    if compat and any(name in files for name in STEAM_FILES):
+        try:
+            if not prefix_ready(compat, command[0]):
+                prepare_prefix(command, env)
+                parts.append("prefix set up first")
+            if drop_active_process(os.path.join(compat, "pfx", "user.reg")):
+                parts.append("its prefix's Steam client key (ActiveProcess) taken out")
+        except (OSError, subprocess.SubprocessError) as error:
+            parts.append("prefix Steam key not checked (%s)" % error)
+        parts.append("the game uses its own Steam files")
+    return env, "added game started without the Steam client: " + "; ".join(parts)
+
+
+HEADER_KEYS = re.compile(r"(PROTON_|DXVK_|VKD3D_|VKBRIDGE_|WINE|DD_|DD_VKBRIDGE$|MESA_|FEX_|BOX64_|STEAM_COMPAT_TOOL)")
+HEADER_SKIP = re.compile(r"(WINEPREFIX$|WINELOADER|WINESERVER$|WINEDLLPATH$|DD_DIAG_ALL$|.*TOKEN|.*KEY$|.*SECRET|.*PASS)")
+
+
+def header_value(value, limit=200):
+    value = str(value).replace("\n", " ")
+    return value if len(value) <= limit else "(%d chars)" % len(value)
+
+
+LAUNCH_SETTING = re.compile(r"[A-Z][A-Z0-9_]*=")
+STEAM_LAUNCH_WORDS = ("steam-launch-wrapper", "/reaper", "/proton")
+
+
+def misplaced_launch_words(command):
+    """A line for session.log when the game's own arguments carry what was meant for its environment (a player log: Slay the
+    Spire's javaw.exe got 'FEX_SMCCHECKS=full' and Steam's whole launch command as arguments; the setting never applied), else None:
+    NAME=value words after the game, or Steam's launch command (the launch options had %command% twice)."""
+    if len(command) < 3 or command[1] not in ("waitforexitandrun", "run"):
+        return None
+    args = [str(a) for a in command[3:]]
+    settings = [a for a in args if LAUNCH_SETTING.match(a)]
+    twice = any(any(w in a for w in STEAM_LAUNCH_WORDS) for a in args)
+    if not settings and not twice:
+        return None
+    parts = []
+    if settings:
+        parts.append("%s reach%s the game as an argument, not as a setting (put NAME=value before %%command%% in the launch options)"
+                     % (", ".join(header_value(a, 80) for a in settings[:4]), "es" if len(settings) == 1 else ""))
+    if twice:
+        parts.append("Steam's own launch command is among the game's arguments (%command% twice in the launch options?)")
+    return "launch options: " + "; ".join(parts)
+
+
+def launch_header(app_id, command, env, config):
+    """One line for session.log at a test build's launch (R6): which Proton (its folder name and version file), the launch options
+    (what follows the game's exe), the app settings for this game, and every Proton/DXVK/vkd3d/bridge/Wine setting in force.
+    None on a release build."""
+    if not diag_all(env):
+        return None
+    parts = ["app %s" % (app_id or "?")]
+    proton = next((c for c in command[:3] if os.path.basename(str(c)) == "proton"), None)
+    if proton:
+        tool = os.path.dirname(os.path.abspath(proton))
+        try:
+            with open(os.path.join(tool, "version"), encoding="utf-8", errors="replace") as f:
+                version = f.readline().strip() or "empty version file"
+        except OSError:
+            version = "version file missing"
+        parts.append("Proton %s (%s)" % (os.path.basename(tool), version))
+    if len(command) > 1 and command[1] in ("waitforexitandrun", "run") and len(command) > 2:
+        parts.append("exe %s" % os.path.basename(str(command[2])))
+        parts.append("launch options: %s" % (header_value(" ".join(str(a) for a in command[3:]), 400) or "none"))
+    if isinstance(config, dict):
+        def settings(entries):
+            if not isinstance(entries, dict):
+                return ""
+            return " ".join("%s=%s" % (k, header_value(v)) for k, v in sorted(entries.items()))
+        game = (config.get("games") or {}).get(app_id) if isinstance(config.get("games"), dict) else None
+        parts.append("app settings for this game: %s" % (settings(game) or "none"))
+        shared = settings(config.get("shared"))
+        if shared:
+            parts.append("shared: %s" % shared)
+        games_dxvk = config.get("dxvkConfigGames")
+        dxvk = games_dxvk.get(app_id) if isinstance(games_dxvk, dict) else None
+        if dxvk:
+            parts.append("dxvk.conf for this game: %s" % header_value(dxvk))
+        elif config.get("dxvkConfig"):
+            parts.append("dxvk.conf: %s" % header_value(config["dxvkConfig"]))
+    keys = sorted(k for k in env if HEADER_KEYS.match(k) and not HEADER_SKIP.match(k))
+    parts.append("in force: %s" % (" ".join("%s=%s" % (k, header_value(env[k])) for k in keys) or "none"))
+    return " | ".join(parts)
+
+
+def launch_log_defaults(app_id, env, home=None):
+    """Returns (env, line): the launch's environment with the log defaults, and what was set (None: nothing)."""
+    if env.get("DD_GAME_LOG_DEFAULTS", "1").strip().lower() in ("0", "off", "false", "no"):
+        return env, None
+    log = env.get("PROTON_LOG", "")
+    if log.strip() and log.strip() != "0":
+        return env, None
+    groups = LOG_DEFAULTS_DIAG if diag_all(env) else LOG_DEFAULTS
+    quiet = None
+    if app_id and re.fullmatch(r"[0-9]+", app_id) and os.path.exists(os.path.join(str(home or Path.home()), LOG_DEFAULTS_OFF, app_id)):
+        if not diag_all(env):
+            return env, "app %s: the launch log defaults stay off (its log grew too fast at an earlier launch)" % app_id
+        # a test build keeps the quiet set (err, DXVK info, vkd3d err): only the noisy channels go
+        groups, quiet = LOG_DEFAULTS, "app %s: the noisy log channels stay off (its log grew too fast at an earlier launch); " % app_id
+    result, set_ = dict(env), []
+    for group in groups:
+        if any(key in result for key, _ in group):
+            continue
+        for key, value in group:
+            result[key] = value
+            set_.append("%s=%s" % (key, value))
+    if not set_:
+        return env, None
+    return result, (quiet or "") + "launch log defaults: " + " ".join(set_) + " (to session.log; DD_GAME_LOG_DEFAULTS=0 turns them off)"
+
+
+def typed_feature_level(config, app_id, player):
+    """Whether the player typed VKD3D_FEATURE_LEVEL himself: in the game's or the shared environment of the app, or in
+    Steam's launch options (player_launch_words). A value a game fix or the app's own default sets is not his."""
+    if "VKD3D_FEATURE_LEVEL" in (player or {}):
+        return True
+    config = config if isinstance(config, dict) else {}
+    games = config.get("games") if isinstance(config.get("games"), dict) else {}
+    shared = config.get("shared") if isinstance(config.get("shared"), dict) else {}
+    game = games.get(app_id) if isinstance(games.get(app_id), dict) else {}
+    return "VKD3D_FEATURE_LEVEL" in game or "VKD3D_FEATURE_LEVEL" in shared
+
+
+def bridge_feature_level(env, typed=False):
+    """Mali bridge: 12_1 / 12_2 are capped at 12_0 (no ray tracing or mesh shaders; RE8 on the G615 class), unless the player typed
+    the value himself: then it stays, and the note says so."""
+    if "1" not in (env.get("DD_VKBRIDGE"), env.get("BL_VKBRIDGE")) or env.get("VKD3D_FEATURE_LEVEL") not in ("12_1", "12_2"):
+        return None
+    was = env["VKD3D_FEATURE_LEVEL"]
+    if typed:
+        return "Mali bridge: VKD3D_FEATURE_LEVEL %s kept as you set it (ray tracing and mesh shaders may not work on this GPU)" % was
+    env["VKD3D_FEATURE_LEVEL"] = "12_0"
+    return "Mali bridge: VKD3D_FEATURE_LEVEL %s capped at 12_0 (no ray tracing or mesh shaders)" % was
+
+
+# MaliBridge (ledger 500): VKD3D_CONFIG=mb_heap_clamp, a switch of MaliBridge's own vkd3d-proton build (every shader
+# heap index clamped; shader-visible heaps of 262144+ descriptors made 131073 per set and grown once to full on a real write past
+# that; RE Village on a 12 GB S10+: driver set pages 936 -> 167 MB at the same fps). On by default on a phone under 14 GB of RAM
+# (the bridge's LAZY_LOAD default uses the same line, ledger 520), and only when the d3d12core.dll the Proton carries is a build
+# that has it (its 'mb_heap_clamp: on (' line): a stock vkd3d never sees the word (it would ignore it anyway: vkd3d matches known
+# names only). The player's VKD3D_CONFIG keeps its words; DD_MB_HEAP_CLAMP=0 never adds it, =1 adds it on any RAM. vkd3d turns it
+# off by itself where it cannot act (descriptor buffers/heaps, mutable descriptors, host-mapped sets: 'mb_heap_clamp: off (...)').
+MB_HEAP_CLAMP_WORD = "mb_heap_clamp"
+MB_HEAP_CLAMP_MARKER = b"mb_heap_clamp: on ("
+MB_HEAP_CLAMP_RAM_GB = 14.0  # MemTotal in GiB, as server_pcache.c LAZY_LOAD_RAM_MB 14336
+MB_HEAP_CLAMP_DLL = "files/lib/wine/vkd3d-proton/aarch64-windows/d3d12core.dll"
+# ALLOW-LIST (no-regress rule, 11-24): on by default only for games with a proven 0-grow run. Stray DX12 (Unreal) on the
+# S10+ grew its 500k view heap to full in every arm with a command list on the old sets, so an engine family is not enough: the grow
+# depends on where the game's own allocator writes, and vkd3d's heap path is the same for every game. A game joins after one clean
+# session (vkd3d 'mb_heap_clamp: 0 grows', no OLD-SET line). The app puts MaliBridge's vkd3d into DroidDeck-Proton for these launches
+# only (HeapClampPin.GAMES, same app ids). DD_MB_HEAP_CLAMP=1 adds it for any game (tests), =0 never.
+MB_HEAP_CLAMP_GAMES = {
+    "1196590": "Resident Evil Village",  # a G720 tablet: 0 grows in 4 sessions (heapclamp1 11-23) + LB/B1/B2
+}
+
+
+def vkd3d_has_heap_clamp(path, chunk=4 << 20):
+    """True when the d3d12core.dll at [path] is a vkd3d-proton build with mb_heap_clamp (read in chunks, stopping at the
+    first hit); a file it cannot read has nothing."""
+    keep = len(MB_HEAP_CLAMP_MARKER) - 1
+    try:
+        with open(path, "rb") as source:
+            tail = b""
+            while True:
+                block = source.read(chunk)
+                if not block:
+                    return False
+                window = tail + block
+                if MB_HEAP_CLAMP_MARKER in window:
+                    return True
+                tail = window[-keep:]
+    except OSError:
+        return False
+
+
+# MaliBridge (ER-PIN-DESIGN-V2-20261129): VKD3D_CONFIG=mb_desc_shadow, a second switch of the same MaliBridge vkd3d-proton build
+# (CBV/SRV/UAV view writes and copies go to a CPU shadow, flushed to the Vulkan sets at ExecuteCommandLists; Elden Ring writes ~46k
+# descriptors a frame: +15 % in the Margit fight on a G925 tablet). Its win is CPU-side, so any RAM. Only for the games in
+# MB_DESC_SHADOW_GAMES (the app's HeapClampPin.GAMES rows with word mb_desc_shadow) and only when the Proton's d3d12core.dll has the
+# switch (its 'mb_desc_shadow ON: ' line). Never next to mb_heap_clamp (vkd3d refuses the pair: the clamp wins). DD_MB_DESC_SHADOW=0
+# or DD_MB_HEAP_CLAMP=0 never adds it, DD_MB_DESC_SHADOW=1 adds it for any game (tests). The player's words stay.
+MB_DESC_SHADOW_WORD = "mb_desc_shadow"
+MB_DESC_SHADOW_MARKER = b"mb_desc_shadow ON: "
+MB_DESC_SHADOW_GAMES = {
+    "1245620": "Elden Ring",
+}
+
+
+def vkd3d_has(path, marker, chunk=4 << 20):
+    """True when the file at [path] holds [marker] (read in chunks, stopping at the first hit); unreadable = False."""
+    keep = len(marker) - 1
+    try:
+        with open(path, "rb") as source:
+            tail = b""
+            while True:
+                block = source.read(chunk)
+                if not block:
+                    return False
+                window = tail + block
+                if marker in window:
+                    return True
+                tail = window[-keep:]
+    except OSError:
+        return False
+
+
+def mb_desc_shadow_default(command, env, meminfo="/proc/meminfo"):
+    """Adds mb_desc_shadow to VKD3D_CONFIG for a listed game's launch on the Mali bridge (see above). Returns the session log
+    line, or None where there is nothing to say (not the bridge, not a game launch, a game not on the list)."""
+    if len(command) < 3 or command[1] != "waitforexitandrun" or "1" not in (env.get("DD_VKBRIDGE"), env.get("BL_VKBRIDGE")):
+        return None
+    tool = _proton_tool(command)
+    if not tool:
+        return None
+    switch = env.get("DD_MB_DESC_SHADOW", "")
+    game = game_id(env)
+    if switch != "1" and game not in MB_DESC_SHADOW_GAMES:
+        return None
+    for key in ("DD_MB_DESC_SHADOW", "DD_MB_HEAP_CLAMP"):
+        if env.get(key, "") == "0":
+            return "mb_desc_shadow not added (%s=0)" % key
+    why = "DD_MB_DESC_SHADOW=1" if switch == "1" else "by default for %s" % MB_DESC_SHADOW_GAMES[game]
+    own = env.get("VKD3D_CONFIG", "")
+    words = [w.strip() for w in re.split(r"[,;]", own) if w.strip()]
+    if MB_DESC_SHADOW_WORD in words:
+        return "mb_desc_shadow already in VKD3D_CONFIG (%s): left as it is" % header_value(own, 120)
+    if MB_HEAP_CLAMP_WORD in words:
+        return "mb_desc_shadow not added (%s): mb_heap_clamp is on for this launch (one of the two)" % why
+    dll = os.path.join(tool, MB_HEAP_CLAMP_DLL)
+    if not vkd3d_has(dll, MB_DESC_SHADOW_MARKER):
+        return ("mb_desc_shadow not added (%s): the vkd3d-proton of %s does not have it (%s)"
+                % (why, os.path.basename(tool), "no d3d12core.dll" if not os.path.isfile(dll) else "not MaliBridge's build"))
+    env["VKD3D_CONFIG"] = ",".join(words + [MB_DESC_SHADOW_WORD])
+    return ("mb_desc_shadow on %s (the vkd3d-proton of %s has it; VKD3D_CONFIG=%s; DD_MB_DESC_SHADOW=0 turns it off)"
+            % (why, os.path.basename(tool), header_value(env["VKD3D_CONFIG"], 120)))
+
+
+def mb_heap_clamp_default(command, env, meminfo="/proc/meminfo"):
+    """Adds mb_heap_clamp to VKD3D_CONFIG for a game launch on the Mali bridge under 14 GB of RAM (see above). Returns the
+    session log line, or None where nothing changes and there is nothing to say (14 GB and more, not the bridge, not a game)."""
+    if len(command) < 3 or command[1] != "waitforexitandrun" or "1" not in (env.get("DD_VKBRIDGE"), env.get("BL_VKBRIDGE")):
+        return None
+    tool = _proton_tool(command)
+    if not tool:
+        return None
+    switch = env.get("DD_MB_HEAP_CLAMP", "")
+    if switch == "0":
+        return "mb_heap_clamp not added (DD_MB_HEAP_CLAMP=0)"
+    total = mem_total_gb(meminfo)
+    if switch == "1":
+        why = "DD_MB_HEAP_CLAMP=1"
+    elif 0 < total < MB_HEAP_CLAMP_RAM_GB:
+        game = game_id(env)
+        if game not in MB_HEAP_CLAMP_GAMES:
+            return ("mb_heap_clamp not added (game %s is not on the list of games with a clean run: %s)"
+                    % (game or "unknown", ", ".join(MB_HEAP_CLAMP_GAMES.values())))
+        why = "by default for %s: %.1f GB of RAM, under 14 GB" % (MB_HEAP_CLAMP_GAMES[game], total)
+    else:
+        return None  # 14 GB and more (or MemTotal unknown): nothing changes
+    own = env.get("VKD3D_CONFIG", "")
+    words = [w.strip() for w in re.split(r"[,;]", own) if w.strip()]
+    if MB_HEAP_CLAMP_WORD in words:
+        return "mb_heap_clamp already in VKD3D_CONFIG (%s): left as it is" % header_value(own, 120)
+    dll = os.path.join(tool, MB_HEAP_CLAMP_DLL)
+    if not vkd3d_has_heap_clamp(dll):
+        return ("mb_heap_clamp not added (%s): the vkd3d-proton of %s does not have it (%s)"
+                % (why, os.path.basename(tool), "no d3d12core.dll" if not os.path.isfile(dll) else "not MaliBridge's build"))
+    env["VKD3D_CONFIG"] = ",".join(words + [MB_HEAP_CLAMP_WORD])
+    return ("mb_heap_clamp on %s (the vkd3d-proton of %s has it; VKD3D_CONFIG=%s; DD_MB_HEAP_CLAMP=0 turns it off)"
+            % (why, os.path.basename(tool), header_value(env["VKD3D_CONFIG"], 120)))
+
+
+# MaliBridge: MB_DXVK_LAZY_UAV=1, the switch of MaliBridge's DXVK build (DXVK 3.2: D3D11 render targets
+# with the UAV bind flag made without STORAGE until their first UAV, so Mali keeps framebuffer compression on them). The app's DxvkPin
+# puts that build into DroidDeck-Proton for listed DX10/11 games only (any other game gets the Proton's own DXVK back by sha), so the
+# switch follows the d3d11.dll this launch carries: its 'MB lazy UAV: on (' line. The player's own MB_DXVK_LAZY_UAV always stays;
+# DD_MB_DXVK=0 never adds it. One line per bridge game launch says what was seen (Send logs).
+MB_DXVK_SWITCH = "MB_DXVK_LAZY_UAV"
+MB_DXVK_MARKER = b"MB lazy UAV: on ("
+MB_DXVK_DLL = "files/lib/wine/dxvk/aarch64-windows/d3d11.dll"
+
+
+# MaliBridge state cache: MaliBridge's DXVK can compile, in the background, the pipelines a
+# game is known to need (a GPU-independent list: D3D shader hashes + pipeline state, no game code) as soon as the game has created
+# their shaders. The list ships per game in /usr/local/share/malibridge/mbsc/<appid>.mbsc; DXVK merges it in memory with the
+# player's own <prefix>/.../AppData/Local/dxvk/<exe>.mbsc (never touched here). On only where the seed exists AND this launch's
+# d3d11.dll is MaliBridge's build; the player's own MB_DXVK_STATECACHE always stays; DD_MB_DXVK=0 never adds it.
+MB_STATECACHE_SWITCH = "MB_DXVK_STATECACHE"
+MB_STATECACHE_SEED = "MB_DXVK_STATECACHE_SEED"
+MB_STATECACHE_MARKER = b"MB state cache:"
+MB_STATECACHE_SEEDS = "/usr/local/share/malibridge/mbsc"
+
+
+def mb_dxvk_statecache_default(command, env):
+    """Sets MB_DXVK_STATECACHE=1 + MB_DXVK_STATECACHE_SEED for a game launch on the Mali bridge when MaliBridge ships a seed for the
+    game and the d3d11.dll of this launch is MaliBridge's build (see above). Returns the session log line, or None where there is
+    nothing to say (not the bridge, not a game launch, no Proton)."""
+    if len(command) < 3 or command[1] != "waitforexitandrun" or "1" not in (env.get("DD_VKBRIDGE"), env.get("BL_VKBRIDGE")):
+        return None
+    tool = _proton_tool(command)
+    if not tool:
+        return None
+    app = game_id(env)
+    seed = os.path.join(MB_STATECACHE_SEEDS, "%s.mbsc" % app) if app else None
+    if not seed or not os.path.isfile(seed):
+        return "MaliBridge's state cache: no seed for game %s; %s not added" % (app, MB_STATECACHE_SWITCH)
+    dll = os.path.join(tool, MB_DXVK_DLL)
+    name = os.path.basename(tool)
+    if not os.path.isfile(dll) or not vkd3d_has(dll, MB_STATECACHE_MARKER):
+        return "MaliBridge's state cache: the DXVK of %s is not MaliBridge's build (the Proton's own or a pick); %s not added" % (name, MB_STATECACHE_SWITCH)
+    own = env.get(MB_STATECACHE_SWITCH)
+    if own is not None:
+        return "MaliBridge's state cache: %s=%s is yours: left as it is" % (MB_STATECACHE_SWITCH, header_value(own, 20))
+    if env.get("DD_MB_DXVK", "") == "0":
+        return "MaliBridge's state cache: %s not added (DD_MB_DXVK=0)" % MB_STATECACHE_SWITCH
+    env[MB_STATECACHE_SWITCH] = "1"
+    if MB_STATECACHE_SEED not in env:  # the player's own seed path stays
+        env[MB_STATECACHE_SEED] = "Z:" + seed.replace("/", "\\")
+    return "MaliBridge's state cache on for game %s in %s: seed %s (%d bytes), merged with this prefix's own list" % (
+        app, name, env[MB_STATECACHE_SEED], os.path.getsize(seed))
+
+
+def mb_dxvk_lazy_uav_default(command, env):
+    """Sets MB_DXVK_LAZY_UAV=1 for a game launch on the Mali bridge whose Proton carries MaliBridge's DXVK (see above). Returns the
+    session log line, or None where there is nothing to say (not the bridge, not a game launch, no Proton)."""
+    if len(command) < 3 or command[1] != "waitforexitandrun" or "1" not in (env.get("DD_VKBRIDGE"), env.get("BL_VKBRIDGE")):
+        return None
+    tool = _proton_tool(command)
+    if not tool:
+        return None
+    dll = os.path.join(tool, MB_DXVK_DLL)
+    name = os.path.basename(tool)
+    if not os.path.isfile(dll):
+        return "MaliBridge's DXVK: no d3d11.dll in %s; %s not added" % (name, MB_DXVK_SWITCH)
+    if not vkd3d_has(dll, MB_DXVK_MARKER):
+        return "MaliBridge's DXVK: the DXVK of %s is not MaliBridge's build (the Proton's own or a pick); %s not added" % (name, MB_DXVK_SWITCH)
+    own = env.get(MB_DXVK_SWITCH)
+    if own is not None:
+        return "MaliBridge's DXVK in %s; %s=%s is yours: left as it is" % (name, MB_DXVK_SWITCH, header_value(own, 20))
+    if env.get("DD_MB_DXVK", "") == "0":
+        return "MaliBridge's DXVK in %s; %s not added (DD_MB_DXVK=0)" % (name, MB_DXVK_SWITCH)
+    # 12-02: lazy UAV is proven on no listed game yet: the build carrying it never switches it on by itself
+    # (a preset row or the player's own MB_DXVK_LAZY_UAV=1 does); the shader-cache fix in the same DLL needs no switch
+    return "MaliBridge's DXVK in %s; %s off (only a preset or your own %s=1 turns it on)" % (name, MB_DXVK_SWITCH, MB_DXVK_SWITCH)
 
 
 def sync_config(config, app_id):
@@ -897,17 +3062,87 @@ def force_ssbs(command, env):
 EVALUATOR_SCRIPT = re.compile(r"(?:^|[\\/])evaluatorscript_[0-9]+\.vdf$", re.IGNORECASE)
 
 
+INSTALL_SCRIPT = re.compile(r"^installscript.*\.vdf$", re.IGNORECASE)
+LIBRARY_PATH = re.compile(r'"path"\s+"((?:[^"\\]|\\.)*)"')
+GAME_LIBRARIES = ("/mnt/droiddeck", "/mnt/droiddeck-sd")
+
+
+def runs(command, program):
+    return any(arg.lower().replace("\\", "/").endswith(program) for arg in command)
+
+
+def service_helper(command):
+    """The client's service helper (legacycompat steamservice.exe /runfunc): it runs a game's install
+    steps and, for games with Steam's CEG DRM, the "Updating executable" step (Just Cause 2, Mafia II)."""
+    return runs(command, "steamservice.exe") and any(arg.lower() == "/runfunc" for arg in command)
+
+
+def game_folder(root, env):
+    """The installed game's folder, for a client helper Proton is given no install path for."""
+    given = env.get("STEAM_COMPAT_INSTALL_PATH", "")
+    if given and os.path.isdir(given):
+        return given
+    app = game_id(env)
+    if not app:
+        return None
+    libraries = [root] + list(GAME_LIBRARIES)
+    try:
+        with open(os.path.join(root, "steamapps", "libraryfolders.vdf"), encoding="utf-8", errors="replace") as f:
+            libraries += [path.replace("\\\\", "\\") for path in LIBRARY_PATH.findall(f.read())]
+    except OSError:
+        pass
+    for library in dict.fromkeys(libraries):
+        try:
+            with open(os.path.join(library, "steamapps", "appmanifest_%s.acf" % app), encoding="utf-8", errors="replace") as f:
+                found = re.search(r'"installdir"\s+"([^"]+)"', f.read(), re.IGNORECASE)
+        except OSError:
+            continue
+        if found:
+            folder = os.path.join(library, "steamapps", "common", found.group(1))
+            if os.path.isdir(folder):
+                return folder
+    return None
+
+
+def game_install_scripts(folder, depth=4):
+    found = []
+    base = folder.rstrip("/").count("/")
+    for directory, dirs, files in os.walk(folder):
+        if directory.count("/") - base >= depth:
+            dirs[:] = []
+        found += [os.path.join(directory, name) for name in files if INSTALL_SCRIPT.match(name)]
+    return sorted(found)
+
+
 def mark_install_scripts(command, env):
-    if not any(arg.lower().replace("\\", "/").endswith("iscriptevaluator.exe") for arg in command):
-        return []
-    root = env.get("DD_X64_STEAM_ROOT") or env.get("STEAM_COMPAT_CLIENT_INSTALL_PATH") or str(Path.home() / ".local/share/Steam")
-    scripts = [str(Path(root) / arg.replace("\\", "/")) for arg in command if EVALUATOR_SCRIPT.search(arg)]
-    scripts = [path for path in scripts if os.path.isfile(path)]
-    if not scripts:
+    """The client is about to run a game's install scripts: mark every process in them but a Vulkan
+    runtime installer as already run first, so no redistributable installer starts - on first
+    launch the shared ones may still be downloading, and on ARM64 Proton the VC++ ones stop with an
+    error. Two client helpers run them: iscriptevaluator.exe, given the script, and the service
+    helper (legacycompat steamservice.exe /runfunc, Just Cause 2), given none - its scripts are the
+    game's own installscript*.vdf. Returns the evaluator's scripts (the service helper always runs,
+    so it returns none)."""
+    root = env.get("DD_X64_STEAM_ROOT") or env.get("BL_X64_STEAM_ROOT") or env.get("STEAM_COMPAT_CLIENT_INSTALL_PATH") or str(Path.home() / ".local/share/Steam")
+    if runs(command, "iscriptevaluator.exe"):
+        scripts = [str(Path(root) / arg.replace("\\", "/")) for arg in command if EVALUATOR_SCRIPT.search(arg)]
+        scripts = [path for path in scripts if os.path.isfile(path)]
+        if not scripts:
+            return []
+        evaluator = True
+    elif service_helper(command):
+        folder = game_folder(root, env)
+        scripts = [path for path in (game_install_scripts(folder) if folder else []) if os.path.isfile(path)]
+        print("droiddeck-game-env: the client's service helper runs install steps for app %s; %d install script(s) to mark" % (
+            game_id(env) or "?", len(scripts)), file=sys.stderr)
+        # With none found still worth a pass: the shared redistributables may have landed since the last one.
+        evaluator = False
+    else:
         return []
     data = env.get("STEAM_COMPAT_DATA_PATH")
     tool = os.path.dirname(command[0])
-    new_prefix = data and not os.path.isfile(os.path.join(data, "pfx", "system.reg"))
+    # DroidDeck #2327 starts a new prefix first for the evaluator; the service helper (MaliBridge) is left as it was: it
+    # starts its own Proton in the prefix right after, against Steam's ~105 s limit for the helper.
+    new_prefix = evaluator and data and not os.path.isfile(os.path.join(data, "pfx", "system.reg"))
     template = "default_pfx"
     if env.get("PROTON_USE_ARM64", "1") == "1" and platform.machine() == "aarch64" and os.path.isdir(os.path.join(tool, "files/bin-arm64")):
         template = "default_pfx_arm64"
@@ -924,17 +3159,164 @@ def mark_install_scripts(command, env):
                            stdout=sys.stderr, stderr=sys.stderr, timeout=120, check=True)
         except (OSError, subprocess.SubprocessError) as error:
             print("droiddeck-game-env: wineserver wait failed (%s)" % error, file=sys.stderr)
-            return scripts
+            return scripts if evaluator else []
+    seed_env = dict(env, DROIDDECK_SEED_SCRIPTS="\n".join(scripts))
+    if env.get("STEAM_COMPAT_DATA_PATH"):
+        seed_env["DROIDDECK_SEED_PREFIX"] = env["STEAM_COMPAT_DATA_PATH"]
     try:
-        subprocess.run([SEED_REDISTS, root], env=dict(env, DROIDDECK_SEED_SCRIPTS="\n".join(scripts)),
-                       stdout=sys.stderr, timeout=60, check=False)
+        run_bounded([SEED_REDISTS, root], seed_env, 60)
     except (OSError, subprocess.SubprocessError) as error:
         print("droiddeck-game-env: install scripts not marked (%s)" % error, file=sys.stderr)
-    return scripts
+    return scripts if evaluator else []
+
+
+def run_bounded(command, env, timeout):
+    """Run command in its own process group, and on timeout end the whole group."""
+    process = subprocess.Popen(command, env=env, stdout=sys.stderr, start_new_session=True)
+    try:
+        return process.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except OSError:
+            process.kill()
+        process.wait()
+        raise
 
 
 INSTALL_STAMP = ".droiddeck-install-scripts"
 VDF_TOKEN = re.compile(r'"((?:[^"\\]|\\.)*)"|([{}])')
+
+
+def player_launch_words(app_id, home=None):
+    """The NAME=value words the player put before %command% in Steam's launch options for app_id (localconfig.vdf of each
+    account, UserLocalConfigStore/Software/Valve/Steam/apps/<id>/LaunchOptions). {} when there are none or nothing is readable."""
+    words = {}
+    root = Path(home or Path.home()) / ".local/share/Steam/userdata"
+    try:
+        configs = sorted(root.glob("*/config/localconfig.vdf"), key=lambda p: p.stat().st_mtime, reverse=True)
+    except OSError:
+        return words
+    for path in configs:
+        try:
+            node = read_vdf(path.read_text(encoding="utf-8", errors="replace"))
+            for key in ("UserLocalConfigStore", "Software", "Valve", "Steam", "apps", str(app_id)):
+                node = next(value for name, value in node if name.lower() == key.lower() and isinstance(value, list))
+            options = next(value for name, value in node if name.lower() == "launchoptions" and isinstance(value, str))
+        except (OSError, ValueError, StopIteration):
+            continue
+        try:
+            tokens = shlex.split(options)
+        except ValueError:
+            return words
+        for token in tokens:
+            match = re.fullmatch(r"([A-Za-z_][A-Za-z0-9_]*)=(.*)", token, re.S)
+            if not match:
+                break
+            words[match.group(1)] = match.group(2)
+        return words
+    return words
+
+
+def player_launch_options(app_id, home=None):
+    """The game's whole Steam LaunchOptions text (newest localconfig.vdf that has it), or None."""
+    root = Path(home or Path.home()) / ".local/share/Steam/userdata"
+    try:
+        configs = sorted(root.glob("*/config/localconfig.vdf"), key=lambda p: p.stat().st_mtime, reverse=True)
+    except OSError:
+        return None
+    for path in configs:
+        try:
+            node = read_vdf(path.read_text(encoding="utf-8", errors="replace"))
+            for key in ("UserLocalConfigStore", "Software", "Valve", "Steam", "apps", str(app_id)):
+                node = next(value for name, value in node if name.lower() == key.lower() and isinstance(value, list))
+            return next(value for name, value in node if name.lower() == "launchoptions" and isinstance(value, str))
+        except (OSError, ValueError, StopIteration):
+            continue
+    return None
+
+
+ONETAP_RECORD = ".local/share/droiddeck-compat/malibridge-settings.json"
+COMPONENTS_TABLE = ".local/share/droiddeck-components/desired.tsv"
+
+
+def launch_dxvk(app_id, tool, build, home=None):
+    """The DXVK this start gets from the app's component table (steam-compatibility's rows for this app, Proton folder and build):
+    (package, for_all_games), or (None, False) for the Proton's own."""
+    rows = {"own": None, "all": None}
+    try:
+        with open(Path(home or Path.home()) / COMPONENTS_TABLE, encoding="utf-8", errors="replace") as table:
+            for raw in table:
+                cols = raw.rstrip("\n").split("\t")
+                if len(cols) < 7 or cols[1] != tool or cols[3] != "dxvk" or (build and cols[2] != build):
+                    continue
+                match = re.search(r"/droiddeck-components/store/([^/]+)/", cols[6])
+                if not match or match.group(1).startswith("original-"):
+                    continue
+                if cols[0] == str(app_id):
+                    rows["own"] = match.group(1)
+                elif cols[0] == "*":
+                    rows["all"] = match.group(1)
+    except OSError:
+        pass
+    if rows["own"]:
+        return rows["own"], False
+    return (rows["all"], True) if rows["all"] else (None, False)
+
+
+def malibridge_settings_line(app_id, command, env, home=None):
+    """'MaliBridge settings for <game>: ...' (best settings in one tap): for a game the MaliBridge tab's Apply set,
+    each field as this start really has it (Proton folder in argv, Steam LaunchOptions, the per-game DXVK rows, PROTON_USE_WINED3D),
+    with '(not the result's X)' where it differs. None for a game Apply never set. No personal data (no account ids or names)."""
+    try:
+        with open(Path(home or Path.home()) / ONETAP_RECORD, encoding="utf-8") as f:
+            entry = (json.load(f).get("games") or {}).get(str(app_id))
+    except (OSError, ValueError, AttributeError):
+        return None
+    if not isinstance(entry, dict):
+        return None
+
+    def differs(have, wanted, shown=None):
+        return "%s (not the result's %s)" % (have, shown or wanted)
+
+    parts = []
+    proton = next((c for c in command[:3] if os.path.basename(str(c)) == "proton"), None)
+    tool = os.path.basename(os.path.dirname(os.path.abspath(proton))) if proton else None
+    build = None
+    if proton:
+        try:
+            with open(os.path.join(os.path.dirname(os.path.abspath(proton)), "version"), encoding="utf-8", errors="replace") as f:
+                fields = f.readline().split()
+                build = fields[1] if len(fields) > 1 else None
+        except OSError:
+            pass
+    if "proton" in entry:
+        wanted = str(entry["proton"])
+        have = tool or "none"
+        parts.append("Proton " + (have if have == wanted else differs(have, wanted)))
+    if "launch" in entry:
+        wanted = str(entry["launch"])
+        if env.get("DD_NO_STEAM_CLIENT") == "1":
+            parts.append("launch options not used (started without Steam)")
+        else:
+            have = (player_launch_options(app_id, home) or "").strip()
+            shown = header_value(have, 200) or "none"
+            parts.append("launch options " + (shown if have == wanted.strip() else differs(shown, header_value(wanted, 200))))
+    if "mode" in entry:
+        parts.append("mode %s (per-game bridge preset)" % header_value(entry["mode"], 20))
+    if "dxvk" in entry:
+        wanted = str(entry["dxvk"])
+        package, everyone = launch_dxvk(app_id, tool, build, home) if tool else (None, False)
+        have = re.sub(r"^dxvk-(.*)-linux$", r"\1", package) if package else "Proton's own"
+        text = have + (" (for all games)" if everyone else "")
+        parts.append("DXVK " + (text if have == wanted else differs(text, wanted)))
+    if entry.get("wined3d"):
+        parts.append("WineD3D " + ("on" if env.get("PROTON_USE_WINED3D") == "1" else differs("off", "WineD3D")))
+    if not parts:
+        return None
+    source = ", ".join(str(entry[k]) for k in ("from", "date") if entry.get(k))
+    return "MaliBridge settings for %s%s: %s" % (
+        header_value(entry.get("name") or app_id, 80), " (from a result on %s)" % header_value(source, 80) if source else "", ", ".join(parts))
 
 
 def read_vdf(text):
@@ -975,6 +3357,109 @@ def run_keys(items, appid=""):
             found.add((key.lower(), name.lower(), minimum))
         found |= run_keys(value, appid)
     return found
+
+
+DXVK_MEMORY_KEYS = ("dxgi.maxDeviceMemory", "dxgi.maxSharedMemory")
+LOW_DXVK_MEMORY_MB = 1024
+LOW_DXVK_MEMORY_PHONE_GB = 7.0  # "8 GB" phones report about 7.3-7.7 GB
+
+
+def mem_total_gb(path="/proc/meminfo"):
+    try:
+        with open(path, encoding="ascii", errors="replace") as info:
+            for line in info:
+                if line.startswith("MemTotal:"):
+                    return int(line.split()[1]) / (1024 * 1024)
+    except (OSError, ValueError, IndexError):
+        pass
+    return 0.0
+
+
+def game_exe(command):
+    """The Windows program the command starts: its last argument ending in .exe, if any."""
+    exes = [part for part in command if part.lower().endswith(".exe")]
+    return exes[-1] if exes else None
+
+
+def dxvk_conf_path(command, env):
+    """The dxvk.conf DXVK will read: DXVK_CONFIG_FILE, else dxvk.conf next to the game (any case)."""
+    named = env.get("DXVK_CONFIG_FILE", "")
+    if named:
+        return named if os.path.isfile(named) else None
+    exe = game_exe(command)
+    folders = [os.path.dirname(exe)] if exe else []
+    try:
+        folders.append(os.getcwd())
+    except OSError:
+        pass
+    for folder in folders:
+        try:
+            with os.scandir(folder or ".") as entries:
+                for entry in entries:
+                    if entry.name.lower() == "dxvk.conf" and entry.is_file():
+                        return entry.path
+        except OSError:
+            continue
+    return None
+
+
+def dxvk_conf_values(path, keys, exe_name=None):
+    """The last value of each key in a dxvk.conf (lines `key = value`, # comments; [program.exe]
+    sections count only for that program)."""
+    found = {}
+    section_ok = True
+    wanted = {key.lower(): key for key in keys}
+    with open(path, encoding="utf-8", errors="replace") as conf:
+        for raw in conf:
+            line = raw.split("#", 1)[0].strip()
+            if not line:
+                continue
+            if line.startswith("[") and line.endswith("]"):
+                name = line[1:-1].strip().strip('"').lower()
+                section_ok = not exe_name or name == exe_name.lower()
+                continue
+            if "=" not in line or not section_ok:
+                continue
+            key, value = (part.strip() for part in line.split("=", 1))
+            if key.lower() in wanted:
+                found[wanted[key.lower()]] = value.strip('"')
+    return found
+
+
+def low_dxvk_memory(command, env, meminfo="/proc/meminfo"):
+    """One session log line when the game's dxvk.conf caps DXVK's memory far below the phone's
+    (dxgi.maxDeviceMemory / maxSharedMemory under 1024 MB on a phone of 8 GB or more): games that
+    size their texture pool from it (GTA V) then stream textures in and out all the time. The file
+    is the player's and stays as it is."""
+    total = mem_total_gb(meminfo)
+    if total < LOW_DXVK_MEMORY_PHONE_GB:
+        return None
+    path = dxvk_conf_path(command, env)
+    if not path:
+        return None
+    exe = game_exe(command)
+    try:
+        values = dxvk_conf_values(path, DXVK_MEMORY_KEYS, os.path.basename(exe) if exe else None)
+    except OSError:
+        return None
+    low = []
+    for key in DXVK_MEMORY_KEYS:
+        try:
+            mb = int(float(values[key]))
+        except (KeyError, ValueError):
+            continue
+        if 0 < mb < LOW_DXVK_MEMORY_MB:
+            low.append("%s = %d" % (key, mb))
+    if not low:
+        return None
+    own = env.get("DXVK_CONFIG", "").lower()
+    overridden = [key for key in DXVK_MEMORY_KEYS if key.lower() in own]
+    line = ("%s sets %s (MB), far below this phone's %.1f GB: a game that sizes its texture pool from it streams textures "
+            "in and out all the time (stutter while moving). The file is left as it is; 2048 or more there is worth a try"
+            % (path, " and ".join(low), total))
+    if overridden:
+        line += " (DXVK_CONFIG sets %s too, and DXVK takes that one)" % " and ".join(overridden)
+    return line
 
 
 def registry_values(path):
@@ -1080,6 +3565,45 @@ def directaudio_settings(env):
     return env
 
 
+def die_with_parent():
+    """In the child before exec: a SIGKILL of droiddeck-game-env reaches the helper too, as it did when the
+    helper was exec'd in its place."""
+    try:
+        import ctypes
+        ctypes.CDLL(None, use_errno=True).prctl(1, signal.SIGKILL)  # PR_SET_PDEATHSIG
+    except Exception:
+        pass
+
+
+def run_as_if_execed(launch, launch_env):
+    """Run the helper as a child (to log its end) yet keep exec's behaviour for whoever started it: a stop
+    sent to this process is passed on to the helper, and a kill of it ends the helper too."""
+    process = subprocess.Popen(launch, env=launch_env, preexec_fn=die_with_parent)
+    forwarded = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGQUIT)
+    previous = {}
+
+    def forward(number, _frame):
+        try:
+            process.send_signal(number)
+        except OSError:
+            pass
+
+    for number in forwarded:
+        try:
+            previous[number] = signal.signal(number, forward)
+        except (OSError, ValueError):
+            pass
+    try:
+        while True:
+            try:
+                return process.wait()
+            except InterruptedError:
+                continue
+    finally:
+        for number, handler in previous.items():
+            signal.signal(number, handler)
+
+
 DIRT_GAMES = {"dirt3_game": "dirt3", "showdown": "dirtshowdown", "showdown_avx": "dirtshowdown"}
 DIRT_WS2 = "/usr/local/lib/droiddeck-dirt/ws2_32.dll"
 DIRT_MARKER = b"droiddeck-dirt-ws2_32"
@@ -1125,6 +3649,19 @@ FOREIGN_SUFFIX = ".foreign-arch"
 WINE_SD = "user.wine.sd"
 SHARED_DATA = "pfx/drive_c/ProgramData"
 MACHINE_ID = "/etc/machine-id"
+# Game redistributables an x64 game installs into system32 (VC++ runtimes, D3DX, the D3D compiler, XAudio/XACT/X3DAudio, the Vulkan
+# loader): in an ARM64 prefix the game itself runs as x64 code and loads these x64 copies; Wine's own ARM64 programs do not use them.
+# Replacing them with Wine's builtins gave 'Microsoft Visual C++ Runtime required' (Deep Rock Galactic, 11-21) and swapped the
+# game's runtime for Wine's partial one in 124 player sessions (11-1x). They stay; copies moved aside earlier are put back.
+REDIST = re.compile(r"^(msvcp\d+(_\w+)?|vcruntime\d+(_\d+)?|concrt\d+|vcomp\d+|vccorlib\d+|mfc\d+\w*|msvcr\d+|msvcm\d+|d3dx9_\d+|"
+                    r"d3dx10(_\d+)?|d3dx11_\d+|d3dcompiler_\d+|xaudio2_\d+|xactengine\d+_\d+|x3daudio1_\d+|xapofx1_\d+|"
+                    r"vulkan-1)\.dll$", re.I)
+
+
+def is_redist(name):
+    return bool(REDIST.match(name))
+
+
 PE = runpy.run_path(str(Path(__file__).resolve().parent / "droiddeck-wine-pe"))
 pe_machine = PE["pe_machine"]
 
@@ -1159,7 +3696,10 @@ def prefix_system_dlls(prefix, proton, env=None):
             backups.setdefault(stem, []).append((serial, windows / folder / entry))
         for copies in backups.values():
             copies.sort()
-        for name in names:
+        # MaliBridge: a DLL moved aside earlier whose own name is gone from the folder (a Proton update or a cleanup removed
+        # the link) is still offered, so repair_foreign_system_dlls can put it back or link the builtin again.
+        listed = set(names)
+        for name in sorted(listed | set(backups)):
             builtin_name = builtin_names.get(name.lower())
             source = builtins / builtin_name if builtin_name else builtins / name
             if name.lower().endswith(".dll") and source.is_file():
@@ -1194,10 +3734,50 @@ def restore_compatible_system_dlls(prefix, proton, env=None):
     return restored
 
 
+def put_back_moved_aside(folder, name, path, source, machines, builtins, backups):
+    """MaliBridge (ledger 467): a DLL our repair moved aside earlier whose place now holds a link that is not a working link
+    to this Proton's builtin (missing, dangling), or - for a game redistributable in system32 - any link: the game's own copy
+    goes back when it is a redistributable or a DLL Proton's programs do not load (restore_compatible_system_dlls' rule);
+    otherwise this Proton's builtin is linked again (Deep Rock Galactic asked for the 'Microsoft Visual C++ Runtime' when a
+    Proton update had broken that link). Returns the line to log, or None when nothing was done."""
+    redist = folder == "system32" and is_redist(name)
+    missing = not os.path.exists(path)
+    if not backups or not (missing or redist and path.is_symlink()):
+        return None
+    backup = newest_foreign_backup(backups)
+    if backup.is_symlink() or not backup.is_file():
+        return None
+    machine = pe_machine(backup)
+    if redist or (machine is not None and PE["machine_compatible"](backup, machines, machine, builtins, name)):
+        try:
+            os.replace(backup, path)
+        except OSError:
+            return None
+        return "%s/%s (the game's x64 copy put back)" % (folder, name) if redist else "%s/%s (machine 0x%x)" % (folder, name, machine)
+    state = "dangling" if os.path.lexists(path) else "missing"
+    link = path.parent / (name + ".dd-new")
+    try:
+        if os.path.lexists(link):
+            os.unlink(link)
+        os.symlink(os.path.relpath(source, path.parent), link)
+        os.replace(link, path)
+    except OSError:
+        if os.path.lexists(link):
+            os.unlink(link)
+        return None
+    return "%s/%s (link to the builtin was %s)" % (folder, name, state)
+
+
 def repair_foreign_system_dlls(prefix, proton, env=None):
     repaired = []
     for folder, name, path, source, machines, builtins, backups in prefix_system_dlls(prefix, proton, env):
+        done = put_back_moved_aside(folder, name, path, source, machines, builtins, backups)
+        if done:
+            repaired.append(done)
+            continue
         if path.is_symlink() or not path.is_file():
+            continue
+        if folder == "system32" and is_redist(name):
             continue
         machine = pe_machine(path)
         if machine is None or PE["machine_compatible"](path, machines, machine, builtins):
@@ -1339,6 +3919,48 @@ def heal_shared_data_locked(root):
         except OSError:
             continue
     return sorted(unlocked), sorted(cleared)
+
+
+def _same_bytes(a, b):
+    try:
+        if a.stat().st_size != b.stat().st_size:
+            return False
+        with open(a, "rb") as fa, open(b, "rb") as fb:
+            while True:
+                x, y = fa.read(1 << 20), fb.read(1 << 20)
+                if x != y:
+                    return False
+                if not x:
+                    return True
+    except OSError:
+        return False
+
+
+def prune_foreign_backups(prefix, proton, env=None):
+    """MaliBridge (11-24; a player: 'proton prefixes eat all my storage'): our repair's *.foreign-arch backups that
+    hold nothing the prefix lacks are removed: a backup byte-identical to the regular file in place (the game's copy put back, or
+    put back by the game's installer), or to a newer backup of the same name. A G925 tablet held moved-aside x64 redists
+    three times over (d3dx9_40.dll, .foreign-arch, .foreign-arch.1; RE8 prefix 60 files = 175 MB). A backup with other bytes stays
+    (the newest of each content). Returns [(relative path, bytes freed)]."""
+    removed = []
+    for folder, name, path, source, machines, builtins, backups in prefix_system_dlls(prefix, proton, env):
+        if not backups:
+            continue
+        kept = []  # newest first: a backup goes when an equal file is in place or kept already
+        here = path if (not path.is_symlink() and path.is_file()) else None
+        for _serial, backup in reversed(list(backups)):
+            if backup.is_symlink() or not backup.is_file():
+                continue
+            if (here is not None and _same_bytes(backup, here)) or any(_same_bytes(backup, k) for k in kept):
+                try:
+                    size = backup.stat().st_size
+                    backup.unlink()
+                except OSError:
+                    continue
+                removed.append(("%s/%s" % (folder, backup.name), size))
+            else:
+                kept.append(backup)
+    return removed
 
 
 def is_wine_dll_link(path):
@@ -1496,9 +4118,9 @@ def diagnostic_game_exit(app_id, raw_code, source=None, wrapper_status=None):
     diagnostic_game_event("game_exit", app_id, values)
 
 
-def start(launch, launch_env, digest, after=None, diagnostic_app_id=None):
+def start(launch, launch_env, digest, after=None, diagnostic_app_id=None, helper=False):
     with GAME_DEBUG["desktop_program_logs"](launch_env) as (env, output):
-        code = start_process(launch, env, digest, after, diagnostic_app_id, output)
+        code = start_process(launch, env, digest, after, diagnostic_app_id, output, helper)
         if output is not None:
             try:
                 print("droiddeck-game-env: desktop program exited with status %d" % code, file=sys.stderr, flush=True)
@@ -1507,10 +4129,23 @@ def start(launch, launch_env, digest, after=None, diagnostic_app_id=None):
         return code
 
 
-def start_process(launch, launch_env, digest, after=None, diagnostic_app_id=None, output=None):
+def start_process(launch, launch_env, digest, after=None, diagnostic_app_id=None, output=None, helper=False):
     if len(launch) > 1 and launch[1] == "waitforexitandrun":
         ubisoft_composition_off(launch[0], launch_env)
     launch, launch_env = system_graphics_launch(launch, launch_env)
+    if helper:
+        # Steam ends a CEG helper it has given up on (about 105 s for Mafia II and Just Cause 2); a
+        # missing "ended" line after the "started" one means Steam stopped it.
+        began = time.monotonic()
+        print("droiddeck-game-env: service helper started %s" % time.strftime("%H:%M:%S"), file=sys.stderr, flush=True)
+        code = run_as_if_execed(launch, launch_env)
+        print("droiddeck-game-env: service helper ended %s after %.0f s (exit code %d)" % (
+            time.strftime("%H:%M:%S"), time.monotonic() - began, code), file=sys.stderr, flush=True)
+        if code < 0:
+            # Ended by a signal: end the same way, so Steam sees what it saw when the helper was exec'd.
+            signal.signal(-code, signal.SIG_DFL)
+            os.kill(os.getpid(), -code)
+        return code
     if after or diagnostic_app_id is not None or output is not None:
         process = subprocess.Popen(launch, env=launch_env, stderr=output)
         if diagnostic_app_id is not None:
@@ -1586,17 +4221,101 @@ def system_graphics_launch(command, env):
     return [str(wrapper), *command], result
 
 
+def game_settings(exe, env, folder, each=64 << 10, total=256 << 10, most=12):
+    """The game's own small settings files as they are at launch (what the player last chose), into <folder>/settings/:
+    top-level *.ini / *.cfg / *config*.(txt|json|xml) beside the exe, and the same in each Documents/My Games/<game>/ (and its
+    direct subfolders: HPL engine games keep them in <game>/Main/) and
+    AppData/Local/<game>/Saved/Config/Windows*/ (Unreal Engine) of its prefix. Text only, at most `each` bytes a file, `most` files and `total` bytes; <folder>/settings.txt lists what
+    was kept and what was left out and why. A player log (RE2 on a Mali-G615) had no way to show its settings."""
+    def wanted(p):
+        n = p.name.lower()
+        return p.suffix.lower() in (".ini", ".cfg") or ("config" in n and p.suffix.lower() in (".txt", ".json", ".xml"))
+    sources = []
+    try:
+        here = Path(exe).parent
+        sources += [("game", p) for p in sorted(here.iterdir()) if p.is_file() and wanted(p)]
+    except OSError:
+        pass
+    data = env.get("STEAM_COMPAT_DATA_PATH")
+    if data:
+        my = Path(data) / "pfx/drive_c/users/steamuser/Documents/My Games"
+        try:
+            for d in sorted(my.iterdir()):
+                if d.is_dir() and not d.is_symlink():
+                    sources += [("mygames-" + d.name, p) for p in sorted(d.iterdir()) if p.is_file() and wanted(p)]
+                    # one folder further down too (HPL engine: My Games/<game>/Main/<account>_user_settings.cfg); not deeper (saves)
+                    for e in sorted(d.iterdir()):
+                        if e.is_dir() and not e.is_symlink():
+                            try:
+                                sources += [("mygames-%s-%s" % (d.name, e.name), p) for p in sorted(e.iterdir()) if p.is_file() and wanted(p)]
+                            except OSError:
+                                pass
+        except OSError:
+            pass
+        # Unreal Engine games: AppData/Local/<game>/Saved/Config/Windows (or WindowsNoEditor) - GameUserSettings.ini etc.
+        local = Path(data) / "pfx/drive_c/users/steamuser/AppData/Local"
+        try:
+            for d in sorted(local.iterdir()):
+                cfg = d / "Saved/Config"
+                if not d.is_dir() or d.is_symlink() or not cfg.is_dir():
+                    continue
+                for w in sorted(cfg.iterdir()):
+                    if w.is_dir() and w.name.lower().startswith("windows"):
+                        sources += [("ue-" + d.name, p) for p in sorted(w.iterdir()) if p.is_file() and wanted(p)]
+        except OSError:
+            pass
+    if not sources:
+        return
+    lines, used, kept = [], 0, 0
+    out = folder / "settings"
+    for tag, p in sources:
+        label = "%s/%s" % (tag, p.name)
+        try:
+            size = p.stat().st_size
+        except OSError as error:
+            lines.append("%s: left out (%s)" % (label, error))
+            continue
+        if size > each:
+            lines.append("%s: left out, too big (%d bytes, limit %d)" % (label, size, each))
+            continue
+        if kept >= most or used + size > total:
+            lines.append("%s: left out, the limit of %d files / %d KB was reached" % (label, most, total >> 10))
+            continue
+        try:
+            body = p.read_bytes()
+        except OSError as error:
+            lines.append("%s: left out (%s)" % (label, error))
+            continue
+        if b"\0" in body:
+            lines.append("%s: left out, not text" % label)
+            continue
+        try:
+            out.mkdir(exist_ok=True)
+            (out / ("%s__%s" % (tag, p.name))).write_bytes(body)
+        except OSError as error:
+            lines.append("%s: not written (%s)" % (label, error))
+            continue
+        kept += 1
+        used += size
+        lines.append("%s: kept (%d bytes)" % (label, size))
+    try:
+        (folder / "settings.txt").write_text("the game's settings files at launch (%s)\n" % exe + "\n".join(lines) + "\n")
+    except OSError:
+        pass
+
+
 def game_logs(command, env, app_id, now=None):
     """Detailed graphics logs for one game launch, in the session's log folder: Proton's own log,
     DXVK's and vkd3d-proton's, and the Vulkan driver's startup messages. The app turns this on
     (DD_GAME_LOGS=1) on a GPU that is not an Adreno, or with Setup's "Detailed graphics logs"."""
-    if env.get("DD_GAME_LOGS") != "1" or not env.get("DD_DEBUG_DIR") or len(command) < 3 \
+    debug_dir = env.get("DD_DEBUG_DIR") or env.get("BL_DEBUG_DIR")  # DD_ (DroidDeck #2800) or our BL_ names
+    if (env.get("DD_GAME_LOGS") or env.get("BL_GAME_LOGS")) != "1" or not debug_dir or len(command) < 3 \
             or command[1] != "waitforexitandrun":
         return env
     import time
     stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime(now))
     name = app_id or re.sub(r"[^A-Za-z0-9._-]+", "_", Path(command[2]).stem)[:40] or "game"
-    parent = Path(env["DD_DEBUG_DIR"]) / "games"
+    parent = Path(debug_dir) / "games"
     try:
         parent.mkdir(parents=True, exist_ok=True)
         folder = Path(tempfile.mkdtemp(prefix=stamp + "-", suffix="-" + name, dir=parent))
@@ -1629,6 +4348,7 @@ def game_logs(command, env, app_id, now=None):
              if key.startswith(("VK_", "DD_VK", "DD_DRM", "DD_OPEN", "MESA_", "PANVK", "DXVK_", "VKD3D", "ZINK", "TU_", "DROIDDECK_VKD3D"))]) + "\n")
     except OSError:
         pass
+    game_settings(command[2], env, folder)
     # Whether the game's sound reaches PulseAudio: the streams 20 s and 60 s in, without waiting.
     try:
         subprocess.Popen(["sh", "-c", 'for t in 20 40; do sleep $t; { echo "== $(date +%T)"; '
@@ -1646,13 +4366,44 @@ def exec_proton(command, env):
     os.execvpe(command[0], command, env)
 
 
+STORAGE_LOW_BYTES = 2 << 30
+
+
+def storage_low_line(path="/", statvfs=os.statvfs):
+    """STORAGE-LOW (11-21): one line when the data storage has under 2 GiB free (a full /data broke game starts on a
+    G925 tablet: FEX 'Unhandled non-JIT atomic' / 'Exception 0x80000002' in libc memcpy, nothing naming the storage). None above it
+    or when statvfs fails: never in the way of a launch."""
+    try:
+        st = statvfs(path)
+        free = st.f_bavail * st.f_frsize
+    except (OSError, AttributeError, TypeError):
+        return None
+    if free >= STORAGE_LOW_BYTES:
+        return None
+    return ("storage: %d MB free on the device's data storage (under 2 GB): games and Steam can fail to start or crash while "
+            "loading when it fills up; free some space" % (free >> 20))
+
+
+# MaliBridge merge: DroidDeck #2800 renamed the session's BL_* variables to DD_*. A session that still exports only the old name
+# (our app, older guests) gets the new one too, so the steps below that read the DD_ name see it.
+LEGACY_NAMES = ("DEBUG_DIR", "DRM", "FSYNC_FIRST", "GAME_CPUS", "GAME_LOGS", "MIC_ENABLED", "OPEN_DRIVER", "SYNC", "SYNC_FALLBACK",
+                "SYNC_MIN_NOFILE", "SYNC_PACK", "VKBRIDGE", "X64_STEAM_ROOT")
+
+
+def with_legacy_names(env):
+    for name in LEGACY_NAMES:
+        if not env.get("DD_" + name) and env.get("BL_" + name):
+            env["DD_" + name] = env["BL_" + name]
+    return env
+
+
 def main():
     command = sys.argv[1:]
     if not command:
         return 2
-    env = game_gpu(os.environ.copy())
+    env = with_legacy_names(game_gpu(os.environ.copy()))
     mic_enabled = env.get("DD_MIC_ENABLED")
-    debug_dir = session_debug_dir(env)
+    debug_dir = session_debug_dir(env) or env.get("DD_DEBUG_DIR", "")  # DD_ (DroidDeck #2800) or our BL_ name
     prefix_path = env.get("STEAM_COMPAT_DATA_PATH", "").rstrip("/")
     app_id = game_id(env)
     components = ""
@@ -1678,14 +4429,19 @@ def main():
                 launch_config_valid = False
         if not launch_config_valid:
             print("droiddeck-game-env: invalid configuration; using inherited environment", file=sys.stderr)
+    try:  # first of all prefix work, before any Proton verb or our own writers (PREFIX-DEDUP-DESIGN v2 bypass grep)
+        pfx_materialize(prefix_path, env)
+    except Exception as error:
+        print("droiddeck-game-env: prefix links not made real (%s)" % error, file=sys.stderr)
     if waiting:
         components = win_components(prefix_path, app_id, command[0], effective_env)
     if prefix_path and command:
         try:
             restored = restore_compatible_system_dlls(prefix_path, command[0], effective_env)
             fixed = repair_foreign_system_dlls(prefix_path, command[0], effective_env)
+            pruned = prune_foreign_backups(prefix_path, command[0], effective_env)
         except OSError as error:
-            restored = fixed = []
+            restored = fixed = pruned = []
             print("droiddeck-game-env: prefix system DLL check skipped (%s)" % error, file=sys.stderr)
         try:
             unlocked, cleared = heal_shared_data(prefix_path)
@@ -1701,6 +4457,15 @@ def main():
         if fixed:
             print("droiddeck-game-env: replaced foreign-architecture system DLLs with this Proton's own: %s" % ", ".join(fixed),
                   file=sys.stderr)
+        if pruned:
+            print("droiddeck-game-env: removed %d byte-identical system DLL backup(s), %.1f MB freed: %s"
+                  % (len(pruned), sum(b for _, b in pruned) / 1048576.0, ", ".join(p for p, _ in pruned[:8])
+                     + (" ..." if len(pruned) > 8 else "")), file=sys.stderr)
+    if prefix_path and command:
+        try:
+            print(vc_runtime_state_line(prefix_path, command, effective_env), file=sys.stderr)
+        except Exception as error:
+            print("droiddeck-game-env: vc runtime state not read (%s)" % error, file=sys.stderr)
     scripts = mark_install_scripts(command, effective_env)
     if scripts and install_scripts_done(scripts, env):
         print("droiddeck-game-env: install scripts already run in this prefix; evaluator skipped", file=sys.stderr)
@@ -1713,13 +4478,29 @@ def main():
         digest = scripts_digest(scripts) if scripts else None
     except OSError:
         digest = None
+    helper = service_helper(command)
+    try:  # an RE5 run that crashed may have left MaliBridge's FEX in place: put the stock file back first
+        line = "; ".join(l for l in (re5_fex_restore(command), re5_movie_restore(command)) if l) or None
+    except Exception as error:
+        line = "Resident Evil 5: stock FEX not checked (%s)" % error
+    if line:
+        print("droiddeck-game-env: " + line, file=sys.stderr)
+    re5_swap = None
+    try:  # every Proton verb runs its prefix setup, so before any of them; never in the way of the launch
+        line = free_user_path_backups(env)
+    except Exception as error:
+        line = "prefix user folders not checked (%s)" % error
+    if line:
+        print("droiddeck-game-env: " + line, file=sys.stderr)
+    header_config, header_wanted = None, False
+    fix_level, typed_level = None, False
     diagnostic_app_id = app_id if waiting and os.environ.get("DROIDDECK_ENHANCED_DIAGNOSTICS") == "1" else None
     dirt_prefix = None
     if app_id:
         gl_default = gl_vsync(env)
         if waiting:
             game_images(env)
-        fixes = {}
+        fixes, notes, kept = {}, [], set()
         if waiting:
             command = skip_red_launcher(command)
             if len(command) > 2:
@@ -1727,11 +4508,42 @@ def main():
                 dragon_quest_monsters_4_mesh_detail(command[2], effective_env)
             ubisoft_overlay_off(env)
             project_zomboid_jvm(command)
-            fixes, extra, notes = engine_fixes(command[2], command[3:], app_id) if len(command) > 2 else ({}, [], [])
+            try:
+                re5_swap = re5_fex_swap(command, app_id)
+            except Exception as error:
+                re5_swap = Re5Swap("Resident Evil 5: FEX not swapped (%s)" % error, False)
+            if re5_swap:
+                print("droiddeck-game-env: " + re5_swap.line, file=sys.stderr)
+            try:
+                movie = re5_movie_swap(command, app_id)
+            except Exception as error:
+                movie = Re5Swap("Resident Evil 5: movie fix not used (%s)" % error, False)
+            if movie:
+                print("droiddeck-game-env: " + movie.line, file=sys.stderr)
+                if movie.swapped and not (re5_swap and re5_swap.swapped):
+                    re5_swap = movie  # stay the parent so the stock files go back at exit
+            try:
+                line = fex_cache_split(command, app_id, env)
+            except Exception as error:  # never in the way of the launch
+                line = "FEX code cache not split (%s)" % error
+            if line:
+                print("droiddeck-game-env: " + line, file=sys.stderr)
+            try:  # proton-cachyos only (ledger 509): our FFmpeg for the game's Windows Media movies; never in the way of the launch
+                line = mb_ffmpeg_patch(command, env)
+            except Exception as error:
+                line = "MaliBridge FFmpeg not checked (%s)" % error
+            if line:
+                print("droiddeck-game-env: " + line, file=sys.stderr)
+            try:
+                for line in mt_framework_job_threads(env):
+                    print("droiddeck-game-env: " + line, file=sys.stderr)
+            except Exception as error:  # never in the way of the launch
+                print("droiddeck-game-env: MT Framework job threads not checked (%s)" % error, file=sys.stderr)
+            level = cpu_preset_level(env, app_id, Path.home() / ".config/droiddeck/game-environment.json")
+            fixes, extra, notes = engine_fixes(command[2], command[3:], app_id,
+                                                "1" in (env.get("DD_VKBRIDGE"), env.get("BL_VKBRIDGE")), level) if len(command) > 2 else ({}, [], [])
             if not gl_default:
                 fixes.pop("vblank_mode", None)
-            for note in notes:
-                print("droiddeck-game-env: " + note, file=sys.stderr)
             command += extra
             if components:
                 own = fixes.get("WINEDLLOVERRIDES")
@@ -1744,7 +4556,14 @@ def main():
             if launch_config_valid:
                 if "vblank_mode" in config.get("shared", {}):
                     fixes.pop("vblank_mode", None)
-                env = apply_config(env, launch_config, app_id, fixes)
+                player = player_launch_words(app_id)
+                env = apply_config(env, launch_config, app_id, fixes, kept, player)
+                fix_level = fixes.get("VKD3D_FEATURE_LEVEL")
+                typed_level = typed_feature_level(launch_config, app_id, player)
+                for name, value in sorted(player.items()):
+                    if env.get(name) == value:
+                        print("droiddeck-game-env: launch options keep %s=%s (the player's own value wins over the app's)"
+                              % (name, header_value(value, 120)), file=sys.stderr)
             note = keyboard_helper_off(env)
             if note:
                 print("droiddeck-game-env: " + note, file=sys.stderr)
@@ -1770,27 +4589,100 @@ def main():
             except (OSError, ValueError, TypeError, AttributeError):
                 env = dict(env, **installer)
                 print("droiddeck-game-env: invalid configuration; using inherited environment", file=sys.stderr)
-        if waiting:
+        for note in notes:
+            print("droiddeck-game-env: " + note.line(kept), file=sys.stderr)
+        if waiting or helper:
+            # The service helper too: when Steam gives up on "Updating executable" its Proton log is
+            # the only trace of what the helper was doing.
             before_debug = env
             env = apply_game_debug_logs(env, config, debug_dir)
             if env is not before_debug:
-                print("droiddeck-game-env: game debug logs enabled for this launch", file=sys.stderr)
+                print("droiddeck-game-env: game debug logs enabled for this %s" % (
+                    "launch" if waiting else "service helper"), file=sys.stderr)
+        if waiting:
+            env, line = take_exit_diag(app_id, env, debug_dir)
+            if line:
+                print("droiddeck-game-env: " + line, file=sys.stderr)
+            env, line = take_tso_retry(app_id, env)
+            if line:
+                print("droiddeck-game-env: " + line, file=sys.stderr)
+            env, line = launch_log_defaults(app_id, env)
+            if line:
+                print("droiddeck-game-env: " + line, file=sys.stderr)
+            env, line = proton_crash_dir(env, debug_dir)
+            if line:
+                print("droiddeck-game-env: " + line, file=sys.stderr)
+            for step in (lambda e: own_loader_dlls(command, e, app_id), lambda e: without_steam_client(command, e, app_id)):
+                try:  # after the game's settings, so the player's own override for a DLL wins
+                    env, line = step(env)
+                except Exception as error:  # never in the way of the launch
+                    line = "own-files step skipped (%s)" % error
+                if line:
+                    print("droiddeck-game-env: " + line, file=sys.stderr)
+            header_config, header_wanted = config, True
         if gl_default and env.get("vblank_mode") == "0":
             print("droiddeck-game-env: OpenGL does not wait for the screen refresh (vblank_mode=0)", file=sys.stderr)
     if app_id and len(command) > 1 and command[1] == "waitforexitandrun":
         command = offline_without_anticheat(command, env)
+        try:
+            anticheat_cannot_run(command, env, app_id)
+        except Exception as error:  # a notice: never in the way of the launch
+            print("droiddeck-game-env: anti-cheat notice skipped (%s)" % error, file=sys.stderr)
     env = game_logs(command, env, app_id)
     if mic_enabled == "0":
         env["AUDIO_DIRECT_MIC"] = "0"
     env = directaudio_settings(env)
+    env = vram_cap(env)
+    try:
+        note = low_dxvk_memory(command, env)
+    except Exception as error:  # a diagnostic: never in the way of the launch
+        note = None
+        print("droiddeck-game-env: dxvk.conf not checked (%s)" % error, file=sys.stderr)
+    if note:
+        print("droiddeck-game-env: " + note, file=sys.stderr)
     note = render_path_defaults(command, env) if app_id else None
     if note:
         print("droiddeck-game-env: " + note, file=sys.stderr)
-    note = bridge_feature_level(env)
+    was_level = env.get("VKD3D_FEATURE_LEVEL")
+    note = bridge_feature_level(env, typed_level)
     if note:
         print("droiddeck-game-env: " + note, file=sys.stderr)
+        if app_id and (typed_level or was_level != fix_level):  # his value or the app's per-game entry, not a game fix's own
+            try:  # never in the way of the launch
+                line = note_replaced_env(app_id, "featurelevel", was_level, env["VKD3D_FEATURE_LEVEL"],
+                                         "kept" if typed_level else "gpu_cap")
+                if line:
+                    print("droiddeck-game-env: " + line, file=sys.stderr)
+            except Exception as error:
+                print("droiddeck-game-env: replaced pick not noted (%s)" % error, file=sys.stderr)
+    if app_id:
+        try:  # after the player's and the app's per-game words (apply_config), so theirs stay and DD_MB_HEAP_CLAMP is seen
+            note = mb_heap_clamp_default(command, env)
+        except Exception as error:  # never in the way of the launch
+            note = "mb_heap_clamp not checked (%s)" % error
+        if note:
+            print("droiddeck-game-env: " + note, file=sys.stderr)
+        try:  # after the player's and the app's per-game values (apply_config): theirs stay
+            note = mb_dxvk_lazy_uav_default(command, env)
+        except Exception as error:  # never in the way of the launch
+            note = "MaliBridge's DXVK not checked (%s)" % error
+        if note:
+            print("droiddeck-game-env: " + note, file=sys.stderr)
+        try:  # after the player's and the app's per-game values (apply_config): theirs stay
+            note = mb_dxvk_statecache_default(command, env)
+        except Exception as error:  # never in the way of the launch
+            note = "MaliBridge's state cache not checked (%s)" % error
+        if note:
+            print("droiddeck-game-env: " + note, file=sys.stderr)
+        try:  # after mb_heap_clamp: never both (vkd3d would refuse the shadow next to the clamp)
+            note = mb_desc_shadow_default(command, env)
+        except Exception as error:  # never in the way of the launch
+            note = "mb_desc_shadow not checked (%s)" % error
+        if note:
+            print("droiddeck-game-env: " + note, file=sys.stderr)
     env = force_ssbs(command, env)
     game_cores(env)
+    auto_game_cores(env)
     cpu_topology(env, command)
     if app_id and len(command) > 2 and command[1] == "waitforexitandrun":
         try:
@@ -1799,6 +4691,28 @@ def main():
             note = "no thread plan added for this core count (%s)" % error
         if note:
             print("droiddeck-game-env: " + note, file=sys.stderr)
+    if header_wanted:
+        try:  # proof of the MaliBridge tab's one-tap settings, every build; never in the way of the launch
+            line = malibridge_settings_line(app_id, command, env)
+        except Exception as error:
+            line = "MaliBridge settings not checked (%s)" % error
+        if line:
+            print("droiddeck-game-env: " + line, file=sys.stderr)
+        try:  # every build: a setting the player put where it becomes a game argument
+            line = misplaced_launch_words(command)
+        except Exception:
+            line = None
+        if line:
+            print("droiddeck-game-env: " + line, file=sys.stderr)
+        try:  # a diagnostic: never in the way of the launch
+            line = launch_header(app_id, command, env, header_config)
+        except Exception as error:
+            line = "app %s (header not written: %s)" % (app_id, error)
+        if line:
+            print("droiddeck-game-env: launch header: " + line, file=sys.stderr)
+    line = storage_low_line()  # every build, only under 2 GiB free
+    if line:
+        print("droiddeck-game-env: " + line, file=sys.stderr)
     try:
         xbox = runpy.run_path(str(Path(__file__).with_name("droiddeck-xbox")))
     except Exception as error:
@@ -1833,19 +4747,48 @@ def main():
                 except OSError as undo:
                     print("droiddeck-game-env: DiRT telemetry fix: prefix ws2_32 not put back (%s); Wine uses its own copy "
                           "and the next launch puts the file back" % undo, file=sys.stderr)
+    links = None
+    try:  # a missing or broken droiddeck-pfxlinks never stops a launch
+        links = pfx_links() if waiting and prefix and not digest else None
+        if not (links and links["enabled"](env)):
+            links = None
+    except Exception:
+        links = None
+    if links:  # stay the parent (as the DiRT fix does) to relink after the game
+        game_after = after
+        def after():
+            if game_after:
+                game_after()
+            pfx_relink(prefix, command[0], env, links)
     if len(command) > 1 and command[1] == "waitforexitandrun":
         GAME_DEBUG["cap_proton_log"](env)
     sync = load_sync()
     launch, launch_env = select_sync(command, env, sync)
+    if re5_swap and re5_swap.swapped:
+        # stay the parent (signals passed on, like exec) so the stock FEX goes back when RE5 ends
+        try:
+            code = run_as_if_execed(launch, launch_env)
+        finally:
+            try:
+                line = "; ".join(l for l in (re5_fex_restore(command, mine=True),
+                                             re5_movie_restore(command, mine=True)) if l) or None
+            except Exception as error:
+                line = "Resident Evil 5: stock FEX not put back (%s); the next launch retries" % error
+            if line:
+                print("droiddeck-game-env: " + line, file=sys.stderr, flush=True)
+        if code < 0:
+            signal.signal(-code, signal.SIG_DFL)
+            os.kill(os.getpid(), -code)
+        return code
     if launch[0] != command[0]:
         try:
-            return start(launch, launch_env, digest, after, diagnostic_app_id)
+            return start(launch, launch_env, digest, after, diagnostic_app_id, helper=helper)
         except OSError as error:
             print("droiddeck-game-env: %s could not start (%s); stock launch" % (launch[0], error), file=sys.stderr)
             launch, launch_env = command, without_pack(launch_env, env)
             record_stock(sync, launch, launch_env)
     try:
-        return start(launch, launch_env, digest, after, diagnostic_app_id)
+        return start(launch, launch_env, digest, after, diagnostic_app_id, helper=helper)
     except OSError:
         if after:
             try:

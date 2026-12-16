@@ -109,6 +109,31 @@ object DependencyDetector {
 
     fun label(name: String): String = LABELS[name] ?: name
 
+    private val VC_FAMILY = Regex("""(?i)^(?:msvc[pr]|mfc|vcomp|concrt|vcruntime|vccorlib|atl)(80|90|100|110|120|140)[a-z0-9_]*\.dll$""")
+    private val VC_FAMILY_COMPONENT = mapOf(
+        "80" to "vcredist2005", "90" to "vcredist2008", "100" to "vcredist2010",
+        "110" to "vcredist2012", "120" to "vcredist2013", "140" to "vcredist2022",
+    )
+
+    /** The component that provides a DLL a game's exe could not find (Wine's 'import_dll Library X ... not found'), or null: the
+     *  Visual C++ runtimes by their version digits (the start guard's steam-compatibility VC_FAMILY is the same table), d3dx9/d3dx11,
+     *  OpenAL. Wine's own DLLs (msvcrt, ucrtbase, the api-ms-win-crt set) are not asked for. */
+    fun componentForDll(dll: String): String? {
+        val name = dll.replace('\\', '/').substringAfterLast('/').lowercase(Locale.US)
+        VC_FAMILY.find(name)?.let { return VC_FAMILY_COMPONENT[it.groupValues[1]] }
+        // the June 2010 DirectX family by the catalog's ids (no d3dx10 component there: listed, not picked)
+        DX_COMPILER.find(name)?.let { return "d3dcompiler_" + it.groupValues[1] }
+        return when {
+            D3DX9_RE.matches(name) -> "d3dx9"
+            D3DX11_RE.matches(name) -> "d3dx11"
+            XINPUT_RE.matches(name) -> "xinput"
+            name == "xaudio2_7.dll" -> "xaudio2.7"
+            XACT_RE.matches(name) -> "xact"
+            name == "openal32.dll" || name == "wrap_oal.dll" -> "oalinst"
+            else -> null
+        }
+    }
+
     private fun resolveLooseVcredist(hits: LinkedHashMap<String, Recommendation>) {
         val loose = hits.remove(VCREDIST_LOOSE) ?: return
         val hasSpecific = hits.keys.any { it in YEAR_TO_VCREDIST.values }
@@ -171,6 +196,9 @@ object DependencyDetector {
     private val D3DX9_RE = Regex("""d3dx9_\d+\.dll""")
     private val D3DX11_RE = Regex("""d3dx11_\d+\.dll""")
     private val D3DCOMPILER_RE = Regex("""d3dcompiler_\d+\.dll""")
+    private val DX_COMPILER = Regex("""^d3dcompiler_(42|43|46|47)\.dll$""")
+    private val XINPUT_RE = Regex("""xinput1_[1-4]\.dll|xinput9_1_0\.dll""")
+    private val XACT_RE = Regex("""(?:x3daudio1_\d+|xactengine[23]_\d+|xapofx1_\d+)\.dll""")
 
     private fun dotnetComponent(s: String): String? = when {
         s.contains("desktop-runtime-8") || Regex("""\b8\.\d""").containsMatchIn(s) -> "dotnetcoredesktop8"

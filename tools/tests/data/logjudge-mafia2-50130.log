@@ -1,0 +1,21 @@
+======================
+Proton: 1793568069 DroidDeck-Proton-11-11.11
+SteamGameId: 50130
+513390.269:0020:0024:trace:process:CreateProcessInternalW app (null) cmdline L"\"S:\\steamapps\\common\\Mafia II\\pc\\mafia2.exe\"", inherit 0, flags 0x400, env 0000000000000000 ((null))
+513390.397:0020:0024:trace:process:NtCreateUserProcess L"\\??\\S:\\steamapps\\common\\Mafia II\\pc\\mafia2.exe" pid 0158 tid 015c handles 0xe4/0xe8
+513390.401:0158:015c:trace:loaddll:build_ntdll_module Loaded L"C:\\windows\\system32\\ntdll.dll" at 0000006FFFDA0000: builtin
+513390.449:0158:015c:trace:loaddll:build_module Loaded L"S:\\steamapps\\common\\Mafia II\\pc\\mafia2.exe" at 00400000: native
+513390.449:0158:015c:trace:loaddll:build_ntdll_module Loaded L"C:\\windows\\system32\\ntdll.dll" at 7BF50000: builtin
+513390.531:0158:015c:trace:loaddll:build_module Loaded L"S:\\steamapps\\common\\Mafia II\\pc\\steam_api.dll" at 3B400000: native
+513390.851:0158:015c:trace:process:NtQueryInformationProcess (0x124,0x00000000,0x1001ff1c0,0x00000030,(nil))
+513390.851:0158:015c:trace:process:NtQueryInformationProcess (0x124,0x0000001a,0x1001ff1a8,0x00000008,(nil))
+513390.877:0158:015c:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\lsteamclient.dll" at 78670000: builtin
+513390.881:0158:015c:trace:loaddll:build_module Loaded L"C:\\Program Files (x86)\\Steam\\steamclient.dll" at 78880000: native
+513391.061:0158:015c:trace:process:NtTerminateProcess handle (nil), exit_code 0, process_exiting 0.
+513391.061:0158:015c:trace:process:NtTerminateProcess handle (nil), self 1, process_exiting 0.
+513391.064:0158:015c:trace:process:NtTerminateProcess handle 0xffffffffffffffff, exit_code 0, process_exiting 1.
+513391.064:0158:015c:trace:process:NtTerminateProcess handle 0xffffffffffffffff, self 1, process_exiting 1.
+513391.618:0020:0024:trace:process:NtTerminateProcess handle (nil), exit_code 0, process_exiting 0.
+513391.618:0020:0024:trace:process:NtTerminateProcess handle (nil), self 1, process_exiting 0.
+513391.618:0020:0024:trace:process:NtTerminateProcess handle 0xffffffffffffffff, exit_code 0, process_exiting 1.
+513391.619:0020:0024:trace:process:NtTerminateProcess handle 0xffffffffffffffff, self 1, process_exiting 1.

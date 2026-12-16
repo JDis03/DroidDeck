@@ -208,6 +208,7 @@ jobs:
             !app/src/main/assets/linuxfs/libfakeinput.so
             !app/src/main/assets/linuxfs/libssbs.so
             !app/src/main/assets/linuxfs/usr/local/bin/droiddeck-clipboard
+            !app/src/main/assets/linuxfs/usr/local/bin/droiddeck-sehfilter
             !app/src/main/assets/linuxfs/x86_64/libddsession.so
             !app/src/main/assets/linuxfs/x86_64/libfakeinput.so
             !app/src/main/assets/linuxfs/x86_64/libfaultreport.so
@@ -291,7 +292,7 @@ jobs:
         if: steps.proot.outputs.cache-hit != 'true'
         run: python3 tools/components/prepare.py proot
 
-      - name: Build the non-Adreno test additions (Mali bridge client, Venus GL probe, Xclipse layer)
+      - name: Build the non-Adreno test additions (Mali bridge client, Xclipse layer)
         run: |
           set -euo pipefail
           bash tools/ci/install-ubuntu-packages.sh gcc-aarch64-linux-gnu libc6-dev-arm64-cross libvulkan-dev
@@ -301,8 +302,6 @@ jobs:
             -o "$D/usr/local/lib/droiddeck-xclipse/libVkLayer_droiddeck_xclipse.so" tools/linuxfs/xclipse-layer/xclipse_layer.c -ldl
           aarch64-linux-gnu-strip --strip-unneeded "$D/usr/local/lib/droiddeck-xclipse/libVkLayer_droiddeck_xclipse.so"
           install -m644 tools/linuxfs/xclipse-layer/VkLayer_droiddeck_xclipse.json "$D/usr/local/lib/droiddeck-xclipse/"
-          aarch64-linux-gnu-gcc -O2 -Wall -o "$D/usr/local/bin/droiddeck-glprobe" tools/venus/glprobe.c -ldl
-          aarch64-linux-gnu-strip --strip-unneeded "$D/usr/local/bin/droiddeck-glprobe"
 
       - name: Check the preloads
         run: |
@@ -690,17 +689,6 @@ jobs:
 
       - name: Check out MaliBridge
         run: git submodule update --init external/MaliBridge
-      - name: Fetch the Mali (Venus) component (tools/venus/release.env)
-        run: |
-          set -euo pipefail
-          . tools/venus/release.env
-          curl -fsSL --retry 5 --retry-all-errors --retry-delay 10 -o venus.tzst \
-            "https://github.com/${VENUS_REPO}/releases/download/${VENUS_TAG}/venus.tzst"
-          echo "${VENUS_SHA256}  venus.tzst" | sha256sum -c -
-          tar --use-compress-program=unzstd -xf venus.tzst -C app/src/main
-          test -f app/src/main/jniLibs/arm64-v8a/libvirgl_test_server.so
-          test -f app/src/main/assets/venus/libvulkan_virtio.so
-          rm venus.tzst
 
       - name: Build
         id: build

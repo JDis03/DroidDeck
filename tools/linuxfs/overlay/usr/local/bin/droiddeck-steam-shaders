@@ -1,7 +1,11 @@
 #!/usr/bin/python3
+import os
 from pathlib import Path
+import re
 import runpy
 import sys
+import time
+from datetime import datetime
 
 
 VDF = runpy.run_path(str(Path(__file__).with_name("droiddeck-steam-ui-scale")))
@@ -35,9 +39,160 @@ def apply(steam_root, enabled):
     return changed
 
 
+RUN_FOZ = re.compile(r"^steamapprun_pipeline_cache\.[0-9a-f]+\.\d+\.foz$")
+PRUNE_UNDER = 4 << 30
+PRUNE_KEEP = 4
+
+
+def prune_runs(steam_root, free_bytes=None, log=print):
+    """FOZPRUNE (11-21): Steam keeps every per-launch Fossilize recording (steamapprun_pipeline_cache.<hash>.<N>.foz) for
+    good (a G925 tablet: 234 for RE8, 6.4 GB). Its fossilize_replay replays only the downloaded cache (steam_pipeline_cache*.foz), the
+    per-launch files are only crawled for upload. Only under 4 GB free: per app keep the newest 4 of them, nothing else touched.
+    Returns the bytes freed."""
+    cache = Path(steam_root) / "steamapps/shadercache"
+    if not cache.is_dir():
+        return 0
+    if free_bytes is None:
+        try:
+            st = os.statvfs(str(cache))
+            free_bytes = st.f_bavail * st.f_frsize
+        except OSError:
+            return 0
+    if free_bytes >= PRUNE_UNDER:
+        return 0
+    total = 0
+    for app in sorted(p for p in cache.iterdir() if p.is_dir()):
+        folder = app / "fozpipelinesv6"
+        try:
+            runs = [f for f in folder.iterdir() if f.is_file() and not f.is_symlink() and RUN_FOZ.match(f.name)]
+        except OSError:
+            continue
+        runs.sort(key=lambda f: f.stat().st_mtime, reverse=True)
+        n = freed = 0
+        for f in runs[PRUNE_KEEP:]:
+            try:
+                size = f.stat().st_size
+                f.unlink()
+            except OSError:
+                continue
+            n += 1
+            freed += size
+        if n:
+            total += freed
+            log(f"== steam: storage {free_bytes >> 20} MB free (under 4 GB): app {app.name}: {n} old per-launch shader recordings "
+                f"removed ({freed >> 20} MB); the newest {PRUNE_KEEP} and Steam's downloaded cache kept")
+    return total
+
+# STEAMWAIT: after a game closes Steam crawls the game's shader recordings, registers and uploads them, and replays a
+# downloaded cache. Ending Steam at once cut that off (shader_log.txt at the exit: 'Processing FOZ cache file', 'Done; ... 76 succeeded',
+# 'Writing 76 hit entries', then the session ended). wait_pending() holds the end of the session, bounded, while the log shows such
+# work open or a fossilize_replay process is alive; nothing pending means no wait at all.
+WAIT_BOUND = 60      # seconds; DD_STEAM_SHADER_WAIT overrides, 0 turns the wait off
+WAIT_POLL = 2
+WAIT_STALE = 120     # open work whose log went quiet this long ago is left over from a Steam that died, not running now
+STAMP = re.compile(r"^\[(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)\] (.*)")
+
+
+def shader_work_open(text, now):
+    """True when shader_log.txt (its tail) shows a crawl after an app exit, an upload or a replay that has not ended, and the log
+    was written to within WAIT_STALE seconds."""
+    armed = crawl = upload = replay = False
+    last = None
+    for raw in text.splitlines():
+        m = STAMP.match(raw)
+        if not m:
+            continue
+        try:
+            last = datetime.strptime(m.group(1), "%Y-%m-%d %H:%M:%S").timestamp()
+        except ValueError:
+            continue
+        msg = m.group(2)
+        if re.match(r"AppID \d+ exited\.", msg):
+            armed = True
+        elif armed and msg.startswith("Finding FOZ pipeline cache files"):
+            armed, crawl = False, True
+        elif crawl and msg.startswith("Done; "):
+            crawl = False
+        elif msg.startswith("CUploadShadersJob start"):
+            upload = True
+        elif msg.startswith("CUploadShadersJob end"):
+            upload = False
+        elif msg.startswith("Starting replay of FOZ databases"):
+            replay = True
+        elif replay and (msg.startswith("Done with merging potential NVIDIA fragments") or "fossilize_replay completed" in msg
+                         or msg.startswith("Destroyed compile job")):
+            replay = False
+    return (crawl or upload or replay) and last is not None and now - last <= WAIT_STALE
+
+
+def replay_process_alive(proc="/proc"):
+    try:
+        entries = os.listdir(proc)
+    except OSError:
+        return False
+    for pid in entries:
+        if pid.isdigit():
+            try:
+                with open(f"{proc}/{pid}/cmdline", "rb") as f:
+                    if b"fossilize_replay" in f.read(512).split(b"\0")[0]:
+                        return True
+            except OSError:
+                continue
+    return False
+
+
+def wait_pending(roots, bound=None, poll=WAIT_POLL, now=time.time, sleep=time.sleep, procs=replay_process_alive, log=print):
+    """Wait (at most `bound` s) until Steam's shader work for the closed game is done. Returns the seconds waited (0: nothing pending)."""
+    if bound is None:
+        try:
+            bound = float(os.environ.get("DD_STEAM_SHADER_WAIT", WAIT_BOUND))
+        except ValueError:
+            bound = WAIT_BOUND
+    logs = [Path(r) / "logs/shader_log.txt" for r in roots]
+
+    def pending():
+        if procs():
+            return True
+        for f in logs:
+            try:
+                with open(f, "rb") as h:
+                    h.seek(0, 2)
+                    h.seek(max(0, h.tell() - (256 << 10)))
+                    text = h.read().decode("utf-8", "replace")
+            except OSError:
+                continue
+            if shader_work_open(text, now()):
+                return True
+        return False
+
+    if bound <= 0 or not pending():
+        return 0
+    started = now()
+    log(f"== steam: finishing Steam's shader work before the session ends (up to {int(bound)} s)")
+    while now() - started < bound:
+        sleep(poll)
+        if not pending():
+            waited = max(1, int(now() - started))
+            log(f"== steam: Steam's shader work finished after {waited} s")
+            return waited
+    waited = int(now() - started)
+    log(f"== steam: Steam's shader work still pending after {waited} s; ending the session")
+    return waited
+
+
 if __name__ == "__main__":
+    if len(sys.argv) >= 3 and sys.argv[1] == "--wait-pending":
+        wait_pending(sys.argv[2:])
+        sys.exit(0)
+    if len(sys.argv) >= 3 and sys.argv[1] == "--prune-runs":
+        for root in sys.argv[2:]:
+            try:
+                prune_runs(root)
+            except (OSError, ValueError) as error:
+                print(f"== steam: per-launch shader recordings not checked in {root}: {error}", file=sys.stderr)
+        sys.exit(0)
     if len(sys.argv) < 3 or sys.argv[1] not in ("0", "1"):
-        print("usage: droiddeck-steam-shaders <0|1> <steam root>...", file=sys.stderr)
+        print("usage: droiddeck-steam-shaders <0|1> <steam root>... | --prune-runs <steam root>... | --wait-pending <steam root>...", file=sys.stderr)
         sys.exit(2)
     enabled = sys.argv[1] == "1"
     status = 0

@@ -10,8 +10,10 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
+#include <time.h>
 #if defined(__i386__)
 #include <asm/ldt.h>
 #endif
@@ -38,6 +40,21 @@
 #define ZR_FAILED (~0UL)
 #define ZR_FUTEX_WAIT 0
 #define ZR_STACK (128UL << 10)
+// MaliBridge (ours, fd650c793/a1a3d73a9): the gentle page-out while a game runs. The session writes
+// "2 pass=<n> cpus=<list> frames=<path>" (no number after the 2; upstream's trims write "2 <kb>" / "3 <kb>");
+// each SIGURG does at most ZR_SLICE_NS of it, ZR_STEP bytes per madvise, on the cores the control file
+// names and at SCHED_IDLE, in the signalled thread as before (not on upstream's worker); the session
+// signals again until done. Raw system calls and no libc, like the rest of this file (#2995).
+#ifndef ZR_STEP
+#define ZR_STEP (512UL << 10)
+#endif
+#ifndef ZR_SLICE_NS
+#define ZR_SLICE_NS (40L * 1000000L)
+#endif
+#define ZR_MASK_WORDS 16
+#define ZR_FRAMES_MAGIC 0x46484444u
+#define ZR_FRAMES_HEADER 128
+#define ZR_FRAMES_LOOK 64
 #define ZR_THREAD (CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD | CLONE_SYSVSEM | \
                    CLONE_SETTLS | CLONE_PARENT_SETTID | CLONE_CHILD_CLEARTID)
 #define ZR_TEXT(x) #x
@@ -181,6 +198,16 @@ long zr_call(long n, long a, long b, long c, long d, long e, long f) __attribute
 long zr_clone(long flags, char *stack, int *child, int *parent, void *tls) __attribute__((visibility("hidden")));
 void zr_thread(void) __attribute__((visibility("hidden")));
 
+#ifdef ZR_TEST_KERNEL
+// Tests only (tools/tests/test_zram_preload.py builds a second copy with -DZR_TEST_KERNEL; player builds never define
+// it): every raw call goes to a stand-in kernel the test preloads, so the page-out and read-back tests give the same
+// answer on a PC whose swap is full or absent. The worker's clone stays a raw call.
+long zr_test_kernel(long n, long a, long b, long c, long d, long e, long f);
+#undef ZR_CALL
+#define ZR_CALL(n, a, b, c, d, e, f, ...) \
+  zr_test_kernel((long)(n), (long)(a), (long)(b), (long)(c), (long)(d), (long)(e), (long)(f))
+#endif
+
 static unsigned long zr_page;
 static unsigned zr_requests;
 static int zr_stack_busy;
@@ -202,6 +229,17 @@ static struct zr_slot {
 static uint16_t zr_gen = 1;
 static unsigned long zr_cursor;
 static unsigned long zr_visits;
+// ours: the gentle pass's state (mode "2 pass=..."); its own maps buffer, apart from the worker's
+static char zr_gentle_maps[8192];
+static char zr_ctl[256];
+static unsigned long zr_cpus[ZR_MASK_WORDS];
+static int zr_have_cpus;
+static char zr_frames_path[160];
+static unsigned long zr_gentle_cursor;
+static unsigned long zr_pass, zr_ctl_pass;
+static int zr_pass_state;  // gentle pass: 0 none, 1 under way, 2 done
+static int zr_gentle_busy;
+static long zr_slices, zr_paused, zr_busy_ms;
 
 static int zr_prefix(const char *text, const char *prefix) {
   while (*prefix)
@@ -416,6 +454,239 @@ static unsigned long zr_walk(int mode, unsigned long want, unsigned long lo, uns
   return done;
 }
 
+
+// ours: "cpus=0-3,6": the cores of a gentle page-out.
+static int zr_parse_cpus(const char *p, const char *end) {
+  for (int i = 0; i < ZR_MASK_WORDS; i++) zr_cpus[i] = 0;
+  int any = 0;
+  while (p < end && *p >= '0' && *p <= '9') {
+    unsigned long first = 0, last;
+    while (p < end && *p >= '0' && *p <= '9') first = first * 10 + (unsigned long)(*p++ - '0');
+    last = first;
+    if (p < end && *p == '-') {
+      p++;
+      last = 0;
+      while (p < end && *p >= '0' && *p <= '9') last = last * 10 + (unsigned long)(*p++ - '0');
+    }
+    for (unsigned long c = first; c <= last && c < ZR_MASK_WORDS * 8 * sizeof(unsigned long); c++) {
+      zr_cpus[c / (8 * sizeof(unsigned long))] |= 1UL << (c % (8 * sizeof(unsigned long)));
+      any = 1;
+    }
+    if (p < end && *p == ',') p++;
+    else break;
+  }
+  return any;
+}
+
+// ours: 1 when the control file asks for a gentle pass ("2" with no number after it), with its words parsed.
+// A request in the hold file (the app's suspend) wins, as in zr_mode.
+static int zr_gentle_read(void) {
+  char c;
+  int fd = zr_open(ZR_CTL ".hold");
+  if (fd >= 0) {
+    long held = zr_sys(SYS_read, fd, &c, 1);
+    zr_sys(SYS_close, fd);
+    if (held >= 1) return 0;
+  }
+  fd = zr_open(ZR_CTL);
+  if (fd < 0) return 0;
+  long n = zr_sys(SYS_read, fd, zr_ctl, sizeof(zr_ctl) - 1);
+  zr_sys(SYS_close, fd);
+  if (n < 1) return 0;
+  zr_ctl[n] = 0;
+  if (zr_ctl[0] != '2') return 0;
+  if (zr_ctl[1] != 0 && zr_ctl[1] != '\n' && zr_ctl[1] != ' ') return 0;
+  if (zr_ctl[1] == ' ' && zr_ctl[2] >= '0' && zr_ctl[2] <= '9') return 0;  // upstream's "2 <kb>" trim
+  zr_have_cpus = 0;
+  zr_frames_path[0] = 0;
+  zr_ctl_pass = 0;
+  for (char *p = zr_ctl + 1; *p;) {
+    while (*p == ' ' || *p == '\n') p++;
+    char *word = p;
+    while (*p && *p != ' ' && *p != '\n') p++;
+    if (zr_prefix(word, "cpus=")) zr_have_cpus = zr_parse_cpus(word + 5, p);
+    else if (zr_prefix(word, "pass="))
+      for (const char *d = word + 5; d < p && *d >= '0' && *d <= '9'; d++) zr_ctl_pass = zr_ctl_pass * 10 + (unsigned long)(*d - '0');
+    else if (zr_prefix(word, "frames=") && (size_t)(p - word - 7) < sizeof(zr_frames_path)) {
+      size_t len = (size_t)(p - word - 7);
+      for (size_t i = 0; i < len; i++) zr_frames_path[i] = word[7 + i];
+      zr_frames_path[len] = 0;
+    }
+  }
+  return 1;
+}
+
+static long zr_now_ns(void) {
+  struct { long sec, nsec; } t = {0, 0};
+  zr_sys(SYS_clock_gettime, CLOCK_MONOTONIC, &t);
+  return t.sec * 1000000000L + t.nsec;
+}
+
+// gamescope's frame ring (patch 0125): whether the game is in a bad stretch right now. Bad = a frame is
+// late at this moment (none for 3x the usual frame time, under 2 s: a hitch, not a menu or a load) or one
+// of the frames of the last 500 ms took over twice the usual (median of the last 64) and 8 ms more.
+static int zr_read_at(int fd, void *buffer, long length, long offset) {
+  if (zr_sys(SYS_lseek, fd, offset, SEEK_SET) != offset) return 0;
+  return zr_sys(SYS_read, fd, buffer, length) == length;
+}
+
+static int zr_frames_bad(int fd, long now) {
+  uint32_t head[6];  // magic, version, capacity, pid, frames written (u64)
+  if (fd < 0 || !zr_read_at(fd, head, 24L, 0L) || head[0] != ZR_FRAMES_MAGIC) return 0;
+  uint32_t capacity = head[2];
+  uint64_t count = (uint64_t)head[4] | ((uint64_t)head[5] << 32);
+  if (capacity == 0 || capacity > 65536 || count < 16) return 0;
+  uint64_t look = count < ZR_FRAMES_LOOK ? count : ZR_FRAMES_LOOK;
+  if (look > capacity) look = capacity;
+  // The newest `look` frames, oldest first: one read, two where the ring wraps.
+  uint64_t frame[ZR_FRAMES_LOOK][2];
+  uint64_t first = (count - look) % capacity, part = capacity - first < look ? capacity - first : look;
+  if (!zr_read_at(fd, frame, (long)(part * 16), (long)(ZR_FRAMES_HEADER + first * 16))) return 0;
+  if (part < look && !zr_read_at(fd, frame[part], (long)((look - part) * 16), (long)ZR_FRAMES_HEADER)) return 0;
+  long times[ZR_FRAMES_LOOK];
+  for (uint64_t i = 0; i < look; i++) {
+    long v = (long)frame[i][0];
+    uint64_t j = i;
+    for (; j > 0 && times[j - 1] > v; j--) times[j] = times[j - 1];
+    times[j] = v;
+  }
+  long usual = times[look / 2];
+  long last = (long)frame[look - 1][1];
+  if (usual <= 0 || now - last >= 2000000000L) return 0;
+  if (now - last > 3 * usual && now - last > usual + 8000000L) return 1;
+  for (uint64_t i = look; i-- > 0 && now - (long)frame[i][1] < 500000000L;)
+    if ((long)frame[i][0] > 2 * usual && (long)frame[i][0] > usual + 8000000L) return 1;
+  return 0;
+}
+
+// For one slice: this thread onto the mode's cores and to SCHED_IDLE; back as it was after. SCHED_IDLE
+// only when RLIMIT_NICE lets the thread leave it again (Android: 40); otherwise only the cores change.
+struct zr_saved {
+  int mask;
+  int policy;
+  unsigned long cpus[ZR_MASK_WORDS];
+};
+
+static void zr_lower(struct zr_saved *saved) {
+  saved->mask = 0;
+  saved->policy = -1;
+  if (zr_have_cpus) {
+    long n = zr_sys(SYS_sched_getaffinity, 0L, sizeof(saved->cpus), saved->cpus);
+    if (n > 0) {
+      unsigned long want[ZR_MASK_WORDS];
+      int any = 0, same = 1;
+      for (int i = 0; i < ZR_MASK_WORDS; i++) {
+        want[i] = (size_t)i * sizeof(unsigned long) < (size_t)n ? saved->cpus[i] & zr_cpus[i] : 0;
+        any |= want[i] != 0;
+        if ((size_t)i * sizeof(unsigned long) < (size_t)n) same &= want[i] == saved->cpus[i];
+      }
+      if (any && !same && zr_sys(SYS_sched_setaffinity, 0L, (long)n, want) == 0) saved->mask = (int)n;
+    }
+  }
+  long policy = zr_sys(SYS_sched_getscheduler, 0L);
+  if (policy < 0 || ((policy & ~SCHED_RESET_ON_FORK) != SCHED_OTHER && (policy & ~SCHED_RESET_ON_FORK) != SCHED_BATCH)) return;
+  long prio = zr_sys(SYS_getpriority, (long)PRIO_PROCESS, 0L);  // the raw call gives 20 - nice
+  uint64_t limit[2];  // the kernel's struct rlimit64 on every ABI: current, maximum
+  if (prio < 1 || zr_sys(SYS_prlimit64, 0L, (long)RLIMIT_NICE, NULL, limit) != 0) return;
+  if (limit[0] != ~0ULL && limit[0] < (uint64_t)prio) return;
+  struct sched_param param;
+  param.sched_priority = 0;
+  if (zr_sys(SYS_sched_setscheduler, 0L, (long)SCHED_IDLE, &param) == 0) saved->policy = (int)policy;
+}
+
+static void zr_restore(const struct zr_saved *saved) {
+  if (saved->policy >= 0) {
+    struct sched_param param;
+    param.sched_priority = 0;
+    zr_sys(SYS_sched_setscheduler, 0L, (long)saved->policy, &param);
+  }
+  if (saved->mask > 0) zr_sys(SYS_sched_setaffinity, 0L, (long)saved->mask, saved->cpus);
+}
+
+// One slice of a gentle page-out, from zr_gentle_cursor on; 1 when the walk reached the end.
+static int zr_gentle(void) {
+  long start = zr_now_ns();
+  struct zr_saved saved;
+  zr_lower(&saved);
+  int frames = zr_frames_path[0] ? zr_open(zr_frames_path) : -1;
+  int maps = zr_open("/proc/self/maps");
+  int done = maps >= 0, stop = 0;
+  size_t have = 0;
+  zr_slices++;
+  while (maps >= 0 && !stop) {
+    long n = zr_sys(SYS_read, maps, zr_gentle_maps + have, sizeof(zr_gentle_maps) - 1 - have);
+    if (n == -EINTR) continue;
+    if (n <= 0) break;
+    have += (size_t)n;
+    zr_gentle_maps[have] = 0;
+    char *line = zr_gentle_maps;
+    char *nl;
+    while (!stop && (nl = zr_find(line, '\n', have - (size_t)(line - zr_gentle_maps))) != NULL) {
+      *nl = 0;
+      unsigned long s, e;
+      if (zr_eligible(line, 1, &s, &e) && e > zr_gentle_cursor) {
+        for (unsigned long addr = s > zr_gentle_cursor ? s : zr_gentle_cursor; addr < e;) {
+          long now = zr_now_ns();
+          if (now - start >= ZR_SLICE_NS) {
+            stop = 1;
+            break;
+          }
+          if (zr_frames_bad(frames, now)) {
+            zr_paused++;
+            stop = 1;
+            break;
+          }
+          unsigned long len = e - addr < ZR_STEP ? e - addr : ZR_STEP;
+          zr_sys(SYS_madvise, addr, len, MADV_PAGEOUT);
+          addr += len;
+          zr_gentle_cursor = addr;
+          zr_sys(SYS_sched_yield);
+        }
+      }
+      line = nl + 1;
+    }
+    have -= (size_t)(line - zr_gentle_maps);
+    for (size_t i = 0; i < have; i++) zr_gentle_maps[i] = line[i];
+    if (have == sizeof(zr_gentle_maps) - 1) have = 0;
+  }
+  if (stop) done = 0;
+  if (maps >= 0) zr_sys(SYS_close, maps);
+  if (frames >= 0) zr_sys(SYS_close, frames);
+  zr_restore(&saved);
+  zr_busy_ms += (zr_now_ns() - start) / 1000000L;
+  if (done) zr_gentle_cursor = 0;
+  return done;
+}
+
+// ours: a finished gentle pass acknowledges "1 <slices> <slices ended for the game's frames> <ms in slices>"
+// in <ZR_CTL>.ack.<pid> (the session's dd_zram_gentle reads it).
+static void zr_gentle_ack(void) {
+  char path[sizeof(ZR_CTL) + sizeof(".ack.") + 20];
+  char text[64];
+  char digits[20];
+  size_t n = 0, d = 0, length = 0;
+  long values[3] = {zr_slices, zr_paused, zr_busy_ms};
+  text[length++] = '1';
+  for (int v = 0; v < 3; v++) {
+    long value = values[v] < 0 ? 0 : values[v];
+    d = 0;
+    do digits[d++] = (char)('0' + value % 10); while ((value /= 10) > 0);
+    text[length++] = ' ';
+    while (d > 0) text[length++] = digits[--d];
+  }
+  for (const char *p = ZR_CTL; *p; p++) path[n++] = *p;
+  for (const char *p = ".ack."; *p; p++) path[n++] = *p;
+  long pid = zr_sys(SYS_getpid);
+  d = 0;
+  do digits[d++] = (char)('0' + pid % 10); while ((pid /= 10) > 0);
+  while (d > 0) path[n++] = digits[--d];
+  path[n] = 0;
+  int fd = (int)zr_sys(SYS_openat, AT_FDCWD, path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+  if (fd < 0) return;
+  zr_sys(SYS_write, fd, text, (unsigned long)length);
+  zr_sys(SYS_close, fd);
+}
+
 static void zr_ack(long value, int trim) {
   const char *suffix = trim ? ".trim." : ".ack.";
   char path[sizeof(zr_ctl) + sizeof(".trim.") + 20];
@@ -435,10 +706,38 @@ static void zr_ack(long value, int trim) {
   zr_sys(SYS_close, fd);
 }
 
+// ours: one gentle slice per signal, in the signalled thread. 0 when the control file asks for something else
+// (or a request is being served): then upstream's path below takes the signal. A signal that comes while a
+// slice runs does nothing (the session signals again every 0.2 s).
+static int zr_gentle_signal(void) {
+  if (__atomic_load_n(&zr_requests, __ATOMIC_ACQUIRE) != 0) return 0;
+  if (__atomic_exchange_n(&zr_gentle_busy, 1, __ATOMIC_SEQ_CST)) return 1;
+  int gentle = zr_gentle_read();
+  if (gentle) {
+    // A new pass number starts over; a signal for a pass that is done (one queued while its last slice
+    // ran) does nothing.
+    if (zr_pass_state == 0 || zr_ctl_pass != zr_pass) {
+      zr_pass = zr_ctl_pass;
+      zr_pass_state = 1;
+      zr_gentle_cursor = 0;
+      zr_slices = zr_paused = zr_busy_ms = 0;
+      zr_ack(-1, 0);
+    }
+    if (zr_pass_state == 1 && zr_gentle()) {
+      zr_pass_state = 2;
+      zr_gentle_ack();
+    }
+  }
+  __atomic_store_n(&zr_gentle_busy, 0, __ATOMIC_SEQ_CST);
+  return gentle;
+}
+
 static void zr_request(int worker) {
   unsigned long want = 0;
   int mode = zr_mode(&want);
   if (mode < 0) return;
+  zr_pass_state = 0;  // ours: any other request ends a gentle pass
+  zr_gentle_cursor = 0;
   if (!worker && want > ZR_INLINE_KB / (zr_page / 1024)) want = ZR_INLINE_KB / (zr_page / 1024);
   zr_visits = worker ? ZR_FAILED : ZR_INLINE_CHUNKS;
   if (mode > 0) zr_ack(-1, mode > 1);
@@ -543,11 +842,14 @@ static void zr_handler(int sig, siginfo_t *info, void *context) {
   (void)context;
   if (info == NULL || info->si_code != SI_USER) return;
   int saved = errno;
-  if (__atomic_fetch_add(&zr_requests, 1, __ATOMIC_ACQ_REL) == 0 && !zr_start()) zr_drain(0);
+  if (!zr_gentle_signal() && __atomic_fetch_add(&zr_requests, 1, __ATOMIC_ACQ_REL) == 0 && !zr_start()) zr_drain(0);
   errno = saved;
 }
 
 static void zr_child(void) {
+  zr_pass_state = 0;
+  zr_gentle_cursor = 0;
+  __atomic_store_n(&zr_gentle_busy, 0, __ATOMIC_RELEASE);
   __atomic_store_n(&zr_requests, 0, __ATOMIC_RELEASE);
   __atomic_store_n(&zr_stack_busy, 0, __ATOMIC_RELEASE);
 }

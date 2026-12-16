@@ -3,6 +3,7 @@
 
 
 #include <array>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <errno.h>
@@ -21,8 +22,19 @@ static loader_android_create_namespace_t loader_android_create_namespace;
 
 static bool lib_loaded;
 
+// Resolved on first use, not from a load-time constructor: every library that links this
+// (the wayland compositor among them) used to patch libdl's pages and call into its code
+// while it loaded, even on phones that never load a custom driver; a beta libdl layout
+// made that load die with SIGILL.
+static void resolve_linker_symbols();
+
+static void ensure_linker_symbols() {
+    static const bool resolved{(resolve_linker_symbols(), true)}; // thread-safe once
+    (void)resolved;
+}
 
 bool linkernsbypass_load_status() {
+    ensure_linker_symbols();
     return lib_loaded;
 }
 
@@ -33,6 +45,9 @@ struct android_namespace_t *android_create_namespace(const char *name,
                                                      const char *permitted_when_isolated_path,
                                                      android_namespace_t *parent_namespace) {
     auto caller{__builtin_return_address(0)};
+    ensure_linker_symbols();
+    if (!loader_android_create_namespace)
+        return nullptr;
     return loader_android_create_namespace(name, ld_library_path, default_library_path, type,
                                            permitted_when_isolated_path, parent_namespace, caller);
 }
@@ -44,17 +59,55 @@ struct android_namespace_t *android_create_namespace_escape(const char *name,
                                                             const char *permitted_when_isolated_path,
                                                             android_namespace_t *parent_namespace) {
     auto caller{reinterpret_cast<void *>(&dlopen)};
+    ensure_linker_symbols();
+    if (!loader_android_create_namespace)
+        return nullptr;
     return loader_android_create_namespace(name, ld_library_path, default_library_path, type,
                                            permitted_when_isolated_path, parent_namespace, caller);
 }
 
-android_get_exported_namespace_t android_get_exported_namespace;
+static android_get_exported_namespace_t loader_android_get_exported_namespace;
+static android_link_namespaces_all_libs_t loader_android_link_namespaces_all_libs;
+static android_link_namespaces_t loader_android_link_namespaces;
 
-android_link_namespaces_all_libs_t android_link_namespaces_all_libs;
+static void log_unresolved_once(std::atomic_flag &logged, const char *symbol) {
+    if (!logged.test_and_set())
+        __android_log_print(ANDROID_LOG_ERROR, "linkernsbypass", "linkernsbypass: %s unresolved\n", symbol);
+}
 
-android_link_namespaces_t android_link_namespaces;
+struct android_namespace_t *android_get_exported_namespace(const char *name) {
+    static std::atomic_flag logged = ATOMIC_FLAG_INIT;
+    ensure_linker_symbols();
+    if (!loader_android_get_exported_namespace) {
+        log_unresolved_once(logged, "android_get_exported_namespace");
+        return nullptr;
+    }
+    return loader_android_get_exported_namespace(name);
+}
+
+bool android_link_namespaces_all_libs(android_namespace_t *from, android_namespace_t *to) {
+    static std::atomic_flag logged = ATOMIC_FLAG_INIT;
+    ensure_linker_symbols();
+    if (!loader_android_link_namespaces_all_libs) {
+        log_unresolved_once(logged, "android_link_namespaces_all_libs");
+        return false;
+    }
+    return loader_android_link_namespaces_all_libs(from, to);
+}
+
+bool android_link_namespaces(android_namespace_t *from, android_namespace_t *to, const char *shared_libs_sonames) {
+    static std::atomic_flag logged = ATOMIC_FLAG_INIT;
+    ensure_linker_symbols();
+    if (!loader_android_link_namespaces) {
+        log_unresolved_once(logged, "android_link_namespaces");
+        return false;
+    }
+    return loader_android_link_namespaces(from, to, shared_libs_sonames);
+}
 
 bool linkernsbypass_link_namespace_to_default_all_libs(android_namespace_t *to) {
+    if (!linkernsbypass_load_status())
+        return false;
     static auto defaultNs{android_create_namespace_escape("default_copy", nullptr, nullptr, ANDROID_NAMESPACE_TYPE_SHARED, nullptr, nullptr)};
     return android_link_namespaces_all_libs(to, defaultNs);
 }
@@ -118,7 +171,7 @@ static void *align_ptr(void *ptr) {
     return reinterpret_cast<void *>(reinterpret_cast<uintptr_t>(ptr) & ~(getpagesize() - 1));
 }
 
-__attribute__((constructor)) static void resolve_linker_symbols() {
+static void resolve_linker_symbols() {
     using loader_dlopen_t = void *(*)(const char *, int, const void *);
 
     if (android_get_device_api_level() < 28)
@@ -141,25 +194,41 @@ __attribute__((constructor)) static void resolve_linker_symbols() {
 
         mprotect(align_ptr(reinterpret_cast<void *>(&dlopen)), getpagesize(), PROT_WRITE | PROT_READ | PROT_EXEC);
 
+        // Bounded walk: the first BL in dlopen is its call to __loader_dlopen.
         auto blInstr{reinterpret_cast<BranchLinked *>(&dlopen)};
-        while (!blInstr->Verify())
+        for (int i{}; i < 64 && !blInstr->Verify(); i++)
             blInstr++;
+        if (!blInstr->Verify())
+            return static_cast<loader_dlopen_t>(nullptr);
 
         return reinterpret_cast<loader_dlopen_t>(blInstr + blInstr->offset);
     }()};
+    if (!loader_dlopen)
+        return;
 
-    mprotect(align_ptr(reinterpret_cast<void *>(&loader_dlopen)), getpagesize(), PROT_WRITE | PROT_READ | PROT_EXEC);
+    // The decoded target must be code of the same library as dlopen (libdl); anything else
+    // means this libdl's layout is not the one the walk expects: give up, never jump there.
+    Dl_info dlopenInfo{}, targetInfo{};
+    if (!dladdr(reinterpret_cast<void *>(&dlopen), &dlopenInfo) ||
+        !dladdr(reinterpret_cast<void *>(loader_dlopen), &targetInfo) ||
+        dlopenInfo.dli_fbase != targetInfo.dli_fbase) {
+        __android_log_print(ANDROID_LOG_ERROR, "linkernsbypass", "dlopen's loader call not found in its own library\n");
+        return;
+    }
+
+    // The target's page (it can be the page after dlopen's), not the page of this local variable.
+    mprotect(align_ptr(reinterpret_cast<void *>(loader_dlopen)), getpagesize(), PROT_WRITE | PROT_READ | PROT_EXEC);
 
     auto ldHandle{loader_dlopen("ld-android.so", RTLD_LAZY, reinterpret_cast<void *>(&dlopen))};
     if (!ldHandle)
         return;
 
-    android_link_namespaces_all_libs = reinterpret_cast<android_link_namespaces_all_libs_t>(dlsym(ldHandle, "__loader_android_link_namespaces_all_libs"));
-    if (!android_link_namespaces_all_libs)
+    loader_android_link_namespaces_all_libs = reinterpret_cast<android_link_namespaces_all_libs_t>(dlsym(ldHandle, "__loader_android_link_namespaces_all_libs"));
+    if (!loader_android_link_namespaces_all_libs)
         return;
 
-    android_link_namespaces = reinterpret_cast<android_link_namespaces_t>(dlsym(ldHandle, "__loader_android_link_namespaces"));
-    if (!android_link_namespaces)
+    loader_android_link_namespaces = reinterpret_cast<android_link_namespaces_t>(dlsym(ldHandle, "__loader_android_link_namespaces"));
+    if (!loader_android_link_namespaces)
         return;
 
     auto libdlAndroidHandle{loader_dlopen("libdl_android.so", RTLD_LAZY, reinterpret_cast<void *>(&dlopen))};
@@ -170,8 +239,8 @@ __attribute__((constructor)) static void resolve_linker_symbols() {
     if (!loader_android_create_namespace)
         return;
 
-    android_get_exported_namespace = reinterpret_cast<android_get_exported_namespace_t>(dlsym(libdlAndroidHandle, "__loader_android_get_exported_namespace"));
-    if (!android_get_exported_namespace)
+    loader_android_get_exported_namespace = reinterpret_cast<android_get_exported_namespace_t>(dlsym(libdlAndroidHandle, "__loader_android_get_exported_namespace"));
+    if (!loader_android_get_exported_namespace)
         return;
 
     lib_loaded = true;

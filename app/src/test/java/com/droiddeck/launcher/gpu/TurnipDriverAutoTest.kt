@@ -101,6 +101,22 @@ class TurnipDriverAutoTest {
         assertEquals("test-pinned", TurnipDriver(context) { error("manual choice must precede detection") }.install())
     }
 
+    @Test fun onTheMaliBridgeAPinnedAdrenoDriverIsNotLoaded() {
+        val context = RuntimeEnvironment.getApplication()
+        try {
+            SessionPrefs.setVkBridge(context, true)
+            SessionPrefs.setAndroidDriver(context, "turnip25.1.0")
+            assertEquals(null, TurnipDriver(context) { gpu(0, adreno = false) }.install())
+            val dir = File(context.filesDir, "graphics_driver/test-pinned").apply { mkdirs() }
+            File(dir, "meta.json").writeText("""{"libraryName":"test.so"}""")
+            File(dir, "test.so").writeText("")
+            SessionPrefs.setAndroidDriver(context, "test-pinned")
+            assertEquals(null, TurnipDriver(context) { gpu(0, adreno = false) }.install())
+        } finally {
+            SessionPrefs.setVkBridge(context, false)
+        }
+    }
+
     @Test fun autoInstalledLowSevenDisplayDriverFallsBackToSystem() {
         val context = RuntimeEnvironment.getApplication()
         val dir = File(context.filesDir, "graphics_driver/test-pinned").apply { mkdirs() }

@@ -47,7 +47,27 @@ class PadBridgeRoutingTest {
 
     @Test fun aJoystickWithoutKeyboardCapabilitiesRemainsAController() {
         assertTrue(PadBridge.isFromController(device(InputDevice.SOURCE_JOYSTICK, InputDevice.KEYBOARD_TYPE_NONE)))
-        assertTrue(PadBridge.isFromController(device(COMPOSITE, InputDevice.KEYBOARD_TYPE_NON_ALPHABETIC)))
+        assertTrue(PadBridge.isFromController(device(InputDevice.SOURCE_JOYSTICK or InputDevice.SOURCE_KEYBOARD, InputDevice.KEYBOARD_TYPE_NON_ALPHABETIC)))
+        // with a pointer source too, a stick axis still makes it a controller
+        assertTrue(PadBridge.isFromController(device(COMPOSITE, InputDevice.KEYBOARD_TYPE_NON_ALPHABETIC,
+            rangeSource = InputDevice.SOURCE_JOYSTICK, axis = MotionEvent.AXIS_X)))
+    }
+
+    // A G925 tablet, Witcher 3 (11-21): a Logitech 2.4 GHz receiver's mouse node (046d:c548, sources KEYBOARD | DPAD | MOUSE |
+    // JOYSTICK = 0x1002313, keyboard type non-alphabetic, its only joystick axis GENERIC_1 from the receiver's consumer-control volume
+    // axis; dumpsys input) was presented to the guest as player 1, then player 2 after the DualSense re-paired, and the game switched
+    // to keyboard prompts. A pointer device needs a stick/hat/trigger axis or a controller button to count as a controller.
+    @Test fun aReceiverMouseIsNotAController() {
+        val receiver = device(COMPOSITE, InputDevice.KEYBOARD_TYPE_NON_ALPHABETIC, keys = intArrayOf(KeyEvent.KEYCODE_VOLUME_UP),
+            rangeSource = InputDevice.SOURCE_JOYSTICK, axis = MotionEvent.AXIS_GENERIC_1, name = "Logitech USB Receiver Mouse")
+        assertFalse(PadBridge.isFromController(receiver))
+        assertFalse(PadBridge.anyControllerConnected())
+        val touchpadReceiver = device(InputDevice.SOURCE_JOYSTICK or InputDevice.SOURCE_TOUCHPAD or InputDevice.SOURCE_KEYBOARD,
+            InputDevice.KEYBOARD_TYPE_NON_ALPHABETIC, keys = intArrayOf(KeyEvent.KEYCODE_VOLUME_UP))
+        assertFalse(PadBridge.isFromController(touchpadReceiver))
+        // a pointer device with a controller button is still a controller
+        assertTrue(PadBridge.isFromController(device(COMPOSITE, InputDevice.KEYBOARD_TYPE_NON_ALPHABETIC,
+            keys = intArrayOf(KeyEvent.KEYCODE_BUTTON_A))))
     }
 
     @Test fun joystickRangesDistinguishAHybridFromIncidentalSourceBits() {

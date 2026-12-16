@@ -29,6 +29,7 @@ import android.view.View
 import android.view.ViewConfiguration
 import androidx.annotation.VisibleForTesting
 import androidx.compose.ui.graphics.toArgb
+import com.droiddeck.launcher.R
 import com.droiddeck.launcher.session.SessionPrefs
 import com.droiddeck.launcher.ui.Motion
 import com.droiddeck.launcher.ui.Palette
@@ -90,6 +91,7 @@ class DroidDeckHudView(context: Context) : View(context) {
     private var showBattery = true
     private var showPower = true
     private var showBatteryTemp = false
+    private var showThermal = false
     private var showGraph = false
     private var showLow1 = true
     private var showLow01 = true
@@ -331,6 +333,7 @@ class DroidDeckHudView(context: Context) : View(context) {
         showBattery = switchOn("showBattery")
         showPower = switchOn("showPower")
         showBatteryTemp = switchOn("showBatteryTemp")
+        showThermal = switchOn("showThermal")
         showGraph = switchOn("showFPSGraph")
         showLow001 = switchOn("showLow001")
         fpsDecimal = cfg.get("fpsDecimal", "1") == "1"
@@ -382,27 +385,34 @@ class DroidDeckHudView(context: Context) : View(context) {
 
     private fun stopUpdates() {
         updateJob?.cancel(); updateJob = null
+        metrics.stopThermal()
         hueJob?.cancel(); hueJob = null
     }
 
     private fun startUpdates() {
         startHueCycle()
         if (updateJob?.isActive == true) return
+        metrics.startThermal()
+        val redraws = HudRedrawGate()
         updateJob = scope.launch {
             while (isActive) {
                 val stats = frames
-                val now = System.nanoTime()
-                val collected = withContext(Dispatchers.IO) {
-                    Pair(metrics.snapshot(), stats?.lows(now) ?: FrameStats.Lows.EMPTY)
+                if (redraws.next(stats?.count ?: 0L)) {
+                    val now = System.nanoTime()
+                    val collected = withContext(Dispatchers.IO) {
+                        Pair(metrics.snapshot(), stats?.lows(now) ?: FrameStats.Lows.EMPTY)
+                    }
+                    snap = collected.first
+                    lows = collected.second
+                    fpsNow = stats?.fps ?: 0f
+                    fpsAvg = stats?.averageFps() ?: 0f
+                    graphMinMs = stats?.graphMinMs() ?: 0f
+                    graphMaxMs = stats?.graphMaxMs() ?: 0f
+                    onRefresh?.run()
+                    rebuildAndInvalidate()
+                } else {
+                    onRefresh?.run()
                 }
-                snap = collected.first
-                lows = collected.second
-                fpsNow = stats?.fps ?: 0f
-                fpsAvg = stats?.averageFps() ?: 0f
-                graphMinMs = stats?.graphMinMs() ?: 0f
-                graphMaxMs = stats?.graphMaxMs() ?: 0f
-                onRefresh?.run()
-                rebuildAndInvalidate()
                 withTimeoutOrNull(REFRESH_MS) { periodDone.receive() }
             }
         }
@@ -422,8 +432,11 @@ class DroidDeckHudView(context: Context) : View(context) {
         colGraph = lighten(accent, 0.3f)
     }
 
+    private var hueSeenFrames = -1L
+
     private fun startHueCycle() {
         if (hueJob?.isActive == true) return
+        hueSeenFrames = -1L
         if (SessionPrefs.theme(context) != Themes.INNER_GAMER) return
         hueJob = scope.launch {
             var hue = Themes.rgbHue
@@ -440,7 +453,9 @@ class DroidDeckHudView(context: Context) : View(context) {
                 hue = (hue + (now - last) / cycle * 360f) % 360f
                 last = now
                 val stepped = (hue / Themes.RGB_HUE_STEP).toInt() * Themes.RGB_HUE_STEP
-                if (stepped != shown) {
+                val gameFrames = frames?.count ?: 0L
+                if (stepped != shown && gameFrames != hueSeenFrames) {
+                    hueSeenFrames = gameFrames
                     shown = stepped
                     Themes.moveRgbHue(stepped)
                     applyPalette(Themes.innerGamer(stepped))
@@ -458,8 +473,9 @@ class DroidDeckHudView(context: Context) : View(context) {
     )
 
     private fun rebuildAndInvalidate() {
+        val w = contentW.roundToInt(); val h = contentH.roundToInt(); val strip = stripRect != null
         rebuild()
-        requestLayout()
+        if (w != contentW.roundToInt() || h != contentH.roundToInt() || strip != (stripRect != null)) requestLayout()
         invalidate()
     }
 
@@ -524,6 +540,27 @@ class DroidDeckHudView(context: Context) : View(context) {
         val i = txt.indexOf('°')
         return if (i <= 0) listOf(Span(txt, col, numPx))
         else listOf(Span(txt.substring(0, i), col, numPx), Span(txt.substring(i), colDim, unitPx))
+    }
+
+    /**
+     * Android's thermal state as "thermal: <name>" (empty when the device reports none). Dim at none, amber at
+     * light/moderate, red from severe up; plain value colour when the temperature colour bands are off.
+     */
+    private fun thermalSpans(status: Int?, px: Float, labelled: Boolean = true): List<Span> {
+        val st = status ?: return emptyList()
+        val nameRes = when (st) {
+            0 -> R.string.hud_thermal_none; 1 -> R.string.hud_thermal_light; 2 -> R.string.hud_thermal_moderate
+            3 -> R.string.hud_thermal_severe; 4 -> R.string.hud_thermal_critical; 5 -> R.string.hud_thermal_emergency
+            else -> return emptyList()
+        }
+        val col = when {
+            !tempDisplay.colorBands -> colValue
+            st == 0 -> colDim
+            st <= 2 -> HudMetrics.TEMP_COLOR_AMBER
+            else -> HudMetrics.TEMP_COLOR_RED
+        }
+        val name = context.getString(nameRes)
+        return listOf(Span(if (labelled) context.getString(R.string.hud_thermal, name) else name, col, px))
     }
 
     private fun gap(unitPx: Float) = Span("  ", colDim, unitPx)
@@ -746,6 +783,16 @@ class DroidDeckHudView(context: Context) : View(context) {
         contentW = max(contentW, pad + w + pad)
     }
 
+    /**
+     * Whether the GPU rows have anything to show: on GPUs whose load, clock and temperature the app can't
+     * read (most Malis outside Samsung's kernels) they would be dashes only, so they are left out.
+     */
+    private fun hasGpuStats(s: HudMetrics.Snapshot): Boolean =
+        s.gpuPercent != null || s.gpuTempC != null || s.gpuClockMhz != null
+
+    private fun gpuRowShown(key: String, s: HudMetrics.Snapshot): Boolean =
+        (key != "showGPULoad" && key != "showGpuTemp") || hasGpuStats(s)
+
     private fun switchLabel(key: String): Pair<String, Int> = when (key) {
         "showGpuModel" -> "MODEL" to colGpu
         "showGPULoad" -> "GPU" to colGpu
@@ -756,6 +803,7 @@ class DroidDeckHudView(context: Context) : View(context) {
         "showPower" -> "PWR" to colBat
         "showBattery" -> "BAT" to colBat
         "showBatteryTime" -> "BAT TIME" to colBat
+        "showThermal" -> "THERM" to colBat
         "showVram" -> "VRAM" to colVram
         "showRAM" -> "RAM" to colRam
         "showSwap" -> "SWP" to colRam
@@ -790,6 +838,7 @@ class DroidDeckHudView(context: Context) : View(context) {
             "showPower" -> numUnit(if (s.battery.watts > 0f) fmt1(s.battery.watts) else null, "W", valuePx, unitPx)
             "showBattery" -> numUnit(s.battery.percent?.toString(), "%", valuePx, unitPx)
             "showBatteryTime" -> valueUnit(s.battery.runtimeText ?: "—", valuePx, unitPx)
+            "showThermal" -> thermalSpans(s.thermalStatus, valuePx, labelled = false)
             "showVram" -> valueUnit(s.vramText() ?: "—", valuePx, unitPx)
             "showRAM" -> numUnit(s.ramPercent.roundToInt().toString(), "%", valuePx, unitPx)
             "showSwap" -> valueUnit(s.swapUsedText() ?: "—", valuePx, unitPx)
@@ -822,7 +871,7 @@ class DroidDeckHudView(context: Context) : View(context) {
         val unitPx = sp(if (st.unit > 0f) st.unit else st.row * 0.62f)
         val basePx = sp(if (st.sub > 0f) st.sub else st.row)
 
-        val keys = size.rowsIn(storedOrder).filter { switchOn(it) }
+        val keys = size.rowsIn(storedOrder).filter { switchOn(it) && gpuRowShown(it, s) }
         if (keys.isEmpty()) { contentW = 0f; contentH = 0f; return }
         val hero = (size == DroidDeckHudSize.PILL || size == DroidDeckHudSize.MINIMAL) && keys.firstOrNull() == "showFPS"
         val tiles = size == DroidDeckHudSize.TILES
@@ -953,7 +1002,7 @@ class DroidDeckHudView(context: Context) : View(context) {
 
         val generating = differs(fpsNow)
         for (key in size.rowsIn(storedOrder)) {
-            if (!switchOn(key)) continue
+            if (!switchOn(key) || !gpuRowShown(key, s)) continue
             if (key == "showFPSGraph") {
                 val gw = sp(72f); val gh = h * 0.55f
                 if (x + gw > right) break
@@ -1225,6 +1274,7 @@ class DroidDeckHudView(context: Context) : View(context) {
         rebuild()
     }
 
+    @VisibleForTesting internal fun glyphColorForTest(prefix: String): Int? = glyphs.firstOrNull { it.text.startsWith(prefix) }?.color
     @VisibleForTesting internal fun panelForTest(): RectF? = dPanel
     @VisibleForTesting internal fun panelRadiusForTest(): Float = dRadius
     @VisibleForTesting internal fun graphForTest(): RectF? = graphRect
@@ -1249,9 +1299,32 @@ class DroidDeckHudView(context: Context) : View(context) {
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
         if (dock != DroidDeckHudDock.NONE) return onTabTouch(event)
+        // locked: a touch on a control under the HUD, or outside what the HUD draws (the inset around its panel), is the game's
+        // (T75 hudpill: game buttons under a locked pill got nothing); on the HUD itself it stays (a long press unlocks)
         if (event.actionMasked == MotionEvent.ACTION_DOWN && lockController.isLocked() &&
-            passesTouchAt?.invoke(event.rawX, event.rawY) == true) return false
+            (passesTouchAt?.invoke(event.rawX, event.rawY) == true || !drawnAt(event.x, event.y))) return false
         return lockController.onTouchEvent(event)
+    }
+
+    /* What the HUD draws, in its own coordinates: the panel (and the pill's chip), the strip, or for the minimal layout its text,
+     * graph and mark. Nothing known (not laid out yet) = all of the view, as before. */
+    private fun drawnAt(x: Float, y: Float): Boolean {
+        dPanel?.let { p -> return p.contains(x, y) || chipRect?.contains(x, y) == true }
+        stripRect?.let { return it.contains(x, y) }
+        val box = RectF()
+        var any = false
+        fun add(r: RectF) { if (any) box.union(r) else { box.set(r); any = true } }
+        for (g in glyphs) {
+            measurePaint.textSize = g.sizePx
+            measurePaint.getTextBounds(g.text, 0, g.text.length, inkRect)
+            if (!inkRect.isEmpty) add(RectF(g.x + inkRect.left, g.baseline + inkRect.top, g.x + inkRect.right, g.baseline + inkRect.bottom))
+        }
+        graphRect?.let(::add)
+        headerMark?.let(::add)
+        headerWordmark?.let(::add)
+        for (t in tileRects) add(t)
+        chipRect?.let(::add)
+        return !any || box.contains(x, y)
     }
 
     internal val isStrip: Boolean get() = stripRect != null

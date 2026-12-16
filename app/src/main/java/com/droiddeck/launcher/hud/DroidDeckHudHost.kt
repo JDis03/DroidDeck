@@ -276,11 +276,8 @@ class DroidDeckHudHost(context: Context) {
         if (feed.engine.isNotBlank() && !feed.steamFocused) engine = feed.engine
         hud.setEngineLabel(engine)
         if (gpuName.isNotBlank()) hud.setGpuModel(gpuName)
-        val feedResolution = if (feed.outputWidth > 0 && feed.outputHeight > 0) buildString {
-            append(feed.outputWidth).append('x').append(feed.outputHeight)
-            if (feed.refreshMilliHz > 0) append(" @ ").append((feed.refreshMilliHz + 499) / 1000).append("Hz")
-        } else ""
-        hud.setResolution(feedResolution.ifBlank { sessionResolution() })
+        hud.setResolution(resolutionLabel(feed.outputWidth, feed.outputHeight, feed.refreshMilliHz,
+            com.droiddeck.launcher.session.SessionState.outputSize))
         val pid = feed.pid
         if (pid > 0 && pid != protonPid) {
             protonPid = pid
@@ -591,6 +588,21 @@ class DroidDeckHudHost(context: Context) {
 
         @Volatile @JvmStatic var showing = false
             private set
+
+        /** "Adreno (TM) 750" as the driver names it, "Adreno 750" as DroidDeck does elsewhere. */
+        /**
+         * The resolution line: gamescope's output size and refresh when it reports them; otherwise (a
+         * session without gamescope's feed, such as the Mali bridge's compositor path) the size the
+         * session runs at, so the line is not left empty.
+         */
+        internal fun resolutionLabel(width: Int, height: Int, refreshMilliHz: Int, session: Pair<Int, Int>?): String = when {
+            width > 0 && height > 0 -> buildString {
+                append(width).append('x').append(height)
+                if (refreshMilliHz > 0) append(" @ ").append((refreshMilliHz + 499) / 1000).append("Hz")
+            }
+            session != null && session.first > 0 && session.second > 0 -> "${session.first}x${session.second}"
+            else -> ""
+        }
 
         internal fun cleanGpuName(name: String): String = name.replace("(TM)", "").replace(Regex("\\s+"), " ").trim()
 

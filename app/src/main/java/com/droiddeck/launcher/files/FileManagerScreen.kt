@@ -507,7 +507,7 @@ fun FileManagerScreen(
     var accessWasMissing by remember { mutableStateOf(AllFilesAccess.missing()) }
     var accessDeclined by remember { mutableStateOf(false) }
     fun unreadable(drive: StorageRoot) {
-        if (AllFilesAccess.missing()) accessDrive = drive.label
+        if (AllFilesAccess.missing(target = context.applicationInfo.targetSdkVersion)) accessDrive = drive.label
         else Toast.makeText(context, context.getString(R.string.fm_drive_not_readable, drive.label), Toast.LENGTH_SHORT).show()
     }
     accessDrive?.let { label ->

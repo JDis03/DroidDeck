@@ -2,6 +2,7 @@ import importlib.machinery
 import importlib.util
 import json
 import shlex
+import signal
 import subprocess
 import os
 from pathlib import Path
@@ -433,7 +434,10 @@ class Launchers(unittest.TestCase):
             setup = compat.DD_STORE_SETUP.replace('/usr/local/bin/droiddeck-store-launch --exited', str(hook) + ' --exited')
             script = setup + '\nDD_STORE_ARGS=(game.bat)\n%sdd_run sh -c %s\nexit 99\n' % (
                 'DD_STORE_EXIT=1\n' if store_exit else '', shlex.quote(game))
-            done = subprocess.run(['bash', '-c', script], start_new_session=True, timeout=20)
+            done = subprocess.run(['bash', '-c', script], start_new_session=True, timeout=20,
+                                  # a runner that ignores SIGINT/SIGQUIT (systemd-run scopes, e.g. ~/.local/bin/heavy: SigIgn 0x6)
+                                  # passes that on and 'kill -INT 0' then ends nothing: give the game shell the default dispositions
+                                  preexec_fn=lambda: [signal.signal(s, signal.SIG_DFL) for s in (signal.SIGINT, signal.SIGQUIT)])
             return done.returncode, record.read_text().split() if record.exists() else None
 
     def test_a_store_game_ended_by_a_group_signal_still_reports_its_exit(self):

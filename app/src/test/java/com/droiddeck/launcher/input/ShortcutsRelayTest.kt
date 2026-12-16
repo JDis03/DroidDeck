@@ -61,9 +61,11 @@ class ShortcutsRelayTest {
         assertTrue(services.isEmpty())
     }
 
-    @Test fun theCompanionFindsTheRelay() {
+    // MaliBridge drops upstream's companion shortcuts app (#2654), so its relay is not declared either: an exported relay
+    // that trusts the package name com.droiddeck.shortcuts could be bound by any app that takes that name.
+    @Test fun maliBridgeDeclaresNoCompanionRelay() {
         val relays = context.packageManager.queryIntentServices(Intent(Relay.ACTION).setPackage(context.packageName), 0)
-        assertEquals(listOf(ShortcutsRelay::class.java.name), relays.map { it.serviceInfo.name })
+        assertTrue(relays.isEmpty())
     }
 
     @Test fun shortcutsAreOnOnlyWhileTheCompanionServiceIsEnabled() {

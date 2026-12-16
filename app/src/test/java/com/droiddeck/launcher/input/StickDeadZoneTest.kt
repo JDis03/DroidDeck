@@ -87,6 +87,35 @@ class StickDeadZoneTest {
         assertEquals(0f, pad().leftY)
     }
 
+    // A player (POCO X8 Pro, 'Microsoft X-Box 360 pad' 045e:028e) 11-17: since 0.5.6 the camera keeps turning right with the sticks
+    // untouched (Steam Input layout without its own dead zone). 0.5.5.3 zeroed each axis under 0.12; the radial zone passes a resting
+    // stick whose two small offsets add up past 12 % (0.10, 0.09). His upload must say what the sticks send at rest.
+    @Test fun inputLineSaysWhatARestingRightStickSendsToTheGame() {
+        org.robolectric.shadows.ShadowLog.clear()
+        motion(device(), MotionEvent.AXIS_Z to 0.10f, MotionEvent.AXIS_RZ to 0.09f)
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(11))
+        val line = org.robolectric.shadows.ShadowLog.getLogsForTag("PadBridge").map { it.msg }.firstOrNull { it.startsWith("[input] last 10 s") }
+        assertNotNull("no [input] line", line)
+        assertTrue(line, line!!.contains("sticks at the window's end (raw): left 0.00,0.00 held back, right 0.10,0.09 to the game (dead zone 12 %)"))
+    }
+
+    @Test fun inputLineSaysWhenARestingStickIsHeldBack() {
+        org.robolectric.shadows.ShadowLog.clear()
+        motion(device(), MotionEvent.AXIS_Z to 0.05f, MotionEvent.AXIS_RZ to -0.04f)
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(11))
+        val line = org.robolectric.shadows.ShadowLog.getLogsForTag("PadBridge").map { it.msg }.firstOrNull { it.startsWith("[input] last 10 s") }
+        assertNotNull("no [input] line", line)
+        assertTrue(line, line!!.contains("right 0.05,-0.04 held back (dead zone 12 %)"))
+    }
+
+    @Test fun firstInputLineListsTheStickAxesTheDeviceHas() {
+        org.robolectric.shadows.ShadowLog.clear()
+        motion(device(), MotionEvent.AXIS_X to 0.5f)
+        val line = org.robolectric.shadows.ShadowLog.getLogsForTag("PadBridge").map { it.msg }.firstOrNull { it.startsWith("first input from") }
+        assertNotNull("no first input line", line)
+        assertTrue(line, line!!.contains("axes X Y Z RZ RX RY; right stick from Z/RZ"))
+    }
+
     @Test fun diagonalOutsideTheCircleIsNotLostToAnAxisCross() {
         motion(device(), MotionEvent.AXIS_X to 0.09f, MotionEvent.AXIS_Y to -0.09f)
         assertEquals(0.09f, pad().leftX)

@@ -1,11 +1,14 @@
 import os
 from pathlib import Path
+import shutil
 import subprocess
+import tempfile
 import unittest
 
 
 DESKTOP = (Path(__file__).resolve().parents[1] / 'linuxfs/desktop/droiddeck-desktop').read_text()
-START = 'if [ "$(cat /usr/share/droiddeck/kwin-compositor 2>/dev/null)" = opengl ]; then'
+# MaliBridge: the KWin-on-OpenGL block is the function droiddeck_kwin_select (see test_desktop_powervr.py for its seams).
+START = 'droiddeck_kwin_select() {'
 LINE = '\n  [ "${DD_STEAM_GL_PRESENT:-}" = 1 ] && export MOZ_ACCELERATED=0\n'
 
 
@@ -13,10 +16,16 @@ class DesktopFirefoxSoftwareTest(unittest.TestCase):
     def firefox_environment(self, gl_present):
         head = DESKTOP[:DESKTOP.index('\n', DESKTOP.index('export MOZ_ENABLE_WAYLAND=1'))]
         head = head[head.rindex('\n') + 1:]
-        block = DESKTOP[DESKTOP.index(START):]
-        block = block[block.index('\n') + 1:block.index('\n  if [ -z "${KWIN_RENDER_NODES:-}" ]')]
+        start = DESKTOP.index(START)
+        block = DESKTOP[start:DESKTOP.index('\n}\n', start) + 3] + 'droiddeck_kwin_select\n'
+        run = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, run, True)
+        (Path(run) / 'kwin-compositor').write_text('opengl\n')
+        (Path(run) / 'char').mkdir()
         environment = {key: value for key, value in os.environ.items()
                        if key not in ('DD_STEAM_GL_PRESENT', 'MOZ_ENABLE_WAYLAND', 'MOZ_ACCELERATED')}
+        environment.update(DD_KWIN_MARKER=str(Path(run) / 'kwin-compositor'), DD_SYS_CHAR=str(Path(run) / 'char'),
+                           DD_KWIN_WRAP=str(Path(run) / 'kwin'), DD_RENDER_NODE=str(Path(run) / 'none'))
         if gl_present is not None:
             environment['DD_STEAM_GL_PRESENT'] = gl_present
         script = head + '\n' + block + '\nsh -c \'echo "wayland:${MOZ_ENABLE_WAYLAND:-unset} accelerated:${MOZ_ACCELERATED:-unset}"\''

@@ -23,6 +23,62 @@ object InputLibraries {
 
     private fun prefs(context: Context) = context.getSharedPreferences("input-profiles", Context.MODE_PRIVATE)
 
+    // Per-game choices (ledger 354): the game mode's selection picked in the session while a game had focus, kept under the
+    // game's key ("<appid>" or NoSteamLaunch.sessionGameKey) beside the library, never in its JSON: older builds only accept the
+    // game/desktop selection keys, so a library with more would not read there after a downgrade. At most GAMES_MAX games, the
+    // least recently picked dropped first.
+    private const val GAMES = "game-selections"
+    private const val GAMES_MAX = 256
+
+    private fun selectionJson(selection: InputSelection): JSONObject {
+        val parts = JSONObject()
+        selection.parts.forEach { (role, id) -> parts.put(role.name, id) }
+        return JSONObject().put("profile", selection.profile).put("parts", parts).put("profileSelected", selection.profileSelected)
+    }
+
+    private fun selectionOf(value: JSONObject): InputSelection {
+        val parts = value.getJSONObject("parts")
+        require(parts.length() <= InputRole.entries.size)
+        val profile = value.getString("profile")
+        return InputSelection(profile, parts.keys().asSequence().associate { role -> InputRole.valueOf(role) to parts.getString(role) },
+            value.optBoolean("profileSelected", profile != InputProfiles.AUTO || parts.length() == 0))
+    }
+
+    @Synchronized
+    private fun games(context: Context): LinkedHashMap<String, InputSelection> {
+        val out = LinkedHashMap<String, InputSelection>()
+        val raw = prefs(context).getString(GAMES, null) ?: return out
+        runCatching {
+            val list = JSONArray(raw)
+            for (i in 0 until minOf(list.length(), GAMES_MAX)) {
+                val item = list.getJSONObject(i)
+                runCatching { out[item.getString("game")] = selectionOf(item.getJSONObject("selection")) }
+            }
+        }
+        return out
+    }
+
+    /** The library as a session sees it while [game] has focus: that game's own kept choice in place of the game mode's. A choice
+     *  whose profile or parts no longer exist (removed since) is left out: the library as it is. */
+    fun forGame(context: Context, game: String?, library: InputLibrary): InputLibrary {
+        if (game.isNullOrBlank()) return library
+        val own = games(context)[game] ?: return library
+        return runCatching { library.copy(selections = library.selections + (InputProfile.GAME to own)).validate() }.getOrNull() ?: library
+    }
+
+    /** Keeps [selection] (the game mode's, picked while [game] had focus) for that game. */
+    @Synchronized
+    fun rememberGameSelection(context: Context, game: String, selection: InputSelection) {
+        if (game.isBlank() || game.length > 512) return
+        val all = games(context)
+        all.remove(game)
+        all[game] = selection
+        while (all.size > GAMES_MAX) all.remove(all.keys.first())
+        val list = JSONArray()
+        for ((key, value) in all) list.put(JSONObject().put("game", key).put("selection", selectionJson(value)))
+        prefs(context).edit().putString(GAMES, list.toString()).apply()
+    }
+
     @Synchronized
     fun read(context: Context): InputLibrary {
         val p = prefs(context)

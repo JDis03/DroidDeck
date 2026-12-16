@@ -140,5 +140,25 @@ object GameEnvironment {
         return config.withEntries(scope, entries)
     }
 
+    /**
+     * The settings editor opens with [opened] and the player turns it into [next]; meanwhile the stored settings may have changed
+     * ([fresh]: e.g. 'Start without Steam' turned off after a start that needed the Steam client, a known-game default). Saving [next]
+     * whole would undo those changes. This applies only what the editor changed (per scope, per key; a key set to null stays an
+     * explicit 'unset') onto [fresh]. (a player log: a game's Start without Steam came back 50 s after it had been turned off.)
+     */
+    fun rebase(opened: Config, next: Config, fresh: Config): Config {
+        var out = fresh
+        for (scope in (setOf("") + opened.games.keys + next.games.keys)) {
+            val before = opened.entries(scope)
+            val after = next.entries(scope)
+            if (before == after) continue
+            val merged = out.entries(scope).toMutableMap()
+            for (name in before.keys - after.keys) merged.remove(name)
+            for ((name, value) in after) if (!before.containsKey(name) || before[name] != value) merged[name] = value
+            out = out.withEntries(scope, merged)
+        }
+        return out
+    }
+
     const val CUSTOM_SYNC = "__custom__"
 }

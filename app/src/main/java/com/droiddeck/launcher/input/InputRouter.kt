@@ -233,7 +233,8 @@ class InputRouter(private val output: InputOutput) {
                         held = down
                         when (a) {
                             is InputAction.Keys -> if (down) a.codes.forEach { key(it, true) } else a.codes.asReversed().forEach { key(it, false) }
-                            is InputAction.MouseButton -> button(a.code, down)
+                            // MaliBridge (ledger 138, a player request): a wheel "button" turns the wheel one step on its press.
+                            is InputAction.MouseButton -> if (MouseKeys.isWheel(a.code)) { if (down) output.scroll(MouseKeys.wheelSteps(a.code)) } else button(a.code, down)
                             is InputAction.Command -> if (!down) output.command(a.command, role)
                             else -> Unit
                         }
@@ -255,7 +256,7 @@ class InputRouter(private val output: InputOutput) {
         private fun releaseOutputs() {
             when (val a = action) {
                 is InputAction.Keys -> if (held) a.codes.asReversed().forEach { key(it, false) }
-                is InputAction.MouseButton -> if (held) button(a.code, false)
+                is InputAction.MouseButton -> if (held && !MouseKeys.isWheel(a.code)) button(a.code, false)
                 is InputAction.Directions -> {
                     val codes = intArrayOf(a.up, a.right, a.down, a.left)
                     for (i in directions.indices) if (directions[i] && codes[i] != 0) key(codes[i], false)

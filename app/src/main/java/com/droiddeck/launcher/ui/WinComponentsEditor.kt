@@ -61,6 +61,7 @@ private fun originName(origin: String): String = if (origin == WinCompSources.Or
         WinCompSources.Origin.GOG.name -> R.string.wincomp_src_gog
         WinCompSources.Origin.EPIC.name -> R.string.wincomp_src_epic
         WinCompSources.Origin.AMAZON.name -> R.string.wincomp_src_amazon
+        WinCompSources.Origin.EXIT.name -> R.string.wincomp_src_exit
         else -> R.string.wincomp_src_steam
     },
 )
@@ -73,6 +74,8 @@ private fun autoReason(r: WinComponents.AutoReason): String = when (r.kind) {
     WinCompSources.Origin.AMAZON.name -> stringResource(R.string.wincomp_auto_amazon)
     WinCompSources.Origin.UBISOFT.name -> "From Ubisoft's install steps for this game"
     WinCompSources.Origin.XBOX.name -> "Xbox games install it with the game (${r.args.getOrElse(0) { "VC14" }})"
+    // args: the DLL (as the finding's original), the DLL, the exe that needed it (WinCompSources.missingDlls)
+    WinCompSources.Origin.EXIT.name -> stringResource(R.string.wincomp_auto_exit, r.args.getOrElse(0) { "" }, r.args.getOrElse(2) { "?" })
     else -> ""
 }
 

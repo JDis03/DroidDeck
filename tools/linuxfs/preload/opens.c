@@ -20,6 +20,7 @@ int dd_vdec_open(const char *path, int flags) __attribute__((visibility("hidden"
 int dd_net_open(const char *path, int flags, int fd) __attribute__((visibility("hidden")));
 int dd_dircache_create(int dirfd, const char *path, int flags, mode_t mode,
                        int (*real)(int, const char *, int, mode_t)) __attribute__((visibility("hidden")));
+const char *dd_oomadj_path(const char *path, int writable) __attribute__((visibility("hidden")));
 
 static int (*real_open)(const char *, int, ...);
 static int (*real_openat)(int, const char *, int, ...);
@@ -46,6 +47,7 @@ static int is_trace_marker(const char *path) {
 static int open_from(const char *path, int flags, mode_t mode, const void *caller) {
   int fd;
 
+  path = dd_oomadj_path(path, (flags & O_ACCMODE) != O_RDONLY);
   if (is_trace_marker(path)) {
     errno = EACCES;
     return -1;
@@ -69,6 +71,7 @@ static int open_from(const char *path, int flags, mode_t mode, const void *calle
 static int openat_from(int dirfd, const char *path, int flags, mode_t mode, const void *caller) {
   int fd;
 
+  path = dd_oomadj_path(path, (flags & O_ACCMODE) != O_RDONLY);
   if (is_trace_marker(path)) {
     errno = EACCES;
     return -1;

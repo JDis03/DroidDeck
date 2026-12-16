@@ -39,6 +39,7 @@ class Palette(
     val onBackground: Color, val onSurfaceVariant: Color,
     val primary: Color, val primary2: Color, val onPrimary: Color, val signal: Color,
     val good: Color, val error: Color = Color(0xFFFF8A80), val warning: Color = Color(0xFFFFB547),
+    val gold: Color = Color(0xFFF2B44A), val vOk: Color = Color(0xFFA5D96A), val vMeh: Color = Color(0xFFE8B64C), val vBad: Color = Color(0xFFF2995C),
 )
 
 data class CustomThemeColors(
@@ -225,6 +226,13 @@ object Themes {
         return all.firstOrNull { it.id == id } ?: all[0]
     }
 }
+
+/** The same theme with its own accent, for a page that has one. */
+internal fun Palette.withSignal(accent: Color, accent2: Color, onAccent: Color): Palette = Palette(
+    id, label, detail, background, surface, surfaceVariant, line, line2, onBackground, onSurfaceVariant,
+    primary = accent, primary2 = accent2, onPrimary = onAccent, signal = accent,
+    good = good, error = error, gold = gold, vOk = vOk, vMeh = vMeh, vBad = vBad,
+)
 
 val LocalPalette = staticCompositionLocalOf { Themes.byId(Themes.GRAPHITE) }
 

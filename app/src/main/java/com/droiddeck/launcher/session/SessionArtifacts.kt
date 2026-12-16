@@ -27,6 +27,10 @@ object SessionArtifacts {
 
     const val SCRUBBED_TREE_MARKER = ".scrubbed-tree"
 
+    /** The folder's own markers (empty or one line each): Send logs packs these, never another dot-file (a working temp). */
+    internal fun isMarker(name: String) = name == COMPLETE_MARKER || name == SCRUBBED_TREE_MARKER ||
+        OLD_SCRUBBED_MARKER.matches(name) || name == RECOVERY_RUNTIME_CAPTURED_MARKER || name == RECOVERY_RUNTIME_EXPIRED_MARKER
+
     private val collectingLock = java.util.concurrent.locks.ReentrantLock()
     private val collectingDone = collectingLock.newCondition()
     private val collecting = HashSet<File>()
@@ -74,10 +78,18 @@ object SessionArtifacts {
             }
             LogRedactor.learnFromRuntime(LinuxRuntime.rootDir(context))
             val record = Record(dir)
-            copySteamLogs(context, dir, record, steamArch)
+            // a nearly full phone (every later write fails without a word): Steam's log copies, the bulk, are left out
+            val free = runCatching { android.os.StatFs(dir.path).let { it.availableBlocksLong * it.blockSizeLong } }.getOrDefault(Long.MAX_VALUE)
+            if (free >= LOW_STORAGE) copySteamLogs(context, dir, record, steamArch)
+            else runCatching { File(dir, "storage-nearly-full.txt").writeText("Only ${free shr 20} MB free at the session's end: Steam's logs were not copied.\n") }
             copyRpcs3Log(context, dir, record)
+            copyStuckPipelines(context, dir)
             VacDiagnostics.collect(context, dir)
             SessionLogCapture.dumpCrashBuffer(File(dir, "crash.log"))
+            BlackBox.render(dir)
+            com.droiddeck.launcher.core.DeviceReport.appendEnd(context, File(dir, "device.txt"))
+            writeExits(context, dir)
+            ExitTraces.write(context, dir)  // LOG-AUDIT: a crash's tombstone / an ANR's dump, once, before the scrub pass
             SessionLogCapture.dumpMemoryPressure(File(dir, "memory-pressure.log"))
             val scrubbed = markScrubbed(scrubTree(record))
             SessionEvents.record("session.artifacts_collected", mapOf("reason" to reason), dir)
@@ -87,11 +99,29 @@ object SessionArtifacts {
         }
     }
 
+    private fun copyStuckPipelines(context: Context, dir: File) {
+        try {
+            val src = com.droiddeck.launcher.gpu.VkBridgeComponent.stuckPipelines(context)
+            if (!src.isFile) return
+            if (src.length() > STUCK_PIPELINES_MAX_BYTES) {
+                File(dir, "vkbridge-stuck-pipelines.txt").writeText("stuck-pipelines is ${src.length()} bytes; not copied\n")
+                return
+            }
+            src.copyTo(File(dir, "vkbridge-stuck-pipelines.txt"), overwrite = true)
+        } catch (e: Exception) {
+            Log.w(TAG, "could not copy the bridge's stuck-pipelines list", e)
+        }
+    }
+
+    private const val STUCK_PIPELINES_MAX_BYTES = 64L * 1024
+
     @Synchronized
     fun scrubOlder(context: Context) {
         val current = SessionPaths.current()
         val dirs = LinuxRuntime.logDir(context).listFiles { f ->
-            SessionPaths.isSessionFolder(f) && f != current && !File(f, SCRUBBED_MARKER).exists()
+            // not one collect() is finishing (the session just stopped, SessionPaths.current() is already cleared): both would
+            // write the same .<name>.scrub temp at once
+            SessionPaths.isSessionFolder(f) && f != current && !File(f, SCRUBBED_MARKER).exists() && !inFlight(f)
         }?.toList() ?: return
         if (dirs.isEmpty()) return
         LogRedactor.learnFromRuntime(LinuxRuntime.rootDir(context))
@@ -132,7 +162,8 @@ object SessionArtifacts {
         beforeReplace: (File) -> Unit,
         listFiles: (File) -> Array<File>?,
     ): Boolean {
-        val files = listFiles(dir)?.filter { f -> f.isFile && !f.name.startsWith(".") && f !in record.files }
+        // the black-box ring is the bridge server's, which may still be writing it: never rewritten (it is never sent either)
+        val files = listFiles(dir)?.filter { f -> f.isFile && !f.name.startsWith(".") && !f.name.endsWith(".bin") && f !in record.files }
         if (files == null) {
             record.failed = true
             return true
@@ -555,12 +586,14 @@ object SessionArtifacts {
         val current = SessionPaths.current()
         val latestPreviousSession = SessionPaths.sessionFolders(context).lastOrNull { it != current }
         LogRedactor.learnFromRuntime(LinuxRuntime.rootDir(context))
+        val exits = exitRecords(context)
         for (dir in abandoned) {
             if (stopWhenSessionStarts && SessionState.running) break
             if (dir == current) continue
             if (beforeGuestStart && dir != latestPreviousSession) continue
             val newest = dir == latestPreviousSession
             try {
+                val (sessionStart, lastLogWrite) = sessionWindow(dir)
                 val recoveryNote = File(dir, "ended-without-teardown.txt")
                 val runtimeCaptured = File(dir, RECOVERY_RUNTIME_CAPTURED_MARKER)
                 val runtimeExpired = File(dir, RECOVERY_RUNTIME_EXPIRED_MARKER)
@@ -568,6 +601,9 @@ object SessionArtifacts {
                 val recoveryAttempted = recoveryPreviouslyAttempted &&
                     (runtimeCaptured.exists() || runtimeExpired.exists() || !beforeGuestStart)
                 if (!recoveryAttempted) {
+                    // The session's own last write (sessionWindow): the folder's newest file is last-log-write.txt, written just
+                    // now, and a scrub rewrites every file (a player log GTA V: 'last write 13:24:04.3' = this recovery).
+                    val lastWrite = lastLogWrite ?: com.droiddeck.launcher.core.BootInfo.lastWrite(dir)
                     recoveryNote.writeText(
                         "This session's process ended without running its own teardown - killed by\n" +
                             "Android, a native crash, or the device going down - so the files below were\n" +
@@ -577,10 +613,15 @@ object SessionArtifacts {
                             (if (newest) "" else "Steam's logs are not included: a later session has overwritten them.\n") +
                             "crash.log holds Android's crash buffer as of the next app start - if this\n" +
                             "session died of a crash, the entry is in there unless the device rebooted.\n" +
-                            (if (newest) exitReasons(context) else "")
+                            (if (newest) exitText(exits, lastLogWrite) else "") +
+                            restartText(context, dir, lastWrite)
                     )
-                    restartNote(File(dir, "device.txt").lastModified(), bootedAt())?.let { recoveryNote.appendText(it) }
-                    if (newest && lastExitForMemory(context)) killedForMemory = true
+                    if (newest) SessionLogCapture.dumpAfterDeath(File(dir, "logcat-after.txt"))
+                    if (newest) ExitTraces.write(context, dir)  // LOG-AUDIT: the app's own native crash or ANR, if that ended it
+                    BlackBox.render(dir)
+                } else if (newest && exits.isNotEmpty() && !recoveryNote.readText().contains(EXIT_HEADER)) {
+                    // The first pass found no record (Android writes it a little after the process ends); add it once.
+                    recoveryNote.appendText("\nAdded at ${now()}, by a later pass:" + exitText(exits, lastLogWrite))
                 }
                 if (recoveryPreviouslyAttempted && !runtimeCaptured.exists() &&
                     (runtimeExpired.exists() || !beforeGuestStart) &&
@@ -595,6 +636,10 @@ object SessionArtifacts {
                 }
                 val record = Record(dir)
                 if (newest && !recoveryAttempted) {
+                    LowMemoryNotice.record(context, exits)
+                    if (LowMemoryNotice.killTime(exits) != null) killedForMemory = true
+                }
+                if (newest && !recoveryAttempted) {
                     copySteamLogs(
                         context,
                         dir,
@@ -603,6 +648,8 @@ object SessionArtifacts {
                         stopWhenSessionStarts = stopWhenSessionStarts,
                     )
                     copyRpcs3Log(context, dir, record, stopWhenSessionStarts)
+                    // The bridge's list of pipelines its compile watchdog cut off, as it stood when the session died.
+                    copyStuckPipelines(context, dir)
                     if (!record.deferred && (!stopWhenSessionStarts || !SessionState.running)) {
                         if (!record.failed && VacDiagnostics.collect(context, dir)) {
                             try {
@@ -642,7 +689,8 @@ object SessionArtifacts {
                     markScrubbed(record)
                     break
                 }
-                SessionEvents.record("session.artifacts_recovered", mapOf("newest" to newest), dir)
+                SessionEvents.record("session.artifacts_recovered", mapOf("newest" to newest) +
+                    if (newest && exits.isNotEmpty()) exitEventFields(exits[0], sessionStart, lastLogWrite) else emptyMap(), dir)
                 if (beforeGuestStart) break
                 val scrubbed = scrubTree(record) { stopWhenSessionStarts && SessionState.running }
                 val marked = markScrubbed(scrubbed)
@@ -654,72 +702,257 @@ object SessionArtifacts {
                 Log.w(TAG, "could not finish $dir", e)
             }
         }
-        // Whoever finishes the folder first (the agent provider starts before the activity) leaves
-        // the notice for the launcher to show.
-        if (killedForMemory) SessionPrefs.setMemoryKillNotice(context, true)
+        // The notice itself is LowMemoryNotice's (recorded above, shown once by the launcher).
         return killedForMemory
     }
 
-    /** Android's newest record for this app's main process says it was killed for memory. */
-    private fun lastExitForMemory(context: Context): Boolean {
-        if (android.os.Build.VERSION.SDK_INT < 30) return false
-        return runCatching {
-            val am = context.getSystemService(android.app.ActivityManager::class.java) ?: return false
-            am.getHistoricalProcessExitReasons(context.packageName, 0, 3)
-                .firstOrNull { it.processName == context.packageName }
-                ?.let { memoryKill(it.reason, it.description) } == true
-        }.getOrDefault(false)
+    /* Whether the phone restarted while [dir]'s session ran (its boot.txt against this boot): shown, not inferred (a player log). */
+    private fun restartText(context: Context, dir: File, lastWrite: Long?): String {
+        val then = com.droiddeck.launcher.core.BootInfo.read(dir) ?: return ""
+        val now = runCatching { com.droiddeck.launcher.core.BootInfo.current(context) }.getOrNull() ?: return ""
+        return "\n" + (com.droiddeck.launcher.core.BootInfo.restartSentence(then, now, lastWrite)
+            ?: com.droiddeck.launcher.core.BootInfo.SAME_BOOT)
     }
 
-    // ApplicationExitInfo.REASON_MEMORY_LIMITER (API 37.2), newer than compileSdk.
-    private const val REASON_MEMORY_LIMITER = 17
+    /* Android's exit records of the app's processes that ended while this session ran (LOG-DESIGN G5): the main process is
+     * alive at a session's end, so these are its other processes (:xboxlogin and the like) and any earlier one. Written once at
+     * the end; an abandoned session's note has them already. Children (the bridge server, proot) have none: SignalLedger and the
+     * server log's exit lines cover those. */
+    private fun writeExits(context: Context, dir: File) {
+        val from = (File(dir, com.droiddeck.launcher.core.BootInfo.FILE).takeIf { it.isFile }?.lastModified()
+            ?: dir.listFiles()?.minOfOrNull { it.lastModified() } ?: return) - 5_000
+        val all = exitRecords(context, EXITS_AT_END)
+        val inSession = exitsBetween(all, from, System.currentTimeMillis())
+        runCatching {
+            File(dir, "exits.txt").writeText(
+                if (inSession.isEmpty()) "Android recorded no exit of the app's processes while this session ran" +
+                    (if (all.isEmpty() && android.os.Build.VERSION.SDK_INT < 30) " (Android 11 or later keeps them)" else "") + ".\n"
+                else exitText(inSession).trimStart()
+            )
+        }
+    }
 
-    // The Android 17 behavior changes page instead documents REASON_OTHER with the limiter named in the description.
+    internal fun exitsBetween(exits: List<Exit>, from: Long, to: Long): List<Exit> = exits.filter { it.time in from..to }
+
+    private const val EXITS_AT_END = 16
+
+    /** One of Android's records of how an app process ended (ApplicationExitInfo; sizes in KB). */
+    internal class Exit(
+        val time: Long, val pid: Int, val process: String, val reason: Int, val status: Int,
+        val importance: Int, val pssKb: Long, val rssKb: Long, val description: String?,
+    )
+
+    /* Android keeps how the app's last processes ended (API 30+), newest first. A kill by the
+     * low-memory killer, from the recents screen or by the vendor's battery manager never reaches
+     * the crash buffer, so for those this is the only trace. Read before this start's own process
+     * can end, so the newest record is the process the abandoned session ran in. */
+    private fun exitRecords(context: Context, count: Int = EXITS_SHOWN): List<Exit> {
+        if (android.os.Build.VERSION.SDK_INT < 30) {
+            com.droiddeck.launcher.core.Readability.absent("Android's exit records", "Android ${android.os.Build.VERSION.SDK_INT} (needs 11)")
+            return emptyList()
+        }
+        val am = context.getSystemService(android.app.ActivityManager::class.java) ?: return emptyList()
+        return runCatching {
+            am.getHistoricalProcessExitReasons(null, 0, count).map { e ->
+                Exit(e.timestamp, e.pid, e.processName, e.reason, e.status, e.importance, e.pss, e.rss, e.description)
+            }
+        }.onFailure { Log.w(TAG, "Android's exit records", it) }.getOrDefault(emptyList())
+    }
+
+    private const val EXIT_HEADER = "How Android says the app's last processes ended"
+    /** A record this much later than the session's last log write is not what ended the session. */
+    private const val EXIT_AFTER_SLACK_MS = 30_000L
+    private const val LAST_WRITE_FILE = "last-log-write.txt"
+    private const val AFTER_SESSION_NOTE = "after the session (not its end)"
+    private val NOT_SESSION_WRITES = setOf(
+        "ended-without-teardown.txt", "crash.log", COMPLETE_MARKER, RECOVERY_RUNTIME_CAPTURED_MARKER,
+        RECOVERY_RUNTIME_EXPIRED_MARKER, "vkbridge-stuck-pipelines.txt", LAST_WRITE_FILE, "events.jsonl",
+    )
+
+    /** When the session folder's logs started and last had a line written (epoch ms; null = unknown).
+     *  Fixed on the first recovery pass: later passes add files of their own, which are not the session. */
+    internal fun sessionWindow(dir: File): Pair<Long?, Long?> {
+        val events = runCatching {
+            File(dir, "events.jsonl").readLines().mapNotNull { runCatching { org.json.JSONObject(it) }.getOrNull() }
+        }.getOrDefault(emptyList())
+        val start = events.firstOrNull()?.optLong("t")?.takeIf { it > 0 }
+        val saved = runCatching { File(dir, LAST_WRITE_FILE).readLines().firstOrNull()?.trim()?.toLongOrNull() }.getOrNull()
+        if (saved != null) return start to saved
+        val eventsLast = events.filter { it.optString("event") != "session.artifacts_recovered" }
+            .maxOfOrNull { it.optLong("t") }?.takeIf { it > 0 }
+        val filesLast = dir.listFiles { f -> f.isFile && f.name !in NOT_SESSION_WRITES }?.maxOfOrNull { it.lastModified() }
+        val last = listOfNotNull(eventsLast, filesLast).maxOrNull()
+        if (last != null) {
+            runCatching { File(dir, LAST_WRITE_FILE).writeText("$last\n(${isoTime(last)}) the last time the session's own logs were written, before recovery\n") }
+        }
+        return start to last
+    }
+
+    internal fun isoTime(ms: Long): String =
+        SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US).apply { timeZone = java.util.TimeZone.getTimeZone("UTC") }.format(Date(ms))
+
+    /** before_session / at_session_end / after_session: where Android's record sits against the session's logs. */
+    internal fun exitRelation(time: Long, sessionStartMs: Long?, lastLogWriteMs: Long?): String = when {
+        sessionStartMs != null && time < sessionStartMs -> "before_session"
+        lastLogWriteMs != null && time > lastLogWriteMs + EXIT_AFTER_SLACK_MS -> "after_session"
+        else -> "at_session_end"
+    }
+
+    internal fun exitEventFields(e: Exit, sessionStartMs: Long?, lastLogWriteMs: Long?): Map<String, Any?> {
+        val relation = exitRelation(e.time, sessionStartMs, lastLogWriteMs)
+        return mapOf(
+            "android_exit" to exitReason(e.reason),
+            "android_exit_time" to isoTime(e.time),
+            "android_exit_pid" to e.pid,
+            "android_exit_process" to e.process,
+            "android_exit_relation" to relation,
+        ) + if (relation == "after_session") mapOf("android_exit_note" to AFTER_SESSION_NOTE) else emptyMap()
+    }
+
+    internal fun exitText(exits: List<Exit>, lastLogWriteMs: Long? = null): String {
+        if (exits.isEmpty()) return ""
+        val f = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US)
+        return "\n$EXIT_HEADER (newest first):\n" + exits.joinToString("") { e ->
+            /* The exit() argument for a process that exited itself, the signal for every other one. */
+            val status = when {
+                e.reason == android.app.ApplicationExitInfo.REASON_EXIT_SELF -> ", exit status ${e.status}"
+                e.status != 0 -> ", signal ${e.status}"
+                else -> ""
+            }
+            val name = e.process.takeIf { it.contains(':') }?.let { " (${it.substringAfter(':')})" } ?: ""
+            "  ${f.format(Date(e.time))} pid ${e.pid}$name: ${exitReason(e.reason)}$status, " +
+                "${importance(e.importance)}, pss ${e.pssKb / 1024} MB, rss ${e.rssKb / 1024} MB" +
+                (e.description?.takeIf { it.isNotBlank() }?.let { " - ${LogRedactor.redact(it.trim())}" } ?: "") +
+                (if (exitRelation(e.time, null, lastLogWriteMs) == "after_session") " [$AFTER_SESSION_NOTE]" else "") + "\n"
+        }
+    }
+
+    /* ApplicationExitInfo.REASON_MEMORY_LIMITER: Android 17's app memory limiter (newer than our compileSdk). */
+    internal const val REASON_MEMORY_LIMITER = 17
+
+    /** Android ended the app for memory: its low-memory killer, or Android 17's app memory limiter, which reports reason 17 or
+     *  OTHER with the limiter named in the description (a player log, Pixel 9: 'OTHER [KILL PID] MemoryLimiter:AnonSwap').
+     *  Upstream DroidDeck #3218 had the idea. */
     internal fun memoryKill(reason: Int, description: String?): Boolean =
         reason == android.app.ApplicationExitInfo.REASON_LOW_MEMORY || reason == REASON_MEMORY_LIMITER ||
             reason == android.app.ApplicationExitInfo.REASON_OTHER && description?.contains("MemoryLimiter") == true
 
-    private fun exitReasons(context: Context): String {
-        if (android.os.Build.VERSION.SDK_INT < 30) return ""
-        return runCatching {
-            val am = context.getSystemService(android.app.ActivityManager::class.java) ?: return ""
-            val reasons = am.getHistoricalProcessExitReasons(context.packageName, 0, 3)
-            if (reasons.isEmpty()) return ""
-            val fmt = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.US)
-            buildString {
-                append("\nAndroid's record of how this app's recent processes ended (newest first):\n")
-                reasons.forEach { r ->
-                    append("  ${fmt.format(java.util.Date(r.timestamp))} ${r.processName} pid ${r.pid}: reason ${reasonName(r.reason)}, " +
-                        "status ${r.status}, importance ${r.importance}, pss ${r.pss / 1024} MB, rss ${r.rss / 1024} MB" +
-                        (r.description?.let { " - $it" } ?: "") + "\n")
-                }
-            }
-        }.getOrDefault("")
+    internal fun exitReason(reason: Int): String = when (reason) {
+        android.app.ApplicationExitInfo.REASON_EXIT_SELF -> "exited itself"
+        android.app.ApplicationExitInfo.REASON_SIGNALED -> "killed by a signal"
+        android.app.ApplicationExitInfo.REASON_LOW_MEMORY -> "low memory (Android's low-memory killer)"
+        android.app.ApplicationExitInfo.REASON_CRASH -> "app crash"
+        android.app.ApplicationExitInfo.REASON_CRASH_NATIVE -> "native crash"
+        android.app.ApplicationExitInfo.REASON_ANR -> "not responding"
+        android.app.ApplicationExitInfo.REASON_INITIALIZATION_FAILURE -> "failed to start"
+        android.app.ApplicationExitInfo.REASON_PERMISSION_CHANGE -> "a permission changed"
+        android.app.ApplicationExitInfo.REASON_EXCESSIVE_RESOURCE_USAGE -> "too much CPU or other resources"
+        android.app.ApplicationExitInfo.REASON_USER_REQUESTED -> "stopped by the user (force stop or swiped away)"
+        android.app.ApplicationExitInfo.REASON_USER_STOPPED -> "the user's profile stopped"
+        android.app.ApplicationExitInfo.REASON_DEPENDENCY_DIED -> "a process it depended on died"
+        android.app.ApplicationExitInfo.REASON_OTHER -> "killed by the system (other)"
+        android.app.ApplicationExitInfo.REASON_FREEZER -> "killed while frozen"
+        android.app.ApplicationExitInfo.REASON_PACKAGE_STATE_CHANGE -> "the app was disabled or changed"
+        android.app.ApplicationExitInfo.REASON_PACKAGE_UPDATED -> "the app was updated"
+        REASON_MEMORY_LIMITER -> "over the app memory limit (Android's memory limiter)"
+        else -> "reason $reason"
     }
 
-    private fun reasonName(reason: Int): String = when (reason) {
-        android.app.ApplicationExitInfo.REASON_LOW_MEMORY -> "LOW_MEMORY (killed for memory)"
-        REASON_MEMORY_LIMITER -> "MEMORY_LIMITER (over the app memory limit)"
-        android.app.ApplicationExitInfo.REASON_SIGNALED -> "SIGNALED"
-        android.app.ApplicationExitInfo.REASON_CRASH -> "CRASH"
-        android.app.ApplicationExitInfo.REASON_CRASH_NATIVE -> "CRASH_NATIVE"
-        android.app.ApplicationExitInfo.REASON_ANR -> "ANR"
-        android.app.ApplicationExitInfo.REASON_EXCESSIVE_RESOURCE_USAGE -> "EXCESSIVE_RESOURCE_USAGE"
-        android.app.ApplicationExitInfo.REASON_USER_REQUESTED -> "USER_REQUESTED"
-        android.app.ApplicationExitInfo.REASON_USER_STOPPED -> "USER_STOPPED"
-        android.app.ApplicationExitInfo.REASON_EXIT_SELF -> "EXIT_SELF"
-        android.app.ApplicationExitInfo.REASON_DEPENDENCY_DIED -> "DEPENDENCY_DIED"
-        android.app.ApplicationExitInfo.REASON_OTHER -> "OTHER"
-        else -> reason.toString()
+    /* How much Android valued the process when it ended: a cached or background one goes first. */
+    private fun importance(importance: Int): String = when {
+        importance <= android.app.ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND -> "in the foreground"
+        importance <= android.app.ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND_SERVICE -> "foreground service"
+        importance <= android.app.ActivityManager.RunningAppProcessInfo.IMPORTANCE_VISIBLE -> "visible"
+        importance <= android.app.ActivityManager.RunningAppProcessInfo.IMPORTANCE_PERCEPTIBLE -> "perceptible"
+        importance <= android.app.ActivityManager.RunningAppProcessInfo.IMPORTANCE_SERVICE -> "background service"
+        importance <= android.app.ActivityManager.RunningAppProcessInfo.IMPORTANCE_TOP_SLEEPING -> "on top, screen off"
+        importance <= android.app.ActivityManager.RunningAppProcessInfo.IMPORTANCE_CACHED -> "in the background (cached)"
+        else -> "gone (importance $importance)"
     }
+
+    private const val EXITS_SHOWN = 3
+
+    /**
+     * Which session folders stay (LOG-DESIGN G7 with LOG-REVIEW P4): the current one, any being packed for Send logs, the
+     * newest KEEP_SESSIONS, and those written since the last successful Send (48 h, at most SINCE_SENT_MAX) so the next Send
+     * still has them. Folders kept past the newest KEEP_SESSIONS lose their steam/ copies (deleted, never rewritten: the bulk
+     * of a folder). Over the storage cap the oldest go first, but never the floor: the current one, the ones being sent and
+     * the newest FLOOR_SESSIONS, whatever the cap says.
+     */
+    @Synchronized
+    fun prune(context: Context) = prune(context, storageCap(context))
 
     @Synchronized
-    fun prune(context: Context) {
+    internal fun prune(context: Context, cap: Long, now: Long = System.currentTimeMillis()) {
         val current = SessionPaths.current()
+        val held = sendHeld()
         val finished = SessionPaths.sessionFolders(context).filter { it != current && File(it, COMPLETE_MARKER).exists() }
-        val old = finished.dropLast(SessionPaths.KEEP_SESSIONS)
+        val newest = finished.takeLast(SessionPaths.KEEP_SESSIONS).toSet()
+        val sent = LogSent.at(context)
+        val sinceSent = if (sent == null) emptySet() else finished.filter { dir ->
+            val last = com.droiddeck.launcher.core.BootInfo.lastWrite(dir) ?: 0L
+            last > sent && last > now - SINCE_SENT_MS
+        }.takeLast(SINCE_SENT_MAX).toSet()
+        val keep = finished.filter { it in newest || it in sinceSent || it.canonicalPath in held }
+        val old = finished - keep.toSet()
         old.forEach { com.droiddeck.launcher.core.FileUtils.delete(it) }
         if (old.isNotEmpty()) Log.i(TAG, "deleted ${old.size} session folder(s) past the newest ${SessionPaths.KEEP_SESSIONS}")
+        // compacted: kept for Send logs, without the Steam log copies (the zip of an earlier session takes its exit-diag) but Steam's
+        // controller log of that run (small; why Steam took a game's virtual pad away: a player's three compact KOTOR 1
+        // sessions whose reason was in no file)
+        keep.filter { it !in newest && it.canonicalPath !in held }.forEach { dir ->
+            val steam = File(dir, "steam")
+            steam.listFiles()?.filter { "steam/" + it.name != SessionLogShare.STEAM_CONTROLLER_LOG }?.forEach { com.droiddeck.launcher.core.FileUtils.delete(it) }
+            if (steam.list()?.isEmpty() == true) steam.delete()
+        }
+        val floor = finished.takeLast(FLOOR_SESSIONS).toSet()
+        var total = SessionPaths.sessionFolders(context).sumOf { size(it) }
+        if (total <= cap) return
+        var dropped = 0
+        for (dir in keep) {
+            if (total <= cap) break
+            if (dir in floor || dir.canonicalPath in held) continue
+            total -= size(dir)
+            com.droiddeck.launcher.core.FileUtils.delete(dir)
+            dropped++
+        }
+        if (dropped > 0) Log.i(TAG, "deleted $dropped more session folder(s): logs over ${cap shr 20} MB")
+    }
+
+    private fun size(dir: File): Long = dir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
+
+    /** Logs may take 400 MB, or a tenth of the free storage when that is less; the floor is kept even past it. */
+    internal fun storageCap(context: Context): Long {
+        val free = runCatching { android.os.StatFs(LinuxRuntime.logDir(context).path).let { it.availableBlocksLong * it.blockSizeLong } }
+            .getOrDefault(Long.MAX_VALUE)
+        return minOf(STORAGE_CAP, free / 10)
+    }
+
+    private val held = HashMap<String, Int>()
+
+    /** Folders Send logs is packing: prune leaves them, whatever their age, until [releaseForSend]. */
+    fun holdForSend(dirs: Collection<File>) = synchronized(held) { dirs.forEach { d -> held.merge(d.canonicalPath, 1, Int::plus) } }
+
+    fun releaseForSend(dirs: Collection<File>) = synchronized(held) {
+        dirs.forEach { d -> val k = d.canonicalPath; val n = (held[k] ?: 0) - 1; if (n > 0) held[k] = n else held.remove(k) }
+    }
+
+    private fun sendHeld(): Set<String> = synchronized(held) { held.keys.toSet() }
+
+    private const val LOW_STORAGE = 300L shl 20
+    private const val SINCE_SENT_MAX = 10
+    private const val SINCE_SENT_MS = 48L * 60 * 60 * 1000
+    private const val FLOOR_SESSIONS = 2
+    private const val STORAGE_CAP = 400L shl 20
+
+    /* Also at each session's end, not only at app start: a day of sessions without the app being
+     * closed (Android keeps it alive) went well past the newest KEEP_SESSIONS, 40 MB or so each. */
+    fun pruneQuietly(context: Context) {
+        try {
+            prune(context)
+        } catch (e: Exception) {
+            Log.w(TAG, "pruning session folders", e)
+        }
     }
 
     @Synchronized

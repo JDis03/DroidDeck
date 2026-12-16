@@ -17,6 +17,8 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
@@ -80,6 +82,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.droiddeck.launcher.ProtonMenu
 import com.droiddeck.launcher.R
 import com.droiddeck.launcher.session.ComponentUpdater
 import com.droiddeck.launcher.session.ComponentUpdates
@@ -96,6 +99,8 @@ import com.droiddeck.launcher.frontend.Library
 import com.droiddeck.launcher.session.GameEnvironmentStore
 import com.droiddeck.launcher.session.GameProfileManager
 import com.droiddeck.launcher.session.ProtonDefault
+import com.droiddeck.launcher.session.ReplacedNotice
+import com.droiddeck.launcher.session.ProtonExtras
 import com.droiddeck.launcher.session.WinComponents
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -291,7 +296,10 @@ fun ComponentsPage(
         environmentBusy = true
         profileNotice = null
         coroutine.launch {
-            runCatching { withContext(Dispatchers.IO) { ProtonDefault.requestGame(ctx, game.profileKey, proton) } }
+            runCatching { withContext(Dispatchers.IO) {
+                runCatching { ReplacedNotice.pickChanged(ctx, game.profileKey, "proton") }
+                ProtonDefault.requestGame(ctx, game.profileKey, proton)
+            } }
                 .onSuccess { outcome ->
                     if (selectedGameKey == game.profileKey) {
                         gameProtonChoice = proton?.let { ProtonDefault.GameChoice(it.valve, it.dir.name) }
@@ -429,6 +437,7 @@ fun ComponentsPage(
     }
 
     var driverPage by remember { mutableStateOf<String?>(null) }
+    var versionsFor by remember { mutableStateOf<String?>(null) }
     var driverShown by remember { mutableStateOf<String?>(null) }
     var driverLeaving by remember { mutableStateOf(false) }
     var driverFrom by remember { mutableStateOf<Origin?>(null) }
@@ -539,22 +548,35 @@ fun ComponentsPage(
                 views.forEachIndexed { i, v ->
                     val key = "proton:${v.proton.id}"
                     val swaps = v.components.values.count { it.activeFile != null }
-                    val extra = protons.rows.firstOrNull { v.proton.dir.name in it.installedAll }
+                    val imported = v.proton.dir.name in protons.imported
+                    // an imported build has no tool row of its own (any folder name): it is removed as an import
+                    val removeId = protons.rows.firstOrNull { v.proton.dir.name in it.installedAll }?.id ?: if (imported) ProtonMenu.IMPORT else null
                     val experimental = v.proton.dir.name in protons.experimental
-                    val removable = (extra != null || experimental) && protons.busyId == null && protons.runtimeReady && !protons.sessionRunning
+                    val removable = (removeId != null || experimental) && protons.busyId == null && protons.runtimeReady && !protons.sessionRunning
+                    // a build MaliBridge has not tested is not shown as '(Compatible)' (the mark the guest gives every tool it adopts)
+                    val untested = ProtonExtras.untestedBuild(v.proton.dir.name, imported)
+                    val name = ProtonExtras.listName(v.proton.name, untested, stringResource(R.string.steam_compat_label),
+                        stringResource(R.string.proton_versions_untested))
                     ChoiceLine(
-                        v.proton.name,
+                        name,
                         (if (swaps > 0) stringResource(R.string.comp_swapped, v.proton.version, swaps) else stringResource(R.string.comp_all_original, v.proton.version))
+                            .let {
+                                when {
+                                    imported -> stringResource(R.string.proton_imported_suffix, it)
+                                    untested -> stringResource(R.string.proton_versions_detail, it, stringResource(R.string.proton_versions_untested))
+                                    else -> it
+                                }
+                            }
                             .let { if (v.inUseByGame) stringResource(R.string.comp_game_running_suffix, it) else it },
                         v.proton.id == view?.proton?.id, removable = removable,
                         modifier = (if (i == 0 && !moded(l)) Modifier.focusRequester(firstRow) else Modifier).trackRow(key, rowsAt),
                         onSelect = { if (v.proton.id != view?.proton?.id) { onProton(v.proton.id); flyHome(key, PROTON_TAB) } },
                         onDelete = {
-                            if (experimental) ask(key, right, ctx.getString(R.string.proton_remove_title, v.proton.name), ctx.getString(R.string.proton_remove_body), ctx.getString(R.string.store_remove), true, v.proton.name) {
+                            if (experimental) ask(key, right, ctx.getString(R.string.proton_remove_title, name), ctx.getString(R.string.proton_remove_body), ctx.getString(R.string.store_remove), true, name) {
                                 protonActions.onRemoveExperimental(v.proton.dir.name)
                             }
-                            else if (extra != null) ask(key, right, ctx.getString(R.string.proton_remove_title, v.proton.name), ctx.getString(R.string.proton_remove_body), ctx.getString(R.string.store_remove), true, v.proton.name) {
-                                protonActions.onRemove(extra.id, v.proton.dir.name)
+                            else if (removeId != null) ask(key, right, ctx.getString(R.string.proton_remove_title, name), ctx.getString(R.string.proton_remove_body), ctx.getString(R.string.store_remove), true, name) {
+                                protonActions.onRemove(removeId, v.proton.dir.name)
                             }
                         },
                     )
@@ -601,6 +623,7 @@ fun ComponentsPage(
                     GetLine(
                         row.name,
                         when {
+                            row.update != null && row.neededFor != null -> stringResource(R.string.proton_needed_for, row.neededFor, row.update)
                             row.update != null -> stringResource(R.string.proton_update_available, row.update)
                             row.queued -> stringResource(R.string.proton_queued)
                             else -> stringResource(R.string.proton_not_installed)
@@ -609,7 +632,7 @@ fun ComponentsPage(
                         stage = if (protons.busyId == row.id) protons.stage else null,
                         enabled = idle,
                         onCancel = if (row.queued && protons.busyId == null && !protons.sessionRunning) ({ protonActions.onCancel(row.id) }) else null,
-                        action = if (row.update != null) stringResource(R.string.common_update) else null,
+                        action = if (row.update != null && row.neededFor == null) stringResource(R.string.common_update) else null,
                     ) { protonActions.onInstall(row.id) }
                 }
             }
@@ -619,7 +642,8 @@ fun ComponentsPage(
                 for ((stable, nightly) in available) {
                     val d = if (nightly != null && nightlyPicked[stable.file] == true) nightly else stable
                     GetLine(
-                        d.file.removeSuffix(".wcp"), "${d.release} · " + stringResource(R.string.common_size_mb, d.size / 1048576.0),
+                        d.file.removeSuffix(".wcp"), "${d.release} · " + stringResource(R.string.common_size_mb, d.size / 1048576.0) +
+                            (if (d.release == ComponentsManager.DD_NIGHTLY) " · " + stringResource(R.string.comp_channel_nightly_untested) else ""),
                         progress = downloads[d.file], enabled = busy == null,
                         channel = if (nightly != null) ({ ChannelToggle(d === nightly, enabled = busy == null) { nightlyPicked[stable.file] = d !== nightly } }) else null,
                     ) { onDownload(d) }
@@ -627,11 +651,36 @@ fun ComponentsPage(
             }
         }
     }
+    @OptIn(ExperimentalLayoutApi::class)
     val actions: @Composable (String) -> Unit = { l ->
-        Row(horizontalArrangement = Arrangement.spacedBy(14.dp), verticalAlignment = Alignment.CenterVertically) {
+        val items: @Composable () -> Unit = {
             when (l) {
                 PROTON_TAB -> {
                     val idle = protons.busyId == null && protons.runtimeReady && !protons.sessionRunning
+                    for (row in protons.rows) {
+                        Box(Modifier.trackRow("versions:${row.id}", rowsAt)) {
+                            // a picked build has no row in the list above while it installs: its progress shows here
+                            val stage = protons.stage?.takeIf { protons.busyId == row.id && row.installed != null && row.update == null }
+                            val label = stage?.let { if (protons.percent >= 0) "$it · ${protons.percent}%" else it }
+                            FocusText(label ?: stringResource(R.string.proton_versions_open, row.name), pal.signal) { if (label == null) versionsFor = row.id }
+                        }
+                    }
+                    Box(Modifier.trackRow("import:proton", rowsAt)) {
+                        val stage = protons.stage?.takeIf { protons.busyId == ProtonMenu.IMPORT }
+                        FocusText(stage ?: stringResource(R.string.proton_import), if (idle || stage != null) pal.signal else colors.onSurfaceVariant) {
+                            if (!idle || stage != null) return@FocusText
+                            ask("import:proton", false, ctx.getString(R.string.proton_import_title), ctx.getString(R.string.proton_import_body),
+                                ctx.getString(R.string.add_app_choose_file), false, ctx.getString(R.string.proton_import)) { protonActions.onImport() }
+                        }
+                    }
+                    Box(Modifier.trackRow("restore:proton-files", rowsAt)) {
+                        val stage = protons.busyId == ProtonMenu.RESTORE
+                        FocusText(stringResource(R.string.proton_restore_files), if (idle && !stage) pal.signal else colors.onSurfaceVariant) {
+                            if (!idle || stage) return@FocusText
+                            ask("restore:proton-files", false, ctx.getString(R.string.proton_restore_files) + "?", ctx.getString(R.string.proton_restore_body),
+                                ctx.getString(R.string.proton_restore_confirm), false, ctx.getString(R.string.proton_restore_files)) { protonActions.onRestoreFiles() }
+                        }
+                    }
                     for (row in protons.rows.filter { it.installedAll.size > 1 }) {
                         val key = "older:${row.id}"
                         val older = row.installedAll.dropLast(1)
@@ -668,12 +717,21 @@ fun ComponentsPage(
                 }
             }
         }
+        // the Proton tab has up to seven action lines (Other <tool> versions x3, Import, Remove old <tool> x3): they wrap as
+        // whole lines instead of squeezing the last one into a narrow column
+        if (l == PROTON_TAB) FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) { items() }
+        else Row(horizontalArrangement = Arrangement.spacedBy(14.dp), verticalAlignment = Alignment.CenterVertically) { items() }
     }
 
     val detail: @Composable (String, Boolean) -> Unit = { l, narrowPage ->
         androidx.compose.foundation.layout.BoxWithConstraints(Modifier.fillMaxSize()) {
         val single = narrowPage || maxWidth < 600.dp
-        if (l == GPU_TAB) GpuDriversBody(gpu, gpuActions, single, firstRow, slotFocus) { slot, at ->
+        if (l == GPU_TAB && gpu.bridge) Column(Modifier.fillMaxSize().padding(top = 12.dp)) {
+            Note(stringResource(R.string.comp_gpu_bridge_note))
+        }
+        else if (l == GPU_TAB) GpuDriversBody(gpu, gpuActions, single, firstRow, slotFocus) { slot, at ->
             driverFrom = Origin(at.translate(-pageAt), 10f * density.density); driverPage = slot
         }
         else Column(Modifier.fillMaxSize()) {
@@ -915,6 +973,16 @@ fun ComponentsPage(
             if (from == null) body() else PageFlood(from, driverLeaving) { body() }
         }
     }
+    versionsFor?.let { id ->
+        val row = protons.rows.firstOrNull { it.id == id }
+        if (row == null) LaunchedEffect(Unit) { versionsFor = null }
+        else ProtonVersionsDialog(
+            row, enabled = protons.busyId == null && protons.runtimeReady && !protons.sessionRunning,
+            onInstall = { tag -> protonActions.onInstallVersion(id, tag) },
+            onRemove = { dir -> protonActions.onRemove(id, dir) },
+            onDismiss = { versionsFor = null },
+        )
+    }
     confirm?.let { (body, action) ->
         AlertDialog(
             onDismissRequest = { confirm = null },
@@ -1138,6 +1206,28 @@ private fun EmptyLine(text: String) {
     Text(text, fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp))
 }
 
+/** pick508: what the app used instead of the player's pick for this game (Proton, DXVK, feature level), until he changes it or dismisses it. */
+@Composable
+private fun ReplacedLines(profileKey: String) {
+    val context = LocalContext.current
+    var notes by remember(profileKey) { mutableStateOf(emptyList<ReplacedNotice.Note>()) }
+    LaunchedEffect(profileKey) {
+        notes = withContext(Dispatchers.IO) {
+            runCatching { ReplacedNotice.load(context).let { ReplacedNotice.standing(it, profileKey) + ReplacedNotice.standing(it, "*") } }
+                .getOrDefault(emptyList())
+        }
+    }
+    notes.forEach { note ->
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(ReplacedNotice.text(context, note), fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            androidx.compose.material3.TextButton(onClick = {
+                notes = notes - note
+                Thread { runCatching { ReplacedNotice.dismiss(context, note.app, note.what) } }.start()
+            }) { Text(stringResource(R.string.compat_replaced_dismiss)) }
+        }
+    }
+}
+
 @Composable
 private fun GameComponentOverrides(
     game: Library.SteamGame,
@@ -1182,6 +1272,9 @@ private fun GameComponentOverrides(
             fontSize = 13.sp,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
+        ReplacedLines(game.profileKey)
+        // The bridge's own switches: not on the system PowerVR route, where the phone's driver draws without the bridge.
+        if (!systemPowerVr) BridgePerformanceGroup(rememberMenuHost(), appId = game.profileKey)
         SettingsGroup(stringResource(R.string.fex_preset_title)) {
             SettingsRow(
                 stringResource(R.string.comp_game_fex),
@@ -1597,16 +1690,28 @@ private fun ProgressBit(progress: Int) {
     }
 }
 
+internal enum class DeviceChipKind { TESTED, UNTESTED, UNSUPPORTED, BRIDGE }
+
+/** A non-Adreno GPU that MaliBridge draws for is not "unsupported": it runs through the bridge. */
+internal fun deviceChipKind(supported: Boolean, unsupported: Boolean, bridge: Boolean): DeviceChipKind = when {
+    unsupported && bridge -> DeviceChipKind.BRIDGE
+    unsupported -> DeviceChipKind.UNSUPPORTED
+    supported -> DeviceChipKind.TESTED
+    else -> DeviceChipKind.UNTESTED
+}
+
 @Composable
 private fun DeviceChip(s: GpuDriversState) {
     val colors = MaterialTheme.colorScheme
     val pal = LocalPalette.current
-    val tint = if (s.supported && !s.unsupported && !s.display.pending) pal.good else AttentionAmber
+    val kind = deviceChipKind(s.supported, s.unsupported, s.bridge)
+    val tint = if ((kind == DeviceChipKind.TESTED || kind == DeviceChipKind.BRIDGE) && !s.display.pending) pal.good else AttentionAmber
     val label = if (s.display.pending) stringResource(R.string.gpu_chip_restart, s.gpuName) else stringResource(
-        when {
-            s.unsupported -> R.string.comp_device_unsupported
-            s.supported -> R.string.comp_device_tested
-            else -> R.string.comp_device_untested
+        when (kind) {
+            DeviceChipKind.BRIDGE -> R.string.comp_device_bridge
+            DeviceChipKind.UNSUPPORTED -> R.string.comp_device_unsupported
+            DeviceChipKind.TESTED -> R.string.comp_device_tested
+            DeviceChipKind.UNTESTED -> R.string.comp_device_untested
         }, s.gpuName,
     )
     val src = remember { MutableInteractionSource() }
@@ -1663,6 +1768,8 @@ class ProtonsState(
     val percent: Int = -1,
     val runtimeReady: Boolean = true,
     val sessionRunning: Boolean = false,
+    /** Folders of Proton builds the player imported. */
+    val imported: Set<String> = emptySet(),
     val experimental: List<String> = emptyList(),
     val experimentalReleases: List<ExperimentalProtons.Release> = emptyList(),
 )
@@ -1672,6 +1779,12 @@ class ProtonsActions(
     val onCancel: (String) -> Unit = {},
     val onRemove: (String, String) -> Unit = { _, _ -> },
     val onRemoveOlder: (String) -> Unit = {},
+    /** "Restore original Proton files" (the player confirmed). */
+    val onRestoreFiles: () -> Unit = {},
+    /** The version picker: (tool id, release tag). */
+    val onInstallVersion: (String, String) -> Unit = { _, _ -> },
+    /** Import a Proton build from a file (the player confirmed). */
+    val onImport: () -> Unit = {},
     val onExperimentalFile: () -> Unit = {},
     val onExperimentalRelease: (ExperimentalProtons.Release) -> Unit = {},
     val onRemoveExperimental: (String) -> Unit = {},
@@ -1680,6 +1793,8 @@ class ProtonsActions(
 class ProtonRow(
     val id: String, val name: String, val installed: String?, val queued: Boolean,
     val installedAll: List<String> = listOfNotNull(installed), val update: String? = null,
+    /** The game [update] is offered for when it is not a newer build (a validated build a known game runs on), else null. */
+    val neededFor: String? = null,
 ) {
     val available: Boolean get() = installed == null || update != null
 }

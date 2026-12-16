@@ -210,6 +210,7 @@
     <string name="session_end_steam_download">تعذّر تنزيل عميل Steam. قد تكون شبكتك أو VPN تحظر خوادم Steam؛ تحقّق من الاتصال وحاول مرة أخرى.</string>
     <string name="session_end_steam_setup">تعذّر إعداد عميل Steam. تحقّق من الاتصال والمساحة الفارغة، ثم حاول مرة أخرى.</string>
     <string name="session_end_fex_missing">%1$s مبني لأجهزة كمبيوتر x86 ويعمل عبر FEX، الذي لم يتم تثبيته بعد. شغّل Steam مرة واحدة أثناء تسجيل الدخول ودعه يُنزّل FEX وSteam Linux Runtime، ثم شغّل هذا البرنامج مجددًا.</string>
+    <string name="session_end_re5_tool">تحتاج Resident Evil 5 إلى DroidDeck-Proton 11-11.10 لتعمل. اختره للعبة في Steam (الخصائص &gt; التوافق) أو ثبّته من قائمة Proton.</string>
     <string name="add_app_flatpak_hint">معرّف تطبيق على Flathub أو صفحته على Flathub. يُعَدّ Flatpak أولًا إن لم يكن مُعدًّا بعد.</string>
     <string name="add_app_file">الملف</string>
     <string name="add_app_no_file">لم يتم اختيار ملف</string>
@@ -1463,6 +1464,15 @@
     <string name="load_desktop_detail">جارٍ تجهيز سطح المكتب</string>
     <string name="load_opening">جارٍ الفتح</string>
     <string name="load_opening_detail">في انتظار الإطار الأول</string>
+    <string name="ff_stalled">لا توجد صورة بعد %1$d ث. %2$s إذا بقي الأمر هكذا، فألغِ ثم اضغط Send logs to MaliBridge.</string>
+    <string name="ff_gpu_call">%1$s عالق في برنامج تشغيل GPU في الجهاز (%2$s، %3$d ث).</string>
+    <string name="ff_gpu_wait">%1$s ينتظر GPU الجهاز (%2$s، %3$d ث).</string>
+    <string name="ff_gamescope">gamescope، الذي يعرض Steam على الشاشة، لا يعمل.</string>
+    <string name="ff_xwayland">لم يبدأ Xwayland، وهو الشاشة التي يرسم فيها Steam.</string>
+    <string name="ff_screen_refused">تصل إطارات Steam، لكن برنامج تشغيل GPU في الجهاز يرفض عرضها.</string>
+    <string name="ff_steam_process">لم يبدأ Steam نفسه.</string>
+    <string name="ff_steam_ui">يعمل Steam، لكن واجهته (steamwebhelper) لم تبدأ.</string>
+    <string name="ff_steam_window">يعمل Steam، لكنه لم يرسم نافذته بعد.</string>
     <string name="load_starting_steam">جارٍ تشغيل Steam</string>
     <string name="load_ended">انتهت الجلسة</string>
     <string name="load_step">الخطوة %1$d من %2$d</string>
@@ -1509,7 +1519,8 @@
     <string name="proton_queued">معلَّق من طلب سابق</string>
     <string name="proton_not_installed">غير مثبَّت</string>
     <string name="proton_update_available">يتوفّر تحديث → %1$s</string>
-    <string name="proton_remove_older">إزالة الإصدارات القديمة من %1$s</string>
+    <string name="proton_needed_for">مطلوب لـ %1$s → %2$s</string>
+    <string name="proton_remove_older">إزالة %1$s القديمة</string>
     <string name="proton_remove_older_body">سيتم حذف %1$s. يجب تحويل الألعاب المضبوطة على هذه الإصدارات إلى إصدار Proton آخر.</string>
     <string name="proton_remove_body">يجب تحويل الألعاب المضبوطة على هذا الإصدار إلى إصدار Proton آخر.</string>
     <string name="proton_install_now">التثبيت الآن</string>
@@ -2501,11 +2512,9 @@
     <string name="drivers_mali_bridge_auto">لا يغطي أي برنامج تشغيل مفتوح جهاز Mali هذا بعد: جسر Mali مُفعّل.</string>
     <string name="upd_block_non_adreno_test">هذه نسخة اختبار للأجهزة غير المزوّدة بـ Snapdragon: النسخ الرسمية هنا تعمل على Adreno فقط، لذا لا تُثبَّت فوقها. نسخ الاختبار الجديدة متاحة على github.com/The412Banner/droiddeck-nonadreno-drivers.</string>
     <string name="session_killed_for_memory">انتهت الجلسة الأخيرة لأن Android أغلق DroidDeck لتحرير الذاكرة، لا بسبب تعطّل. أغلق التطبيقات الأخرى أو قلّل إعدادات نسيج اللعبة، ثم حاول مجددًا.</string>
-    <string name="drivers_route_venus">Mali (Venus)</string>
     <string name="drivers_route_bridge">جسر Mali</string>
     <string name="drivers_mali_no_pair_auto">لا يغطي أي برنامج تشغيل مفتوح جهاز Mali هذا بعد: يُستخدم %1$s على برنامج تشغيل الهاتف نفسه.</string>
     <string name="drivers_mali_unpublished_auto">لم يُنشر %1$s بعد: يُستخدم %2$s حتى يُنشر.</string>
-    <string name="drivers_mali_old_vulkan_bridge">%1$s غير متاح، ويُبلّغ برنامج تشغيل هذا الهاتف عن Vulkan %2$s (يحتاج Venus إلى 1.2): يُستخدم جسر Mali.</string>
     <string name="drivers_mali_bridge_fallback">لم يُنشر %1$s بعد: جسر Mali مُفعّل إلى أن يُنشر.</string>
     <string name="cmgr_powervr_dxvk_queued">في قائمة الانتظار: %1$s (في انتظار برنامج تشغيل مختلف لوقت التشغيل)</string>
     <string name="cmgr_powervr_dxvk_managed">توفّر بيئة تشغيل PowerVR الخاصة بالنظام حزمة DXVK. يمكن تخزين حزم DXVK الأخرى، لكنها لا تُطبَّق مع برنامج التشغيل هذا.</string>
@@ -2751,6 +2760,9 @@
     <string name="epic_client_checking">جارٍ التحقق من آخر إصدار…</string>
     <string name="epic_client_unpacking">جارٍ فك الضغط…</string>
     <string name="epic_client_unreachable">لم يستجب خادم التنزيل</string>
+    <string name="epic_client_not_offered">لا تقدّم Epic مشغّل Linux للتنزيل حاليًا</string>
+    <string name="epic_launch_signed_out">تحتاج %1$s إلى تسجيل دخولك إلى Epic. سجّل الدخول إلى Epic Games من صفحة المتاجر ثم شغّل اللعبة مرة أخرى.</string>
+    <string name="epic_launch_no_code">تعذّر الحصول على تسجيل دخول Epic للعبة %1$s. تحقق من الاتصال بالإنترنت ثم شغّل اللعبة مرة أخرى.</string>
     <string name="epic_client_needs_fex">يحتاج مشغّل Epic Games إلى FEX الذي يقوم Steam بتنزيله. افتح المشغّل مرة أخرى بعد بدء Steam.</string>
     <string name="epic_client_download_failed">فشل التنزيل: %1$s</string>
     <string name="epic_client_unpack_failed">تعذّر فك ضغط المُشغِّل: %1$s</string>
@@ -3062,9 +3074,6 @@
     <string name="gog_achievements_enable_store">فعّل إنجازات GOG في إعدادات المتاجر</string>
     <string name="gog_achievements_unavailable">الإنجازات غير متوفرة؛ تحقّق من سجلات الجلسة</string>
     <string name="achievement_unlocked">تم فتح الإنجاز</string>
-    <string name="setup_gpu_venus_off">Mali (Venus): مُعطَّل</string>
-    <string name="setup_gpu_venus_on">Mali (Venus): مُفعَّل</string>
-    <string name="setup_gpu_venus_host_too_old">يُبلّغ برنامج التشغيل على %1$s عن Vulkan %2$s. يحتاج Mali (Venus) إلى Vulkan 1.2 أو أحدث (لا يبدأ gamescope على الإصدارات الأقدم)، لذا تتجاوز الجلسات Venus وتستخدم زوج برامج تشغيل PanVK بدلًا منه.</string>
     <string name="touch_paste">لصق</string>
     <string name="touch_left_stick">العصا اليسرى</string>
     <string name="touch_right_stick">العصا اليمنى</string>
@@ -4042,10 +4051,12 @@
     <string name="integration_wifi_denied">رُفض الوصول إلى الموقع الجغرافي · اسمح به في معلومات التطبيق</string>
     <string name="integration_brightness_hint">شريط التمرير في Steam يضبط سطوع الشاشة</string>
     <string name="integration_home_hint">زر الشاشة الرئيسية يفتح قائمة Steam أثناء الجلسة</string>
+    <string name="integration_brightness_needed">فعّل «السطوع» من الإعداد → تكامل Steam</string>
     <string name="integration_shortcuts_hint">يبقى Alt+Tab ومفتاح Win وزر الرئيسية داخل الجلسة</string>
     <string name="integration_shortcuts_maybe_restricted">غير متاح في Android؟ معلومات التطبيق → ⋮ → السماح بالإعدادات المحظورة</string>
     <string name="integration_shortcuts_restricted">محظور من Android · معلومات التطبيق → ⋮ → السماح بالإعدادات المحظورة</string>
-    <string name="integration_brightness_needed">فعّل «السطوع» من الإعداد → تكامل Steam</string>
+    <string name="integration_shortcuts_service">مفاتيح نظام DroidDeck</string>
+    <string name="integration_shortcuts_service_description">إبقاء Alt+Tab ومفتاح Win وزر الرئيسية داخل جلسة DroidDeck النشطة بدلاً من Android.</string>
     <string name="setup_gpu_bridge_off">جسر Mali: متوقف</string>
     <string name="setup_gpu_bridge_unusable">لا يمكن لـ %1$s استخدام جسر Mali (يحتاج إلى معالج رسوميات Mali من دون مسار لبرنامج تشغيل النظام)، لذا ليس لهذا المفتاح أي تأثير هنا.</string>
     <string name="setup_gpu_bridge_on">جسر Mali: يعمل</string>
@@ -4162,6 +4173,7 @@
     <string name="gog_repair_action">إصلاح الملفات</string>
     <string name="gog_refresh_action">تحديث التثبيت</string>
     <string name="gog_select_patch">اختيار</string>
+    <string name="rail_library">MaliBridge</string>
     <string name="stores_gamejolt_not_owned">ليس في مكتبة Game Jolt الخاصة بك</string>
     <string name="stores_gamejolt_no_build">لا يوجد تنزيل لنظام Windows لهذه اللعبة</string>
     <string name="stores_gamejolt_no_exe">لم يتم العثور على لعبة Windows في التنزيل</string>
@@ -4212,6 +4224,8 @@
     <string name="input_layout_import_failed">تعذّر استيراد هذا التخطيط</string>
     <string name="epic_third_party_managed">يُثبّت عبر %1$s</string>
     <string name="theme_white_red">ثلج قرمزي</string>
+    <string name="game_start_cue">لا تزال اللعبة قيد البدء. بعض الألعاب تحتاج إلى دقيقة لعرض أول صورة.</string>
+    
     <string name="theme_white_red_detail">أسطح بيضاء مع لمسات حمراء.</string>
     <string name="rail_soundtracks">الموسيقى التصويرية</string>
     <string name="rail_music">الموسيقى</string>
@@ -4311,6 +4325,18 @@
     <string name="theme_custom_warning">تحذير</string>
     <string name="hud_only_during_game">عرض HUD أثناء اللعب فقط</string>
     <string name="hud_only_during_game_hint">إخفاء HUD عند عدم اكتشاف إطارات اللعبة.</string>
+    <!-- restored from MaliBridge side (upstream #2853 removed the manual memory controls; PerformanceDialog still uses them) -->
+    <string name="perf_memory">الذاكرة</string>
+    <string name="perf_cap_auto">افتراضي برنامج التشغيل</string>
+    <string name="perf_zram_client">ضغط Steam أثناء تشغيل لعبة</string>
+    <string name="perf_zram_client_hint">بعد 20 ثانية من بدء اللعبة، يُضغط عميل Steam في zRAM لترك ذاكرة أكبر للعبة، ثم يُقرأ مجددًا عند إغلاقها. أوقف هذا الخيار إذا كانت الجلسة تُغلَق بعد بدء الألعاب بقليل. يظل حد RAM أعلاه يضغط Steam عندما تتجاوزه الجلسة.</string>
+    <string name="perf_ram_cap">حد RAM</string>
+    <string name="perf_ram_cap_hint">يُطبَّق أثناء تشغيل عميل Steam، في جلسة Steam أو من سطح المكتب. عندما تستخدم الجلسة أكثر من هذا الحد، يُضغط Steam ثم عمليات الجلسة المدعومة الأخرى في zRAM. حد مرن: لا يُغلَق شيء، لكن قد تتقطّع الألعاب أثناء استعادة الصفحات.</string>
+    <string name="perf_ram_cap_unavailable">يتطلب مساحة تبديل zRAM، وهي غير متوفرة على هذا الجهاز.</string>
+    <string name="perf_vram_cap">حد VRAM</string>
+    <string name="perf_vram_cap_hint">يُبلّغ ألعاب Direct3D من 9 إلى 12 بميزانية ذاكرة الفيديو هذه لتشجيع تقليل استخدامها. قد تتجاوزها الألعاب؛ لا يضيف هذا ترحيل ذاكرة GPU ولا يضمن منع الانهيار بسبب نفاد الذاكرة. يسري في الجلسة التالية.</string>
+    <string name="perf_gpuclock_hint">لـ Adreno فقط. تقطّع أقل، مع استهلاك أكبر للبطارية والحرارة.</string>
+    <string name="drawer_second_screen_mode">الوضع</string>
     <string name="steam_store_close_steam">أغلق Steam أولاً</string>
     <string name="steam_store_session_wait">أوقف تنزيل Steam مؤقتًا أولاً</string>
     <string name="steam_store_linux_build">تثبّت هذه اللعبة إصدار Linux الخاص بها. ثبّتها من Steam.</string>

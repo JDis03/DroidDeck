@@ -20,6 +20,7 @@ const fire = async () => {
   const pending = [...timers.values()]; timers = new Map();
   for (const callback of pending) await callback();
 };
+globalThis.localStorage = { m: {}, getItem(k) { return k in this.m ? this.m[k] : null; }, setItem(k, v) { this.m[k] = String(v); } };
 let rates = [36, 48, 72, 144];
 const notify = [];
 const service = {
@@ -96,6 +97,36 @@ const change = async next => { rates = next; notify.forEach(callback => callback
   window.__droiddeckFrameLimit.schedule();
   await fire();
   assert.deepStrictEqual(writes, [144, 120, 144, 144, 144], 'a rejected write is caught and tried again');
+  // A player's 60 at 120 Hz; the app goes picture-in-picture (the screen paced at 30: gamescope offers only 30)
+  // and comes back: the player's 60 must come back, also when Steam restarts while it was 30 (a G720 tablet, 11-30).
+  delete window.__droiddeckFrameLimit;
+  notify.length = 0; timers = new Map(); // a reinstall follows a page reload: the old instance is gone
+  localStorage.m = {};
+  settingsStore.clientSettings.gamescope_app_target_framerate = 60;
+  await change([30, 40, 60, 120]);
+  assert.strictEqual(eval(script), 'installed');
+  const before = writes.length;
+  await fire();
+  assert.deepStrictEqual(writes.slice(before), [], "the player's 60 is offered: nothing written");
+  await change([30]);
+  await fire();
+  assert.deepStrictEqual(writes.slice(before), [30], 'only 30 offered while in picture-in-picture');
+  await change([30, 40, 60, 120]);
+  await fire();
+  assert.deepStrictEqual(writes.slice(before), [30, 60], "the player's 60 comes back once it is offered again");
+  assert.ok(window.__droiddeckFrameLimit.log.length === 2 && /30 -> 60/.test(window.__droiddeckFrameLimit.log[1]), 'each write is logged');
+  await change([30]);
+  await fire();
+  delete window.__droiddeckFrameLimit;
+  notify.length = 0; timers = new Map();
+  await change([30, 40, 60, 120]);
+  assert.strictEqual(eval(script), 'installed');
+  await fire();
+  assert.deepStrictEqual(writes.slice(before), [30, 60, 30, 60], "a restart while it was ours (30) still puts the player's 60 back");
+  settingsStore.clientSettings.gamescope_app_target_framerate = 40;
+  window.__droiddeckFrameLimit.schedule();
+  await fire();
+  assert.deepStrictEqual(writes.slice(before), [30, 60, 30, 60], "the player's own new choice (40) is kept");
   delete window.__droiddeckFrameLimit;
   webpackChunksteamui.push = ([, , callback]) => callback(webpack({ 1: modules[1], 2: modules[2] }));
   assert.strictEqual(eval(script), 'unavailable');
@@ -116,7 +147,7 @@ class FrameLimitSyncTest(unittest.TestCase):
     def test_install_is_retried_until_steam_is_ready_and_reported_once_per_state(self):
         helper = LIVE["Helper"]("/steam", 0)
         page = mock.Mock()
-        page.evaluate.side_effect = ["unavailable", "unavailable", "installed"]
+        page.evaluate.side_effect = ["unavailable", "unavailable", "installed", ["60 -> 30 (x)"]]
         helper.page = page
         said = []
         clock = [100.0]
@@ -130,8 +161,10 @@ class FrameLimitSyncTest(unittest.TestCase):
             helper.sync_frame_limit()
             clock[0] += 10
             helper.sync_frame_limit()
-        self.assertEqual(page.evaluate.call_count, 3)
-        self.assertEqual(said, ["frame limit sync: unavailable", "frame limit sync: installed"])
+        installs = [call for call in page.evaluate.call_args_list if call.args[0] == LIVE["FRAME_LIMIT_JS"]]
+        self.assertEqual(len(installs), 3)
+        self.assertEqual(said, ["frame limit sync: unavailable", "frame limit sync: installed",
+                                "frame limit sync: Steam's frame limit 60 -> 30 (x)"])
 
 
 if __name__ == "__main__":

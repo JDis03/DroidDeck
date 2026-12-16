@@ -162,9 +162,20 @@ object ComponentUpdates {
     fun keep(current: String, previous: String, selected: Set<String>): Set<String> =
         (setOf(current, previous) + selected) - ORIGINAL
 
+    /** A choice Auto leaves alone. A build picked by hand always (12-01: a hand pick of the then-newest DD-3.2 nightly was
+     *  taken for Auto's own and moved to 3.2+11); an unmarked one (picked before 12-01) as before. */
     fun manual(choice: ComponentsManager.Choice?, applied: String?, auto: Set<String>, current: String? = null): Boolean =
-        choice != null && !choice.auto && !choice.file.startsWith("original ") && choice.file != current &&
-            (if (applied.isNullOrEmpty()) choice.file !in auto else choice.file != applied)
+        choice != null && !choice.auto && !choice.file.startsWith("original ") && (choice.hand || (choice.file != current &&
+            (if (applied.isNullOrEmpty()) choice.file !in auto else choice.file != applied)))
+
+    /** 12-01: lines look for newer nightlies only at an APP UPDATE ([app] = versionCode + install time) or when the player
+     *  asks ([force]); each new DD nightly made DXVK throw away every game's shader cache. No record yet ([checkedForApp] null:
+     *  the first run of this rule) = not due: the update that brings the rule keeps what the player has. */
+    fun checkDue(force: Boolean, checkedForApp: String?, app: String): Boolean =
+        force || (checkedForApp != null && checkedForApp != app)
+
+    /** The mode a component starts in (12-01): MANUAL on a new install; a player who had the app keeps what their picks say. */
+    fun initialMode(freshInstall: Boolean, manualPick: Boolean): String = if (freshInstall || manualPick) MANUAL else AUTO
 
     fun stale(line: Line?, owned: Set<String>, stored: List<String>, keep: Set<String>, current: String, bad: Set<String> = emptySet()): List<String> {
         val ranked = line?.takeIf { belongs(current, it) }

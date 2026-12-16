@@ -80,8 +80,14 @@ class AgentBridgeProvider : ContentProvider() {
         "xodus" -> AgentStores.xodus(context, request)
         "cloud" -> AgentStores.cloud(context, request)
         "focus" -> guest(context, JSONObject().put("kind", "focus"), 15_000)
-        "quit" -> guest(context, JSONObject().put("kind", "quit").put("appId", request.opt("appId"))
-            .put("timeout", request.optDouble("timeout", 15.0)), timeoutMs(request, 15.0, 30_000))
+        "quit" -> {
+            // The game's own close first (it saves its settings on its own exit), then the client's TerminateApp.
+            val closeWait = request.optDouble("closeWait", com.droiddeck.launcher.session.SessionService.gameCloseWaitSeconds(context).toDouble())
+            if (!closeWait.isFinite() || closeWait < 0 || closeWait > 120) throw AgentException("INVALID_REQUEST", "closeWait must be 0 to 120 seconds")
+            guest(context, JSONObject().put("kind", "quit").put("appId", request.opt("appId"))
+                .put("timeout", request.optDouble("timeout", 15.0)).put("closeWait", closeWait),
+                timeoutMs(request, 15.0, 30_000) + (closeWait * 1000).toLong())
+        }
         "input" -> AgentInput.handle(request)
         "ui" -> AgentUi.handle(request)
         "guest" -> {
@@ -306,7 +312,7 @@ class AgentBridgeProvider : ContentProvider() {
 
     private fun stop(context: Context): JSONObject {
         if (SessionState.running) {
-            SessionService.stop(context)
+            SessionService.stop(context, "the agent's stop command")
             return JSONObject().put("ok", true).put("command", "stop")
         }
         if (SessionState.phase == SessionPhase.STOPPING) {

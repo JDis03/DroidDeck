@@ -411,6 +411,59 @@ def list_line(name, current, item, separator, add, at_end=True):
     return reg_value_line(name, "expand_sz" if expand else "sz", separator.join(items))
 
 
+# Microsoft's Visual C++ 2015-2022 installer marks itself under VC\Runtimes\<arch>; games and their launchers check these keys
+# before they start (Final Fantasy Resonance, Mali-G1-Ultra, 11-24: "Microsoft Visual C++ 2015-2022 Redistributable (arm64)"
+# required, with the DLL components on). A component that places vcruntime140.dll writes them like droiddeck-seed-redists
+# vcrt(): both registry views, the version of the DLLs it placed. On ARM64 Proton Wine reports an ARM64 machine, so the arm64
+# runtime is marked too: x64 programs run on the x64 DLLs placed here, ARM64 ones on Wine's own builtin runtime.
+VC_RUNTIMES = "Software\\%sMicrosoft\\VisualStudio\\14.0\\VC\\Runtimes\\%s"
+VC_RUNTIME_DLL = "vcruntime140.dll"
+VCRT_FALLBACK = (14, 51, 36247, 0)  # droiddeck-seed-redists VCRT_MAJOR/MINOR/BUILD, for a DLL without a version resource
+
+
+def file_version(path):
+    try:
+        with open(path, "rb") as source:
+            data = source.read(16 << 20)
+    except OSError:
+        return None
+    at = data.find(b"\xbd\x04\xef\xfe")
+    if at < 0 or at + 16 > len(data):
+        return None
+    high, low = int.from_bytes(data[at + 8:at + 12], "little"), int.from_bytes(data[at + 12:at + 16], "little")
+    return high >> 16, high & 0xFFFF, low >> 16, low & 0xFFFF
+
+
+def version_of(line):
+    text = reg_string(line) if line is not None else None
+    parts = re.findall(r"\d+", text or "")
+    return tuple(int(part) for part in parts[:4]) if parts else None
+
+
+def runtime_values(dlls, arm64):
+    """dlls: {"system32"|"syswow64": (cid, source path)} of the placed vcruntime140.dll copies."""
+    arches = []
+    if "system32" in dlls:
+        arches.append(("x64", dlls["system32"]))
+        if arm64:
+            arches.append(("arm64", dlls["system32"]))
+    if "syswow64" in dlls:
+        arches.append(("x86", dlls["syswow64"]))
+    values = []
+    for arch, (cid, src) in arches:
+        version = file_version(src) or VCRT_FALLBACK
+        if version[0] != 14:
+            version = VCRT_FALLBACK
+        for view in ("", "Wow6432Node\\"):
+            key = VC_RUNTIMES % (view, arch)
+            guard = {"keep_newer": list(version)}
+            for name, kind, data in (("Installed", "dword", 1), ("Major", "dword", version[0]), ("Minor", "dword", version[1]),
+                                     ("Bld", "dword", version[2]), ("Rbld", "dword", version[3]),
+                                     ("Version", "sz", "v%d.%d.%d.%02d" % version)):
+                values.append((cid, dict(guard, hive="HKLM", key=key, name=name, type=kind, data=data)))
+    return values
+
+
 def apply_registry(pfx, values, state, held=()):
     files = {}
     for hive, name in HIVES.items():
@@ -428,6 +481,13 @@ def apply_registry(pfx, values, state, held=()):
             continue
         name = value.get("name") or ""
         ident = "%s\t%s\t%s" % (value["hive"], value["key"].lower(), name.lower())
+        if "keep_newer" in value:
+            # never lower a runtime the prefix already marks newer (the player's own install, Proton's, seed-redists')
+            mark = "%s\t%s\tversion" % (value["hive"], value["key"].lower())
+            there = version_of(reg.get(value["key"], "Version"))
+            ours = (old.get(mark) or {}).get("cid") == cid if isinstance(old.get(mark), dict) else False
+            if there is not None and there > tuple(value["keep_newer"]) and not ours and mark not in keep:
+                continue
         current = reg.get(value["key"], name)
         record = keep.get(ident) or (old.get(ident) if isinstance(old.get(ident), dict) else None) or {"prev": current}
         if value["type"] in ("append", "prepend"):
@@ -542,11 +602,13 @@ def apply(compat_path, app_id, selection=SELECTION, store=STORE, pending=PENDING
         return [], []
     notes, overrides, keep = ([waited] if waited else []), [], {}
     copied = 0
+    placed_by = {}
     installed = []
     values = []
     held = set()
     skipped = set()
     placed_stems = set()
+    runtime_dlls = {}
     machines = PE["proton_pe_machines"](proton, env) if proton else None
     dist = Path(proton).parent / "files/lib/wine" if proton else None
     saved_overrides = state.get("overrides") if isinstance(state.get("overrides"), dict) else {}
@@ -597,8 +659,13 @@ def apply(compat_path, app_id, selection=SELECTION, store=STORE, pending=PENDING
                 placed_stems.add(Path(rel).stem.lower())
             if changed:
                 copied += 1
+                placed_by[cid] = placed_by.get(cid, 0) + 1
             if not foreign:
                 keep[rel] = cid
+                parts = Path(rel).parts
+                if len(parts) == 4 and parts[3].lower() == VC_RUNTIME_DLL and parts[2] in ARCH_DIRS:
+                    runtime_dlls.setdefault(parts[2], (cid, src))
+    values += runtime_values(runtime_dlls, bool(machines) and machines.get("system32", ("",))[0] == "aarch64-windows")
     removed = restored = 0
     for rel, cid in state["files"].items():
         if rel in keep:
@@ -645,7 +712,11 @@ def apply(compat_path, app_id, selection=SELECTION, store=STORE, pending=PENDING
     overrides, fallback = reachable_overrides(pfx, overrides)
     notes += fallback
     if copied or removed or restored or written:
-        note = "components %s: %d file(s) placed, %d removed" % (",".join(ids) or "none", copied, removed)
+        # Named: the components whose files were placed this time; the rest already were in place.
+        named = [cid for cid in installed if cid in placed_by] if copied else ids
+        note = "components %s: %d file(s) placed, %d removed" % (",".join(named) or "none", copied, removed)
+        rest = [cid for cid in installed if cid not in placed_by] if copied else []
+        note += " (already in place: %s)" % ",".join(rest) if rest else ""
         note += ", %d put back as they were" % restored if restored else ""
         notes.append(note + (", %d registry value(s) written" % written if written else ""))
     return overrides, notes
@@ -678,7 +749,13 @@ def overrides_value(names):
         name = name.strip().lower()
         if name and re.fullmatch(r"[a-z0-9._-]+", name) and re.fullmatch(r"[nb,]*", mode):
             modes.pop(name, None)
-            modes[name] = mode if "=" in entry else "n,b"
+            mode = mode if "=" in entry else "n,b"
+            # dotnet40 asks for a native mscoree.dll that its install does not always leave in the prefix;
+            # native-only then hides Wine's own loader and every .NET game fails (Terraria 1.4.5.8).
+            # Native first still uses the installed one when it is there.
+            if name == "mscoree" and mode == "n":
+                mode = "n,b"
+            modes[name] = mode
     return ";".join("%s=%s" % item for item in modes.items())
 
 

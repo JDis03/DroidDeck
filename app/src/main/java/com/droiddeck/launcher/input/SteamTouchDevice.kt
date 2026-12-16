@@ -63,6 +63,7 @@ class SteamTouchDevice private constructor(private val buffer: ByteBuffer) {
         buffer.putLong(OFF_REPORT_SEQ, ++reportSeq)
         for (i in 0 until REPORT_BYTES) buffer.put(OFF_REPORT + i, report[i])
         buffer.putLong(OFF_REPORT_SEQ, ++reportSeq)
+        FakeInputWriter.nativeWake(buffer, OFF_REPORT_SEQ, false)
     }
 
     var plugged: Boolean

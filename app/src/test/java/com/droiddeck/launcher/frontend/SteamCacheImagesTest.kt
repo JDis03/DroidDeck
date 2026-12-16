@@ -13,13 +13,15 @@ class SteamCacheImagesTest {
     private fun image(path: String, bytes: ByteArray = byteArrayOf(1)): File =
         File(tmp.root, path).apply { parentFile!!.mkdirs(); writeBytes(bytes) }
 
+    /* Counts the listings SteamCacheImages makes and hands the entries back in reverse name order (the product lists through
+     * GuestFiles/java.nio since ledger 526, so the count goes through its lister, not an overridden File.listFiles). */
     private class CountingDirectory(directory: File) : File(directory.path) {
         var listings = 0
             private set
 
-        override fun listFiles(): Array<File>? {
+        val lister: (File) -> Array<File>? = { dir ->
             listings++
-            return super.listFiles()?.sortedByDescending { it.name }?.toTypedArray()
+            dir.listFiles()?.sortedByDescending { it.name }?.toTypedArray()
         }
     }
 
@@ -29,7 +31,7 @@ class SteamCacheImagesTest {
         val logo = image("620/a/logo.png")
         val icon = image("620/${"a".repeat(40)}.png")
         val directory = CountingDirectory(File(tmp.root, "620"))
-        val images = Library.SteamCacheImages(directory)
+        val images = Library.SteamCacheImages(directory, directory.lister)
 
         assertEquals(cover, images.find(listOf("library_capsule.jpg", "library_600x900.jpg")))
         assertEquals(hero, images.find(listOf("library_hero.jpg")))
@@ -59,7 +61,7 @@ class SteamCacheImagesTest {
         val first = image("620/a/logo.png")
         val directory = CountingDirectory(File(tmp.root, "620"))
 
-        assertEquals(first, Library.SteamCacheImages(directory).find(Library.STEAM_LOGOS))
+        assertEquals(first, Library.SteamCacheImages(directory, directory.lister).find(Library.STEAM_LOGOS))
         assertEquals(1, directory.listings)
     }
 
@@ -85,7 +87,7 @@ class SteamCacheImagesTest {
         File(tmp.root, "620/${"z".repeat(40)}.png").mkdirs()
         image("620/${"g".repeat(40)}.png")
         val directory = CountingDirectory(File(tmp.root, "620"))
-        val images = Library.SteamCacheImages(directory)
+        val images = Library.SteamCacheImages(directory, directory.lister)
 
         assertEquals(first, images.icon())
         assertEquals(1, directory.listings)
@@ -101,7 +103,7 @@ class SteamCacheImagesTest {
 
     @Test fun missingDirectoriesAreListedOnlyOnce() {
         val directory = CountingDirectory(File(tmp.root, "missing"))
-        val images = Library.SteamCacheImages(directory)
+        val images = Library.SteamCacheImages(directory, directory.lister)
 
         assertNull(images.find(Library.STEAM_LOGOS))
         assertNull(images.icon())

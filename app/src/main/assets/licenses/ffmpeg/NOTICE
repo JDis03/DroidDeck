@@ -1,0 +1,30 @@
+NOTICE: FFmpeg libraries shipped with MaliBridge
+
+MaliBridge includes unmodified builds of the FFmpeg libraries libavcodec, libavformat,
+libavfilter, libavutil and libswresample (FFmpeg 7.1.1, tag n7.1.1,
+https://github.com/FFmpeg/FFmpeg/tree/n7.1.1). FFmpeg is Copyright (c) the FFmpeg developers
+and is licensed under the GNU Lesser General Public License, version 2.1 or later. They are
+built without --enable-gpl and without --enable-nonfree, with only zlib as an external library.
+
+They are used only to let Wine's GStreamer path decode Windows Media Video 9 / VC-1 and
+Windows Media Audio (needed by some games' movies). You can replace them with your own build of
+the same sonames (libavcodec.so.61, libavformat.so.61, libavfilter.so.10, libavutil.so.59,
+libswresample.so.5): put it first in LD_LIBRARY_PATH.
+
+Source and build: the FFmpeg source is the tag above, unmodified. Configure line and build
+recipe: see the configure line below (ledger row 509); we will give the build script to anyone who asks.
+FFmpeg license text: https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html
+
+Where they go: at a game's start, MaliBridge copies these five libraries into a proton-cachyos 10 tool folder
+(files/lib/aarch64-linux-gnu), keeps that tool's own files next to them as <name>.mb-orig, and the app's
+"Restore original Proton files" button puts them back.
+
+Configure line (FFmpeg n7.1.1, clang, aarch64, NEON on):
+  ../src/configure --cc=clang --enable-shared --disable-static --disable-everything --disable-programs --disable-doc
+  --disable-debug --disable-avdevice --disable-swscale --enable-swresample --disable-network --disable-autodetect
+  --enable-zlib --enable-pic --enable-avcodec --enable-avformat --enable-avfilter --enable-avutil
+  --enable-decoder=wmv1,wmv2,wmv3,wmv3image,vc1,vc1image,wmav1,wmav2,wmapro,wmalossless,wmavoice,msmpeg4v1,msmpeg4v2,msmpeg4v3,mpeg4,mpeg1video,mpeg2video,h264,hevc,vp8,vp9,av1,theora,vorbis,opus,flac,aac,aac_latm,ac3,eac3,mp1,mp2,mp3,pcm_s16le,pcm_s16be,pcm_u8
+  --enable-parser=h264,hevc,mpeg4video,mpegvideo,vc1,vp8,vp9,av1,aac,aac_latm,ac3,mpegaudio,opus,vorbis,flac
+  --enable-demuxer=asf,mov,matroska,avi,mpegts,mpegps,mp3,aac,flac,ogg,wav,h264,hevc,ac3,eac3,mpegvideo
+  --enable-protocol=file
+  --enable-filter=buffer,buffersink,abuffer,abuffersink,yadif,null,anull,format,aformat

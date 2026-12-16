@@ -111,6 +111,8 @@ class EffectsSourceResolutionTest(unittest.TestCase):
 
 
 TYPES = r'''
+#define _POSIX_C_SOURCE 200809L
+#include <time.h>
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -155,6 +157,7 @@ typedef struct {
     unsigned waitSemaphoreCount, swapchainCount;
     const int *pWaitSemaphores, *pSwapchains;
     const unsigned *pImageIndices;
+    const void *pNext;
 } VkPresentInfoKHR;
 #define SCENE_FMT 100
 #define HDR_FMT 101
@@ -179,6 +182,12 @@ typedef struct AHardwareBuffer AHardwareBuffer;
 
 
 STUBS = r'''
+/* MaliBridge merge: render_impl also runs our first-frames content check. */
+static int cs_want(void) { return 0; }
+static const struct vkp_image *cs_record(VkCommandBuffer cmd, const struct vkp_draw *draws, int n) { (void)cmd; (void)draws; (void)n; return 0; }
+static void cs_read(const struct vkp_image *src, int first_check, int black_check, uint64_t now_ms) { (void)src; (void)first_check; (void)black_check; (void)now_ms; }
+static void bw_present(void) {}
+static int bw_want(uint64_t now_ms) { (void)now_ms; return 0; }
 static void stage_linear_dmabufs(VkCommandBuffer cmd, const struct vkp_draw *draws, int count) { (void)cmd; (void)draws; (void)count; }
 static int vkp_linear_dmabuf_foreign_image(int dmabuf, int staged) { return dmabuf && !staged; }
 static void quarantine_pending_work(VkResult result, const char *where) { (void)result; (void)where; }

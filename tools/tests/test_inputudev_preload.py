@@ -193,6 +193,8 @@ void *udev_device_new_from_devnum(void *udev, char type, unsigned long devnum) {
   (void)udev; (void)type; (void)devnum;
   return NULL;
 }
+/* The real libudev reads its own struct here; handed one of the preload's pads it would read garbage. */
+const char *udev_device_get_driver(void *device) { (void)device; return "real-read-a-pad"; }
 """
 
 DEVICE_FUNCTIONS = (
@@ -245,6 +247,7 @@ static void *(*unref)(void *);
 static void *(*get_parent)(void *);
 static void *(*get_udev)(void *);
 static const char *(*syspath)(void *);
+static const char *(*get_driver)(void *);
 static const char *(*sysname)(void *);
 static const char *(*sysnum)(void *);
 static const char *(*devnode)(void *);
@@ -539,6 +542,7 @@ int main(int argc, char **argv) {
   get_parent = sym("udev_device_get_parent");
   get_udev = sym("udev_device_get_udev");
   syspath = sym("udev_device_get_syspath");
+  get_driver = sym("udev_device_get_driver");
   sysname = sym("udev_device_get_sysname");
   sysnum = sym("udev_device_get_sysnum");
   devnode = sym("udev_device_get_devnode");
@@ -555,7 +559,12 @@ int main(int argc, char **argv) {
   name = sym("udev_list_entry_get_name");
   value = sym("udev_list_entry_get_value");
   sysattr = sym("udev_device_get_sysattr_value");
-  if (strcmp(argv[1], "probe") == 0) run_probe();
+  if (strcmp(argv[1], "driver") == 0) {
+    int udev;
+    void *device = new_device(&udev, PAD);
+    const char *driver = device != NULL && get_driver != NULL ? get_driver(device) : "unresolved";
+    printf("pad %d driver %s\n", device != NULL, driver != NULL ? driver : "none");
+  } else if (strcmp(argv[1], "probe") == 0) run_probe();
   else if (strcmp(argv[1], "identity") == 0) run_identity();
   else if (strcmp(argv[1], "every") == 0) run_every(argc - 3, argv + 3);
   else if (strcmp(argv[1], "stable") == 0) run_stable();
@@ -671,6 +680,11 @@ class InputUdevPreloadTest(unittest.TestCase):
 
     def test_no_device_call_on_a_pad_reaches_the_real_libudev(self):
         self.assertEqual(self.run_program("every", args=DEVICE_FUNCTIONS), ["pad 1 real calls 0"])
+
+    def test_sdl3s_driver_lookup_on_a_pad_never_reaches_the_real_libudev(self):
+        # SDL3 resolves udev_device_get_driver with the rest of libudev (DroidDeck #2915: games on SDL3 left at start);
+        # on one of our pads the real one would read our handle as its own struct.
+        self.assertEqual(self.run_program("driver"), ["pad 1 driver none"])
 
     def test_a_handle_keeps_its_strings_after_the_pad_goes_away(self):
         self.assertEqual(self.run_program("stable", pads=self.pad_dir("stable", "event0")), [

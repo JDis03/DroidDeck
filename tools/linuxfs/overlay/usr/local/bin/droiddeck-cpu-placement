@@ -1,0 +1,1448 @@
+#!/usr/bin/python3
+"""Which cores a game gets and which ones Steam's own processes get, from the phone's CPU topology.
+
+On a phone whose fast cores are held well under their top clock by heat (a player's Dimensity 8300:
+A715s at 2.0-2.1 of 3.2-3.35 GHz for whole sessions), more speed has to come from spending fewer
+cycles where the game runs. Two things took them: Windows saw all eight cores, so a game's job system
+(RE Engine) gave half its workers to the A510s and waited on them, and Steam, its web helper, gamescope
+and Xwayland ran on the same cores as the game. So, on a chip that has a cluster of small in-order
+cores (A55, A510, A520):
+
+  - the game gets the other cores (droiddeck-game-env asks `game_cores`), so Windows sees those only;
+  - while a game has focus, the Steam client, steamwebhelper, gamescope, Xwayland and PipeWire run on
+    the small cores (`hold`); once Steam's UI has focus again every thread gets its own mask back, so
+    the Steam UI is as fast as before (a fixed client pin made it slow: c7bcd8278).
+
+Small cores are told apart by capacity per MHz, not by clock: the A720s of a Dimensity 9300 top out at
+2.0 GHz, below the A510s of a Dimensity 8300 (2.2), and are still out-of-order cores worth giving a
+game. The kernel's cpu_capacity is the core's speed at its top clock (1024 = the fastest core), so
+capacity / top clock is its speed per MHz: in-order cores sit at 0.3-0.57 of the fastest core's
+(vendor trees differ), A720/A725-class cores at 0.75 and more (Dimensity 9400: 502 at 2.4 GHz
+against 1024 at 3.73). A core under SMALL_PER_MHZ is small. No capacity, or the same capacity
+everywhere: no small cluster, nothing changes.
+
+On every chip, small cores or not, Steam's web helper also yields to the game while it has focus
+(`WebHelperPriority`): Chromium raises its own display threads (nice -8 where allowed, and Android
+gives apps RLIMIT_NICE 40), so the Steam UI's browser outranked the game's threads whenever the CPU was
+short. Its threads go to nice 11 (DD_WEBHELPER_NICE, 0/off: never) and get their own value back with
+Steam's UI, and also while Steam's overlay (guide button / Shift+Tab menu, quick-access menu, toasts)
+or its on-screen keyboard shows over the game: those are web helper pages too, drawn by gamescope while
+focus stays on the game (the agent's focus.json "steamOverlay" and keyboard.json "steamKeyboard"). Only
+the web helper: gamescope and Xwayland show the game's frames, PipeWire plays its
+sound and the Steam client runs Steam Input, so lowering them could cost frames, sound or input lag. A
+thread is only lowered when RLIMIT_NICE lets its own priority come back afterwards.
+
+The player's choice wins: the app sends DD_AUTO_CORES=0 when Game cores or Override Steam's core choice
+were set, droiddeck-env can set it too; per-game cores (DROIDDECK_GAME_CORES) and a game's own
+WINE_CPU_TOPOLOGY keep the game out of it. DD_AUTO_CORES=game or =stack keeps one half only.
+
+CPU boost (DD_CPU_BOOST=1; off by default, and unset/0 runs none of it): on a Galaxy Tab S10+ a CPU-limited
+game's threads moved by hand (its busiest thread alone on cpu7, every other one on cpus 4-6) took Sekiro from
+20 to 28-31 fps and Bright Memory from 21.7 to 29, while GPU-bound Stray lost 4%. The game's job workers are
+small (8-14% busy), so the scheduler keeps them on the slow cluster at low clock, and the main thread waits
+for each small job there ~80 times a frame. So `hold` also runs a trial controller (Booster): it reads the
+bridge server's 10-s `perf:` lines (fps, verdict, gpu_busy, thermal, cap, the presenting pid) from the
+session's vkbridge-server.log (DD_DEBUG_DIR, guest-visible), and, for the presenting pid of the focused app
+only, applies the placement, measures two windows after one to settle, and keeps it only when fps rose by
+12% or more; else it puts every mask back and waits 10 min (doubling to 40) before trying that game again.
+Steam's stack and wineserver stay where they are (on slow cores they cost the whole gain); Android thermal status severe, a capped cluster that lost the gain, helpers waiting
+for a core, a lasting fps drop that an unboosted window confirms, or focus loss end it, and a one-window
+unboosted probe checks it on a scene change and every 5 min. gpu_busy is never a state input (Bright Memory
+runs at 91-98% boosted and gains 35%), only a pre-filter for games that never gain. Off where the player or
+the game chose cores, and on layouts without four fast cores short of all (2+6, 8 Elite); nice never changes.
+
+Usage: droiddeck-cpu-placement little|game|slow  prints a core list (empty: none)
+       droiddeck-cpu-placement hold <agent focus.json>  holds the Steam processes while a game has focus"""
+import collections
+import ctypes
+import json
+import os
+import re
+import resource
+import select
+import signal
+import struct
+import sys
+import time
+from pathlib import Path
+
+CPU_ROOT = "/sys/devices/system/cpu"
+SMALL_PER_MHZ = 0.6
+MIN_GAME_CORES = 4
+STEAM_CLIENT = 769
+WEBHELPER_NICE = 11  # not a value Chromium sets (0, 10 background, -8 display): a thread found at it was ours
+POLL = 2.0  # only where inotify is not there (or the agent's folder is not yet)
+RESCAN = 10.0
+
+
+def log(message):
+    print("droiddeck-cpu-placement: " + message, flush=True)
+
+
+def fmt(cores):
+    """A core list in taskset's form: "0-3,7"."""
+    parts = []
+    for core in sorted(cores):
+        if parts and parts[-1][1] == core - 1:
+            parts[-1][1] = core
+        else:
+            parts.append([core, core])
+    return ",".join(str(a) if a == b else "%d-%d" % (a, b) for a, b in parts)
+
+
+def read_int(path):
+    try:
+        with open(path) as stream:
+            return int(stream.read().strip())
+    except (OSError, ValueError):
+        return None
+
+
+def online(root=CPU_ROOT):
+    """The online cores, from <root>/online (else every cpuN directory with a cpufreq top clock)."""
+    try:
+        with open(os.path.join(root, "online")) as stream:
+            text = stream.read().strip()
+        cores = set()
+        for part in text.split(","):
+            first, _, last = part.partition("-")
+            cores.update(range(int(first), int(last or first) + 1))
+        if cores:
+            return cores
+    except (OSError, ValueError):
+        pass
+    found = set()
+    try:
+        for name in os.listdir(root):
+            if name.startswith("cpu") and name[3:].isdigit():
+                found.add(int(name[3:]))
+    except OSError:
+        pass
+    return found
+
+
+class Topology:
+    """Every core's top clock (kHz) and capacity (None when the kernel gives none)."""
+
+    def __init__(self, root=CPU_ROOT, cores=None):
+        cores = sorted(cores if cores is not None else online(root))
+        self.freq = {c: read_int("%s/cpu%d/cpufreq/cpuinfo_max_freq" % (root, c)) for c in cores}
+        self.capacity = {c: read_int("%s/cpu%d/cpu_capacity" % (root, c)) for c in cores}
+        self.cores = [c for c in cores if self.freq[c]]
+
+    def clusters(self):
+        """Groups of cores with the same top clock and capacity, slowest first."""
+        groups = {}
+        for c in self.cores:
+            groups.setdefault((self.capacity[c] or 0, self.freq[c]), set()).add(c)
+        return [groups[key] for key in sorted(groups)]
+
+    def little(self):
+        """The small in-order cores, or an empty set: needs every core's capacity, two kinds of core and
+        at least two cores that are not small."""
+        if len(self.cores) < 3 or any(not self.capacity[c] for c in self.cores):
+            return set()
+        per_mhz = {c: self.capacity[c] / self.freq[c] for c in self.cores}
+        fastest = max(self.cores, key=lambda c: (self.capacity[c], self.freq[c]))
+        small = {c for c in self.cores if per_mhz[c] < SMALL_PER_MHZ * per_mhz[fastest]}
+        return small if len(self.cores) - len(small) >= 2 else set()
+
+    def game(self):
+        """The game's cores: every core but the small ones, when that leaves MIN_GAME_CORES; else none
+        (a 2+6 chip would put the whole game on two cores)."""
+        small = self.little()
+        rest = set(self.cores) - small
+        return rest if small and len(rest) >= MIN_GAME_CORES else set()
+
+    def slow(self):
+        """Where background work goes: the small cores, else the slowest cluster when there are two or
+        more kinds of core; empty on a chip with one kind."""
+        small = self.little()
+        if small:
+            return small
+        clusters = self.clusters()
+        return clusters[0] if len(clusters) > 1 else set()
+
+
+def mode(env=os.environ):
+    """'game', 'stack', both or neither, from DD_AUTO_CORES (1 = both, the default)."""
+    value = env.get("DD_AUTO_CORES", "1").strip().lower()
+    return {"0": set(), "off": set(), "game": {"game"}, "stack": {"stack"}}.get(value, {"game", "stack"})
+
+
+# Steam's own processes and what shows the game; the FEX-run ones by FEX's first argument.
+def program(proc, pid):
+    try:
+        with open(proc / str(pid) / "cmdline", "rb") as stream:
+            args = stream.read(8192).split(b"\0")
+    except OSError:
+        return None
+    first = args[0].decode("utf-8", "replace")
+    if first.rsplit("/", 1)[-1] in ("FEX", "FEXInterpreter") and len(args) > 1:
+        first = args[1].decode("utf-8", "replace")
+    return first
+
+
+def in_stack(name):
+    if not name:
+        return False
+    base = name.rsplit("/", 1)[-1]
+    if base in ("steamwebhelper", "gamescope", "Xwayland", "pipewire", "pipewire-pulse", "wireplumber"):
+        return True
+    return name.endswith(("/steamrtarm64/steam", "/steamrt64/steam"))
+
+
+def tasks(proc, pid):
+    try:
+        return [int(t) for t in os.listdir(proc / str(pid) / "task") if t.isdigit()]
+    except OSError:
+        return []
+
+
+class Affinity:
+    """The kernel calls, apart so a test can stand in for them."""
+
+    def get(self, tid):
+        return os.sched_getaffinity(tid)
+
+    def set(self, tid, cores):
+        os.sched_setaffinity(tid, cores)
+
+
+class StackHolder:
+    """Every thread of Steam's processes onto `cores`, each one's own mask kept to give back."""
+
+    def __init__(self, cores, proc=Path("/proc"), affinity=None, own=None, match=in_stack, skip=()):
+        self.cores = set(cores)
+        self.proc = proc
+        self.affinity = affinity or Affinity()
+        self.own = own if own is not None else os.getpid()
+        self.match = match
+        self.skip = set(skip)
+        self.held = {}
+
+    def processes(self):
+        try:
+            names = os.listdir(self.proc)
+        except OSError:
+            return
+        for name in names:
+            if name.isdigit() and int(name) != self.own and int(name) not in self.skip and self.match(program(self.proc, name)):
+                yield int(name)
+
+    def hold(self):
+        for pid in self.processes():
+            before = self.held.setdefault(pid, {})
+            for tid in tasks(self.proc, pid):
+                try:
+                    now = self.affinity.get(tid)
+                    if now != self.cores:
+                        self.affinity.set(tid, self.cores)
+                except OSError:
+                    continue
+                if tid not in before:
+                    # A thread started during the hold inherited the hold; it gets what its process had.
+                    before[tid] = now if now != self.cores else before.get(pid)
+        for pid in [pid for pid in self.held if not (self.proc / str(pid)).exists()]:
+            del self.held[pid]
+
+    def release(self):
+        for pid, before in self.held.items():
+            default = before.get(pid) or next((m for m in before.values() if m), None)
+            for tid in tasks(self.proc, pid):
+                cores = before.get(tid) or default
+                if not cores:
+                    continue
+                try:
+                    self.affinity.set(tid, cores)
+                except OSError:
+                    pass
+        self.held.clear()
+
+
+def webhelper_nice(env=os.environ):
+    """The nice Steam's web helper gets while a game has focus (DD_WEBHELPER_NICE), None for never."""
+    value = env.get("DD_WEBHELPER_NICE", "").strip().lower()
+    if value in ("0", "off"):
+        return None
+    try:
+        return max(1, min(19, int(value))) if value else WEBHELPER_NICE
+    except ValueError:
+        return WEBHELPER_NICE
+
+
+class Priority:
+    """The kernel calls for a thread's nice, apart so a test can stand in for them."""
+
+    def get(self, tid):
+        return os.getpriority(os.PRIO_PROCESS, tid)
+
+    def set(self, tid, nice):
+        os.setpriority(os.PRIO_PROCESS, tid, nice)
+
+    def floor(self):
+        """The lowest nice this session may set (RLIMIT_NICE allows 20 - limit)."""
+        soft = resource.getrlimit(resource.RLIMIT_NICE)[0]
+        return -20 if soft == resource.RLIM_INFINITY else max(-20, 20 - soft)
+
+
+class WebHelperPriority:
+    """Every steamwebhelper thread to `nice` (none that is already at or above it), each one's own value
+    kept to give back. A thread whose value is below what the session may set again is left alone."""
+
+    def __init__(self, nice, proc=Path("/proc"), priority=None, own=None):
+        self.nice = nice
+        self.proc = proc
+        self.priority = priority or Priority()
+        self.own = own if own is not None else os.getpid()
+        self.held = {}
+        self.left = 0
+        self.lowered = 0
+
+    def processes(self):
+        try:
+            names = os.listdir(self.proc)
+        except OSError:
+            return
+        for name in names:
+            if name.isdigit() and int(name) != self.own:
+                prog = program(self.proc, name)
+                if prog and prog.rsplit("/", 1)[-1] == "steamwebhelper":
+                    yield int(name)
+
+    def hold(self):
+        floor = self.priority.floor()
+        left = lowered = 0
+        for pid in self.processes():
+            seen = pid in self.held
+            before = self.held.setdefault(pid, {})
+            for tid in tasks(self.proc, pid):
+                try:
+                    now = self.priority.get(tid)
+                except OSError:
+                    continue
+                if tid in before:
+                    if now < self.nice:  # it raised itself again (Chromium sets a new thread's type itself)
+                        if before[tid] is not None and before[tid] < floor:
+                            continue
+                        try:
+                            self.priority.set(tid, self.nice)
+                        except OSError:
+                            continue
+                    lowered += before[tid] is not None
+                    continue
+                if seen and now == self.nice:
+                    before[tid] = 0  # started during the hold, it took the hold's value from its parent
+                    lowered += 1
+                    continue
+                if now >= self.nice:
+                    before[tid] = None  # already yields as much: not ours to touch or give back
+                    continue
+                if now < floor:
+                    left += 1
+                    before[tid] = None
+                    continue
+                try:
+                    self.priority.set(tid, self.nice)
+                except OSError as e:
+                    log("steamwebhelper thread %d stays at nice %d (%s)" % (tid, now, e.strerror or e))
+                    before[tid] = None
+                    continue
+                before[tid] = now
+                lowered += 1
+        for pid in [pid for pid in self.held if not (self.proc / str(pid)).exists()]:
+            del self.held[pid]
+        self.left, self.lowered = left, lowered
+
+    def release(self):
+        for pid, before in self.held.items():
+            for tid in tasks(self.proc, pid):
+                if tid in before and before[tid] is None:
+                    continue
+                # A thread started since the last scan took the hold's value from its parent: it goes to 0.
+                want = before.get(tid, 0)
+                try:
+                    if self.priority.get(tid) == self.nice and want != self.nice:
+                        self.priority.set(tid, want)
+                except OSError as e:
+                    log("steamwebhelper thread %d: its nice %d could not come back (%s)" % (tid, want, e.strerror or e))
+        self.held.clear()
+
+    def describe(self):
+        if not self.lowered and not self.left:
+            return None
+        text = "%d steamwebhelper threads at nice %d" % (self.lowered, self.nice)
+        if self.left:
+            text += ", %d left at their higher priority (RLIMIT_NICE would not let it come back)" % self.left
+        return text
+
+
+class CoreHoldReport:
+    """StackHolder's line for the governor."""
+
+    def __init__(self, holder):
+        self.holder = holder
+
+    @property
+    def held(self):
+        return self.holder.held
+
+    def hold(self):
+        self.holder.hold()
+
+    def release(self):
+        self.holder.release()
+
+    def describe(self):
+        if not self.holder.held:
+            return None
+        return "%d Steam/gamescope/Xwayland processes on the small cores %s" % (len(self.holder.held), fmt(self.holder.cores))
+
+
+def read_json(path):
+    try:
+        value = json.loads(Path(path).read_text())
+    except (OSError, ValueError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def focused_app(path):
+    return read_json(path).get("focusedApp")
+
+
+def focused_pid(focus):
+    """The pid of the window gamescope has focused (droiddeck-agent's focusableWindows), else None."""
+    window = focus.get("focusedWindow")
+    for entry in focus.get("focusableWindows") or []:
+        if isinstance(entry, dict) and entry.get("window") == window:
+            pid = entry.get("pid")
+            return pid if isinstance(pid, int) and pid > 0 else None
+    return None
+
+
+IN_CLOSE_WRITE = 0x8
+IN_MOVED_TO = 0x80
+IN_IGNORED = 0x8000
+IN_NONBLOCK = os.O_NONBLOCK
+IN_CLOEXEC = 0o2000000
+
+
+class FolderWatch:
+    """Wakes the hold when the agent writes focus.json or keyboard.json: it writes a temp file and renames
+    it over (IN_MOVED_TO on the folder), IN_CLOSE_WRITE for a plain write. The hold sleeps in the kernel
+    in between, so a game with nothing changing costs one wake-up per RESCAN, not a poll."""
+
+    def __init__(self, folder, names, libc=None):
+        self.names = {n.encode() for n in names}
+        self.libc = libc or ctypes.CDLL(None, use_errno=True)
+        self.fd = self.libc.inotify_init1(IN_NONBLOCK | IN_CLOEXEC)
+        if self.fd < 0:
+            raise OSError(ctypes.get_errno(), "inotify_init1")
+        if self.libc.inotify_add_watch(self.fd, os.fsencode(str(folder)), IN_CLOSE_WRITE | IN_MOVED_TO) < 0:
+            err = ctypes.get_errno()
+            os.close(self.fd)
+            raise OSError(err, "inotify_add_watch %s" % folder)
+        self.alive = True
+
+    @classmethod
+    def open(cls, folder, names):
+        try:
+            return cls(folder, names)
+        except (OSError, AttributeError) as e:  # AttributeError: a libc without inotify
+            return e
+
+    def wait(self, timeout, clock=time.monotonic):
+        """True once one of the files was written, False when `timeout` passed first (or the folder went:
+        `alive` is then False)."""
+        end = clock() + max(0.0, timeout)
+        while True:
+            left = end - clock()
+            if left <= 0:
+                return False
+            try:
+                ready = select.select([self.fd], [], [], left)[0]
+            except InterruptedError:
+                continue
+            if not ready:
+                return False
+            try:
+                data = os.read(self.fd, 4096)
+            except BlockingIOError:
+                continue
+            hit = False
+            at = 0
+            while at + 16 <= len(data):
+                _, mask, _, size = struct.unpack_from("iIII", data, at)
+                name = data[at + 16:at + 16 + size].rstrip(b"\0")
+                at += 16 + size
+                if mask & IN_IGNORED:
+                    self.alive = False
+                elif name in self.names:
+                    hit = True
+            if hit or not self.alive:
+                return hit
+
+    def close(self):
+        try:
+            os.close(self.fd)
+        except OSError:
+            pass
+
+
+def hold_loop(governor, open_watch=None, sleep=time.sleep, rounds=None):
+    """tick, then sleep until the agent writes focus.json/keyboard.json or the next rescan is due. Without
+    inotify (or before the agent's folder exists) it polls every POLL, saying so once."""
+    folder = governor.focus_path.parent
+    names = (governor.focus_path.name, governor.keyboard_path.name)
+    open_watch = open_watch or (lambda: FolderWatch.open(folder, names))
+    watch, warned = None, False
+    while rounds is None or rounds > 0:
+        if rounds is not None:
+            rounds -= 1
+        if watch is None:
+            opened = open_watch()
+            if isinstance(opened, Exception):
+                if not warned:
+                    warned = True
+                    log("warning: no inotify on %s (%s); checking focus every %.0f s instead" % (folder, opened, POLL))
+            else:
+                watch = opened
+                governor.seen = governor.keyboard_seen = -1  # anything written before the watch: read it now
+        governor.tick()
+        if watch is None:
+            sleep(POLL)
+            continue
+        watch.wait(governor.timeout())
+        if not watch.alive:
+            watch.close()
+            watch = None
+
+
+class Governor:
+    """Holds the stack while a game (any focused app but Steam's own UI) has focus and neither Steam's
+    overlay nor its keyboard shows over it (keyboard.json next to focus.json)."""
+
+    def __init__(self, focus_path, holders, clock=time.monotonic, booster=None):
+        self.focus_path = Path(focus_path)
+        self.booster = booster
+        self.focus_pid = None
+        self.keyboard_path = self.focus_path.with_name("keyboard.json")
+        self.keyboard_seen = None
+        self.overlay = False
+        self.keyboard = False
+        if not isinstance(holders, (list, tuple)):
+            holders = [holders]
+        self.holders = [h if hasattr(h, "describe") else CoreHoldReport(h) for h in holders]
+        self.clock = clock
+        self.seen = None
+        self.app = None
+        self.scanned = None
+        self.reported = None
+
+    def read_focus(self):
+        changed = False
+        try:
+            stamp = self.focus_path.stat().st_mtime_ns
+        except OSError:
+            stamp = None
+        if stamp is not None and stamp != self.seen:
+            self.seen = stamp
+            focus = read_json(self.focus_path)
+            self.app = focus.get("focusedApp")
+            self.focus_pid = focused_pid(focus)
+            self.overlay = focus.get("steamOverlay") is True
+            changed = True
+        try:
+            stamp = self.keyboard_path.stat().st_mtime_ns
+        except OSError:
+            stamp = None
+        if stamp != self.keyboard_seen:
+            self.keyboard_seen = stamp
+            self.keyboard = stamp is not None and read_json(self.keyboard_path).get("steamKeyboard") is True
+            changed = True
+        return changed
+
+    def game(self):
+        return self.app not in (None, 0, STEAM_CLIENT)
+
+    def timeout(self):
+        """How long the hold may sleep with nothing written: until the next thread rescan while it holds,
+        else RESCAN (a cheap backstop; every change arrives as a write anyway)."""
+        wait = RESCAN
+        if self.game() and not (self.overlay or self.keyboard) and self.scanned is not None:
+            wait = max(0.0, min(RESCAN, self.scanned + RESCAN - self.clock()))
+        if self.booster is not None and self.game() and not (self.overlay or self.keyboard):
+            wait = min(wait, BOOST_TICK)
+        return wait
+
+    def tick(self):
+        changed = self.read_focus()
+        if self.booster is not None:
+            self.booster.tick(self.app, self.focus_pid, self.game() and not (self.overlay or self.keyboard))
+        if not self.game() or self.overlay or self.keyboard:
+            if any(h.held for h in self.holders):
+                for h in self.holders:
+                    h.release()
+                if not self.game():
+                    self.report("released: Steam's UI or nothing has focus, Steam's processes on every core "
+                                "and at their own priority again")
+                else:
+                    self.report("released while Steam's %s shows over game %s: Steam's processes on every core "
+                                "and at their own priority again" % ("overlay" if self.overlay else "keyboard", self.app))
+            return
+        now = self.clock()
+        if changed or self.scanned is None or now - self.scanned >= RESCAN:
+            self.scanned = now
+            for h in self.holders:
+                h.hold()
+            parts = [d for d in (h.describe() for h in self.holders) if d]
+            if parts:
+                self.report("game %s in front: %s" % (self.app, "; ".join(parts)))
+
+    def report(self, message):
+        if message != self.reported:
+            self.reported = message
+            log(message)
+
+    def stop(self, *_):
+        if self.booster is not None:
+            self.booster.restore("off", "the daemon was stopped")
+        for h in self.holders:
+            h.release()
+        sys.exit(0)
+
+
+# ---- CPU boost (DD_CPU_BOOST=1; see the top of this file) ----
+BOOST_TICK = 1.0          # thread rescan while a game has focus
+BOOST_TOP_CAP = 0.85      # the top core's scaling_max_freq / cpuinfo_max_freq needed to engage
+BOOST_MIN_FAST = 4        # main core + at least 3 helpers
+BOOST_MIN_HELPERS = 3
+BOOST_PRE_SPREAD = 0.12   # the two windows before a trial may differ this much
+BOOST_KEEP = 1.12         # boosted fps / pre fps needed to keep it (seen +35..55%, Stray -4%)
+# Steam's stack and wineserver are left where they are while boosted. S10+ Sekiro 11-08, one session: hand pin (main on 7,
+# the rest of the game on 4-6) 31.1 fps; the same pin with wineserver on cpus 0-3 21.6 fps; stock 20.4; this daemon moving
+# them too gave +3% and rolled back. The game waits on wineserver even with ntsync, so it must not sit on slow cores.
+BOOST_MOVE_STACK = False
+BOOST_DROP = 0.97
+BOOST_BACKOFF = 600.0     # after a rollback, doubling to BOOST_BACKOFF_MAX
+BOOST_BACKOFF_MAX = 2400.0
+BOOST_THERMAL_BACKOFF = 600.0
+BOOST_PAUSE = 60.0        # an inconclusive trial (compiles/uploads in a measured window)
+BOOST_PROBE_EVERY = 300.0
+BOOST_RQ_MAX = 0.25       # helpers' wait for a core / (run + wait): the floor of the release limit
+BOOST_RQ_RISE = 0.15      # release when it is this much over the game's own pre-boost share (S10+ Sekiro 11-08: 54% unboosted,
+                          # 61% boosted at +52% fps; a fixed 25% turned the boost off 20 s after keep)
+BOOST_HELPER_DEMAND = 0.8  # x helper cores: the helpers' summed CPU share before the boost
+BOOST_TOP_RUN = 0.40
+BOOST_MAIN_IDLE = 0.15
+BOOST_SWITCH = 1.3        # a new main thread needs 1.3x the main's share ...
+BOOST_SWITCH_SAMPLES = 3  # ... for 3 one-second samples in a row
+BOOST_SCENE_FPS = 0.25
+BOOST_SCENE_GPU = 20
+BOOST_GPU_MEDIAN = 92     # pre-filter: median of the last 6 unboosted gpu_busy >= 92 and min >= 88: never gains
+BOOST_GPU_MIN = 88
+BOOST_PACE = 0.08
+BOOST_STALE = 35.0
+BOOST_NOT_MEASURABLE = ("THERMAL", "MEMORY", "COMPILE", "UPLOAD")
+BOOST_INCONCLUSIVE = ("COMPILE", "UPLOAD", "MEMORY")
+BOOST_PICKS = ("DD_CLIENT_CPUS", "DROIDDECK_GAME_CORES", "DD_GAME_CPUS", "WINE_CPU_TOPOLOGY")
+BOOSTED = ("settle", "measure", "on", "resettle")
+
+
+def boost_layout(topology):
+    """(main core, helper cores) for the boost, or (None, why). The top cluster's last core is the main
+    thread's; the rest of the top cluster and then the clusters below it, until there are 3 helpers, are
+    the helpers'. Needs every core's capacity, two kinds of core, 4 fast cores and fewer than all."""
+    cores = topology.cores
+    if any(not topology.capacity.get(c) for c in cores):
+        return None, "the kernel gives no core capacities"
+    if len({topology.capacity[c] for c in cores}) < 2:
+        return None, "one kind of core"
+    clusters = topology.clusters()
+    main = max(clusters[-1])
+    helpers = set(clusters[-1]) - {main}
+    for cluster in reversed(clusters[:-1]):
+        if len(helpers) >= BOOST_MIN_HELPERS:
+            break
+        helpers |= cluster
+    if len(helpers) + 1 < BOOST_MIN_FAST or len(helpers) + 1 >= len(cores):
+        return None, "no set of %d+ fast cores short of all %d (%s)" % (BOOST_MIN_FAST, len(cores), fmt(helpers | {main}))
+    return main, helpers
+
+
+def boost_feed_path(env):
+    """Where the server's perf lines are: DD_CPU_BOOST_FEED, else the session folder's vkbridge-server.log."""
+    if env.get("DD_CPU_BOOST_FEED", "").strip():
+        return Path(env["DD_CPU_BOOST_FEED"].strip())
+    if env.get("DD_DEBUG_DIR", "").strip():
+        return Path(env["DD_DEBUG_DIR"].strip()) / "vkbridge-server.log"
+    return None
+
+
+def make_booster(env, topology, proc=Path("/proc"), affinity=None, clock=time.monotonic, sysfs=CPU_ROOT,
+                 feed_path=None, own=None):
+    """The Booster when DD_CPU_BOOST=1 and nothing rules it out (saying why once), else None."""
+    if env.get("DD_CPU_BOOST", "").strip().lower() not in ("1", "on", "true", "yes"):
+        return None
+    if env.get("DD_AUTO_CORES", "").strip().lower() in ("0", "off"):
+        log("CPU boost off: the player chose the cores (DD_AUTO_CORES=0)")
+        return None
+    picked = [name for name in BOOST_PICKS if env.get(name, "").strip()]
+    if picked:
+        log("CPU boost off: cores chosen by %s" % ", ".join(picked))
+        return None
+    main, helpers = boost_layout(topology)
+    if main is None:
+        log("CPU boost off: %s" % helpers)
+        return None
+    feed_path = feed_path or boost_feed_path(env)
+    if feed_path is None:
+        log("CPU boost off: no perf feed (DD_DEBUG_DIR unset)")
+        return None
+    try:
+        refresh = int(env.get("DD_REFRESH", "0").strip() or 0)
+    except ValueError:
+        refresh = 0
+    booster = Booster(topology, main, helpers, PerfFeed(feed_path), proc=proc, affinity=affinity, clock=clock,
+                      sysfs=sysfs, refresh=refresh, own=own)
+    log("CPU boost armed: main thread on %d, helpers on %s, fast %s (capacity %s), Steam/wineserver %s while boosted; "
+        "perf feed %s" % (main, fmt(helpers), fmt(booster.fast), booster.capacities(),
+                          ("on " + (fmt(booster.slow) or "-")) if BOOST_MOVE_STACK else "left where they are", feed_path))
+    return booster
+
+
+PERF_FIELD = re.compile(r"(\w+)=(\S+)")
+
+
+class PerfFeed:
+    """The server's `perf:` lines, as they are appended to its log: one dict per 10-s window. What the log
+    held before the daemon first looked is history; a log that got shorter is a new one, read from its top."""
+    MAX_READ = 1 << 20
+
+    def __init__(self, path):
+        self.path = Path(path)
+        try:
+            self.offset = self.path.stat().st_size
+        except OSError:
+            self.offset = 0
+        self.partial = b""
+
+    def poll(self):
+        try:
+            size = self.path.stat().st_size
+        except OSError:
+            return []
+        if size < self.offset:
+            self.offset, self.partial = 0, b""
+        if size == self.offset:
+            return []
+        if size - self.offset > self.MAX_READ:
+            self.offset, self.partial = size - (64 << 10), b""
+        try:
+            with open(self.path, "rb") as stream:
+                stream.seek(self.offset)
+                data = stream.read(size - self.offset)
+        except OSError:
+            return []
+        self.offset += len(data)
+        lines = (self.partial + data).split(b"\n")
+        self.partial = lines.pop()
+        out = []
+        for raw in lines:
+            at = raw.find(b" perf: pid=")
+            if at < 0 and not raw.startswith(b"perf: pid="):
+                continue
+            window = self.parse(raw[at + 1 if at >= 0 else 0:].decode("utf-8", "replace"))
+            if window:
+                out.append(window)
+        return out
+
+    @staticmethod
+    def parse(text):
+        fields = dict(PERF_FIELD.findall(text))
+
+        def number(name, kind=float):
+            try:
+                return kind(fields[name])
+            except (KeyError, ValueError):
+                return None
+
+        pid, fps = number("pid", int), number("fps")
+        if not pid or fps is None:
+            return None
+        return {"pid": pid, "comm": fields.get("comm", "?"), "verdict": fields.get("verdict", "?"), "fps": fps,
+                "p50": number("ft_p50"), "p90": number("ft_p90"), "gpu_busy": number("gpu_busy", int),
+                "thermal": number("thermal", int), "cap": number("cap", int), "s": number("s")}
+
+
+def read_text(path):
+    try:
+        with open(path) as stream:
+            return stream.read()
+    except OSError:
+        return ""
+
+
+class GameThreads:
+    """One process's threads and their schedstat (run, wait for a core) samples, for shares over a span."""
+
+    def __init__(self, proc, pid):
+        self.proc = proc
+        self.pid = pid
+        self.ring = collections.deque(maxlen=16)
+        self.tids = []
+
+    def task(self, tid):
+        return self.proc / str(self.pid) / "task" / str(tid)
+
+    def scan(self, now):
+        base = self.proc / str(self.pid) / "task"
+        try:
+            names = os.listdir(base)
+        except OSError:
+            self.tids = []
+            return False
+        sample = {}
+        for name in names:
+            if not name.isdigit():
+                continue
+            fields = read_text(base / name / "schedstat").split()
+            try:
+                sample[int(name)] = (int(fields[0]), int(fields[1]))
+            except (IndexError, ValueError):
+                continue
+        self.tids = sorted(sample)
+        self.ring.append((now, sample))
+        return True
+
+    def shares(self, span=10.0):
+        """tid -> (run, wait, idle) as shares of the wall time over about `span` seconds."""
+        if len(self.ring) < 2:
+            return {}
+        now, last = self.ring[-1]
+        old = self.ring[0]
+        for entry in self.ring:
+            if now - entry[0] >= span - 0.5:
+                old = entry
+        dt = (now - old[0]) * 1e9
+        if dt <= 0:
+            return {}
+        out = {}
+        for tid, (run, wait) in last.items():
+            run0, wait0 = old[1].get(tid, (0, 0))
+            r, w = max(0, run - run0) / dt, max(0, wait - wait0) / dt
+            out[tid] = (r, w, max(0.0, 1.0 - r - w))
+        return out
+
+    def comm(self, tid):
+        return read_text(self.task(tid) / "comm").strip() or "?"
+
+    def processor(self, tid):
+        text = read_text(self.task(tid) / "stat")
+        try:
+            return int(text.rsplit(")", 1)[1].split()[36])
+        except (IndexError, ValueError):
+            return None
+
+
+def boost_stack(name):
+    return in_stack(name) or (bool(name) and name.rsplit("/", 1)[-1] == "wineserver")
+
+
+def ancestors(proc, pid, depth=8):
+    seen = []
+    for _ in range(depth):
+        match = re.search(r"^PPid:\s*(\d+)", read_text(proc / str(pid) / "status"), re.M)
+        if not match or int(match.group(1)) <= 1:
+            break
+        pid = int(match.group(1))
+        seen.append(pid)
+    return seen
+
+
+def environ(proc, pid):
+    try:
+        with open(proc / str(pid) / "environ", "rb") as stream:
+            raw = stream.read(1 << 20)
+    except OSError:
+        return {}
+    out = {}
+    for item in raw.split(b"\0"):
+        key, sep, value = item.partition(b"=")
+        if sep:
+            out[key.decode("utf-8", "replace")] = value.decode("utf-8", "replace")
+    return out
+
+
+def mean(values):
+    return sum(values) / len(values) if values else 0.0
+
+
+def median(values):
+    values = sorted(values)
+    n = len(values)
+    return (values[n // 2] if n % 2 else (values[n // 2 - 1] + values[n // 2]) / 2) if n else 0
+
+
+class Booster:
+    """The trial controller. States: idle -> settle (applied, one window not
+    counted) -> measure (two windows) -> on (kept) or idle (rolled back); on -> probe (one unboosted window)
+    -> resettle -> on, or idle. Only the threads of the focused app's presenting pid are moved (and Steam's
+    stack + wineserver to the slow cores while boosted); every mask is remembered and given back."""
+
+    def __init__(self, topology, main, helpers, feed, proc=Path("/proc"), affinity=None, clock=time.monotonic,
+                 sysfs=CPU_ROOT, refresh=0, own=None):
+        self.topology = topology
+        self.main_core = main
+        self.helpers = set(helpers)
+        self.fast = self.helpers | {main}
+        self.slow = set(topology.slow()) - self.fast
+        self.feed = feed
+        self.proc = Path(proc)
+        self.affinity = affinity or Affinity()
+        self.clock = clock
+        self.sysfs = sysfs
+        self.refresh = refresh
+        self.own = own if own is not None else os.getpid()
+        self.stack = None
+        self.state = "idle"
+        self.pid = self.comm = None
+        self.threads = None
+        self.history = []
+        self.backoff = {}
+        self.refused = {}
+        self.orig = {}
+        self.placed = {}
+        self.unplaced = set()
+        self.inherited = set()
+        self.main_set = self.helper_set = set()
+        self.main = None
+        self.challenger = (None, 0)
+        self.pre = self.base = None
+        self.pre_windows = []
+        self.measured = []
+        self.on_fps = []
+        self.drops = self.rq_high = self.quiet = 0
+        self.probe_reason = None
+        self.probe_ref = None
+        self.probe_due = None
+        self.check_due = None
+        self.resets = 0
+        self.changed = False
+        self.last_window = None
+        self.gap = 10.0
+        self.waits = (None, -1e9)
+        self.related_cache = {}
+        self.stack_at = 0.0
+
+    # ---- what the log says ----
+    def capacities(self):
+        groups = {}
+        for c in sorted(self.fast):
+            groups.setdefault(self.topology.capacity.get(c), set()).add(c)
+        return " ".join("%s:%s" % (fmt(cs), cap) for cap, cs in sorted(groups.items(), key=lambda kv: -max(kv[1])))
+
+    def scaling(self):
+        groups = {}
+        for c in sorted(self.fast):
+            khz = read_int("%s/cpu%d/cpufreq/scaling_max_freq" % (self.sysfs, c))
+            groups.setdefault(khz, set()).add(c)
+        return " ".join("%s:%s" % (fmt(cs), "%d" % (k // 1000) if k else "?") for k, cs in
+                        sorted(groups.items(), key=lambda kv: -max(kv[1]))) + " MHz"
+
+    def windows_text(self, windows):
+        return ("gpu_busy [%s] verdicts [%s]" %
+                (",".join("?" if w["gpu_busy"] is None else str(w["gpu_busy"]) for w in windows),
+                 ",".join(w["verdict"] for w in windows)))
+
+    def main_text(self):
+        shares = self.threads.shares() if self.threads else {}
+        if self.main is None:
+            return "main -"
+        run, _, idle = shares.get(self.main, (0, 0, 0))
+        return "main %d %s run %d%% idle %d%%" % (self.main, self.threads.comm(self.main), run * 100, idle * 100)
+
+    def helper_rq(self):
+        shares = self.threads.shares() if self.threads else {}
+        run = sum(r for t, (r, w, _) in shares.items() if t != self.main)
+        wait = sum(w for t, (r, w, _) in shares.items() if t != self.main)
+        return wait / (run + wait) if run + wait > 0 else 0.0
+
+    def placement_text(self):
+        helpers = [t for t, m in self.placed.items() if t != self.main]
+        return ("main on %s, %d helpers on %s, fast %s capacity %s scaling_max %s, Steam/wineserver %s"
+                % (fmt(self.main_set) or "-", len(helpers), fmt(self.helper_set) or "-", fmt(self.fast), self.capacities(),
+                   self.scaling(), ("on " + (fmt(self.slow) or "-")) if BOOST_MOVE_STACK else "left alone"))
+
+    def say(self, what, text):
+        log("boost %s: pid %s %s; %s" % (what, self.pid, self.comm, text))
+
+    def wait_reason(self, why):
+        """Why no trial starts, once per kind of reason (the text before its numbers) or every 5 min."""
+        now = self.clock()
+        key = why.split(" (", 1)[0]
+        if key != self.waits[0] or now - self.waits[1] >= 300:
+            self.waits = (key, now)
+            self.say("waits", why)
+
+    # ---- the per-second tick ----
+    def tick(self, app, focus_pid, focused):
+        now = self.clock()
+        if not focused:
+            if self.state != "idle" or self.orig:
+                self.restore("off", "focus lost (Steam's UI, its overlay or keyboard in front)")
+            self.state = "idle"
+            self.history = []
+            self.feed.poll()
+            return
+        for window in self.feed.poll():
+            if window["pid"] != self.pid:
+                if not self.accept(window["pid"], app, focus_pid):
+                    continue
+                self.target(window["pid"], window["comm"])
+            self.window(window, now)
+        if self.pid is None:
+            return
+        if not (self.proc / str(self.pid)).exists():
+            self.restore("off", "the game exited")
+            self.state = "idle"
+            self.pid = None
+            return
+        if not self.related(self.pid, app, focus_pid):
+            self.restore("off", "focus moved to another app")
+            self.state = "idle"
+            self.history = []
+            return
+        if self.state in BOOSTED:
+            self.threads.scan(now)
+            self.follow()
+        if self.state != "idle" and self.last_window is not None and now - self.last_window > max(BOOST_STALE, 2.5 * self.gap):
+            self.restore("off", "no frames from the game for %.0f s" % (now - self.last_window))
+            self.state = "idle"
+            self.history = []
+
+    def related(self, pid, app, focus_pid):
+        key = (pid, app, focus_pid)
+        if key not in self.related_cache:
+            if len(self.related_cache) > 64:
+                self.related_cache.clear()
+            self.related_cache[key] = self.find_related(pid, app, focus_pid)
+        return self.related_cache[key]
+
+    def find_related(self, pid, app, focus_pid):
+        if focus_pid:
+            return pid == focus_pid or focus_pid in ancestors(self.proc, pid) or pid in ancestors(self.proc, focus_pid)
+        env = environ(self.proc, pid)
+        return app is not None and str(app) in (env.get("SteamAppId"), env.get("SteamGameId"))
+
+    def accept(self, pid, app, focus_pid):
+        """The presenting pid is the focused app's (its window's pid or that one's process tree; without a pid,
+        Steam's app id in its environment) and the game did not choose its cores."""
+        if pid <= 0 or pid == self.own or not (self.proc / str(pid)).exists():
+            return False
+        why = None
+        if not self.related(pid, app, focus_pid):
+            why = "presents frames but is not the focused app (window pid %s, app %s)" % (focus_pid, app)
+        else:
+            env = environ(self.proc, pid)
+            picked = [n for n in ("DROIDDECK_GAME_CORES", "DD_GAME_CPUS") if env.get(n, "").strip()]
+            for name in ("WINE_CPU_TOPOLOGY", "PROTON_CPU_TOPOLOGY"):
+                count = env.get(name, "").split(":", 1)[0].strip()
+                if count.isdigit() and int(count) < len(self.topology.cores):
+                    picked.append(name)  # fewer cores than online: a pick (droiddeck-game-env's own one lists them all)
+            if picked:
+                why = "the game chose its cores (%s)" % ", ".join(picked)
+        if why:
+            if self.refused.get(pid) != why:
+                self.refused[pid] = why
+                log("boost waits: pid %d %s" % (pid, why))
+            return False
+        return True
+
+    def target(self, pid, comm):
+        if self.pid is not None:
+            self.restore("off", "another process presents now (pid %d)" % pid)
+        self.state = "idle"
+        self.pid, self.comm = pid, comm
+        self.threads = GameThreads(self.proc, pid)
+        self.history = []
+        self.main = None
+        self.say("engage", "watching (fast %s capacity %s scaling_max %s)" % (fmt(self.fast), self.capacities(), self.scaling()))
+
+    # ---- one 10-s window of the presenting pid ----
+    def window(self, w, now):
+        if self.last_window is not None:
+            self.gap = max(1.0, min(600.0, now - self.last_window))
+        self.last_window = now
+        w["kind"] = "mixed" if self.changed else ("boost" if self.state in BOOSTED else "plain")
+        self.changed = False
+        self.history = (self.history + [w])[-12:]
+        # Android's thermal status >= 3 (severe) always ends a boost. A capped cluster (or the server's THERMAL verdict, which
+        # counts cap < 70) ends it only once the boosted fps no longer holds the keep gain: S10+ Sekiro 11-08, boosted, a
+        # cluster's cap fell 100 -> 67% in ~80 s while fps held 29.3-29.6 (pre 19.9); the governor already handles the heat.
+        severe = w["thermal"] is not None and w["thermal"] >= 3
+        capped = (w["cap"] is not None and w["cap"] < 70) or w["verdict"] == "THERMAL"
+        thermal = severe or (capped and self.state == "on" and w["fps"] is not None and w["fps"] < self.base * BOOST_KEEP)
+        if self.state == "idle":
+            self.threads.scan(now)
+            self.consider(now)
+            return
+        if thermal:
+            self.end("rollback" if self.state in ("settle", "measure") else "off",
+                     "THERMAL (thermal %s, cap %s)" % (w["thermal"], w["cap"]), BOOST_THERMAL_BACKOFF, double=False)
+            return
+        if self.state == "settle":
+            self.state = "measure"
+            self.measured = []
+        elif self.state == "measure":
+            if w["verdict"] in BOOST_INCONCLUSIVE:
+                self.end("rollback", "inconclusive: a measured window was %s" % w["verdict"], BOOST_PAUSE, double=False,
+                         count=False)
+                return
+            self.measured.append(w)
+            if len(self.measured) == 2:
+                self.decide(now)
+        elif self.state == "on":
+            self.on_window(w, now)
+        elif self.state == "probe":
+            self.probe_result(w, now)
+        elif self.state == "resettle":
+            self.state = "on"
+            self.on_fps = []
+            self.quiet = 1
+
+    def plain(self):
+        return [w for w in self.history if w["kind"] == "plain"]
+
+    def paced(self, w):
+        if self.refresh <= 0 or w["fps"] < 10 or not w["p50"] or not w["p90"] or w["p90"] > 1.2 * w["p50"]:
+            return False
+        return any(abs(w["fps"] - self.refresh / k) < BOOST_PACE * self.refresh / k for k in range(1, 5))
+
+    def consider(self, now):
+        until = self.backoff.get(self.pid, (0, 0))[0]
+        if now < until:
+            return
+        last = self.history[-2:]
+        if len(last) < 2 or any(w["kind"] != "plain" for w in last):
+            return
+        a, b = last[0]["fps"], last[1]["fps"]
+        if any(w["verdict"] in BOOST_NOT_MEASURABLE for w in last):
+            return self.wait_reason("not measurable (verdicts %s)" % ",".join(w["verdict"] for w in last))
+        if any(self.paced(w) for w in last):
+            return self.wait_reason("holds the panel's pace (%.1f fps at %d Hz)" % (b, self.refresh))
+        if min(a, b) <= 0 or abs(a - b) / max(a, b) > BOOST_PRE_SPREAD:
+            return self.wait_reason("fps not steady (%.1f, %.1f)" % (a, b))
+        busy = [w["gpu_busy"] for w in self.plain()[-6:] if w["gpu_busy"] is not None]
+        if len(busy) >= 6 and median(busy) >= BOOST_GPU_MEDIAN and min(busy) >= BOOST_GPU_MIN:
+            return self.wait_reason("GPU-bound (gpu_busy %s)" % ",".join(map(str, busy)))
+        shares = self.threads.shares()
+        if not shares:
+            return
+        top = max(shares, key=lambda t: shares[t][0])
+        run, _, idle = shares[top]
+        demand = sum(r for t, (r, _, _) in shares.items() if t != top)
+        if run < BOOST_TOP_RUN and idle < BOOST_MAIN_IDLE:
+            return self.wait_reason("no busy main thread (top %d%%)" % (run * 100))
+        if demand > BOOST_HELPER_DEMAND * len(self.helpers):
+            return self.wait_reason("too much helper work (%.1f cores for %d helper cores)" % (demand, len(self.helpers)))
+        cur = read_int("%s/cpu%d/cpufreq/scaling_max_freq" % (self.sysfs, self.main_core))
+        top_khz = self.topology.freq.get(self.main_core)
+        if cur and top_khz and cur < BOOST_TOP_CAP * top_khz:
+            return self.wait_reason("top core capped (%d of %d MHz)" % (cur // 1000, top_khz // 1000))
+        try:
+            self.inherited = set(self.affinity.get(self.pid))
+        except OSError:
+            return
+        self.main_set = {self.main_core} & self.inherited
+        self.helper_set = self.helpers & self.inherited
+        if not self.main_set or not self.helper_set:
+            return self.wait_reason("the game's own cores leave out the main or helper cores (%s)" % fmt(self.inherited))
+        self.main = top
+        self.pre_rq = self.helper_rq()  # the last unboosted window's: the game's own level
+        self.pre = mean([a, b])
+        self.pre_windows = last
+        self.apply()
+        self.state = "settle"
+        self.say("trial", "pre %.1f fps (%.1f, %.1f) %s; %s; %s; read-back %s; helper rq %d%%"
+                 % (self.pre, a, b, self.windows_text(last), self.main_text(), self.placement_text(), self.readback(),
+                    self.helper_rq() * 100))
+
+    def decide(self, now):
+        boost = mean([w["fps"] for w in self.measured])
+        text = ("pre %.1f boost %.1f fps (%+.0f%%) %s; %s; %s; read-back %s; helper rq %d%%"
+                % (self.pre, boost, (boost / self.pre - 1) * 100, self.windows_text(self.pre_windows + self.measured),
+                   self.main_text(), self.placement_text(), self.readback(), self.helper_rq() * 100))
+        if boost >= self.pre * BOOST_KEEP:
+            self.state = "on"
+            self.base = self.pre
+            self.on_fps = [w["fps"] for w in self.measured]
+            self.drops = self.rq_high = 0
+            self.quiet = 1
+            self.probe_due = now + BOOST_PROBE_EVERY
+            self.backoff.pop(self.pid, None)
+            self.say("keep", text + "; reason gain >= %d%%" % round((BOOST_KEEP - 1) * 100))
+        else:
+            self.end("rollback", "gain under %d%%; %s" % (round((BOOST_KEEP - 1) * 100), text), BOOST_BACKOFF, detail=False)
+
+    def on_window(self, w, now):
+        fps = w["fps"]
+        rq_limit = max(BOOST_RQ_MAX, getattr(self, "pre_rq", 0.0) + BOOST_RQ_RISE)
+        if self.helper_rq() > rq_limit:
+            self.rq_high += 1
+            if self.rq_high >= 2:
+                return self.end("off", "helpers wait for a core: helper rq %d%% for 2 windows (limit %d%%: %d%% before the boost + %d)"
+                                % (self.helper_rq() * 100, rq_limit * 100, getattr(self, "pre_rq", 0.0) * 100, BOOST_RQ_RISE * 100),
+                                BOOST_BACKOFF)
+        else:
+            self.rq_high = 0
+        recent = self.on_fps[-2:]
+        if fps < self.base * BOOST_DROP:
+            self.drops += 1
+        else:
+            self.drops = 0
+        scene = None
+        if self.quiet <= 0 and recent:
+            ref = mean(recent)
+            if ref > 0 and abs(fps - ref) / ref > BOOST_SCENE_FPS:
+                scene = "fps %.1f -> %.1f" % (ref, fps)
+            busy_new = [x["gpu_busy"] for x in self.history[-3:] if x["gpu_busy"] is not None]
+            busy_old = [x["gpu_busy"] for x in self.history[-6:-3] if x["gpu_busy"] is not None]
+            if len(busy_new) == 3 and len(busy_old) == 3 and abs(median(busy_new) - median(busy_old)) >= BOOST_SCENE_GPU:
+                scene = scene or "gpu_busy median %s -> %s" % (median(busy_old), median(busy_new))
+        self.quiet = max(0, self.quiet - 1)
+        self.on_fps = (self.on_fps + [fps])[-6:]
+        if self.drops >= 3:
+            return self.probe("fps drop: %s under %.1f x 0.97 for 3 windows" % (
+                ",".join("%.1f" % f for f in self.on_fps[-3:]), self.base), mean(self.on_fps[-3:]), now)
+        if scene:
+            return self.probe("scene change: " + scene, fps, now)
+        if now >= self.probe_due:
+            return self.probe("every %d min" % (BOOST_PROBE_EVERY // 60), mean(self.on_fps[-2:]), now)
+
+    def probe(self, reason, ref, now):
+        self.probe_reason, self.probe_ref = reason, ref
+        self.release_masks()
+        self.state = "probe"
+        self.say("probe", "boosted %.1f fps; one unboosted window (%s)" % (ref, reason))
+
+    def probe_result(self, w, now):
+        plain = w["fps"]
+        text = ("unboosted %.1f fps vs boosted %.1f (%s) %s" % (plain, self.probe_ref, self.probe_reason, self.windows_text([w])))
+        if plain >= self.probe_ref * BOOST_DROP:
+            self.end("off", "the probe shows no gain: " + text, BOOST_BACKOFF, already=True)
+            return
+        self.base = plain
+        self.drops = 0
+        self.probe_due = now + BOOST_PROBE_EVERY
+        self.apply()
+        self.state = "resettle"
+        self.say("keep", "%s; %s; %s; read-back %s" % (text, self.main_text(), self.placement_text(), self.readback()))
+
+    def end(self, what, reason, backoff, double=True, count=True, already=False, detail=True):
+        """Masks back, idle, and a pause before this game is tried again."""
+        if count and double:
+            current = self.backoff.get(self.pid, (0, BOOST_BACKOFF))[1]
+            self.backoff[self.pid] = (self.clock() + current, min(BOOST_BACKOFF_MAX, current * 2))
+            backoff = current
+        else:
+            nxt = self.backoff.get(self.pid, (0, BOOST_BACKOFF))[1]
+            self.backoff[self.pid] = (self.clock() + backoff, nxt)
+        if detail:
+            reason = "%s; %s; helper rq %d%%" % (reason, self.main_text(), self.helper_rq() * 100)
+        if not already:
+            self.release_masks()
+        self.state = "idle"
+        self.say(what, "%s; backoff %d s" % (reason, backoff))
+
+    # ---- the masks ----
+    def apply(self):
+        """The main thread alone on the main core, every other thread of the game on the helpers (each within
+        its own mask: never widened); Steam's stack and wineserver left alone (BOOST_MOVE_STACK)."""
+        self.check_due = self.clock()
+        self.changed = True
+        self.unplaced = set()
+        first = not self.orig
+        for tid in self.threads.tids:
+            self.place(tid, first)
+        if self.slow and BOOST_MOVE_STACK:
+            if self.stack is None:
+                self.stack = StackHolder(self.slow, proc=self.proc, affinity=self.affinity, own=self.own, match=boost_stack,
+                                         skip={self.pid})
+            self.stack.skip = {self.pid}
+            self.stack.hold()
+            self.stack_at = self.clock()
+
+    def place(self, tid, first=False):
+        want = self.main_set if tid == self.main else self.helper_set
+        try:
+            now = set(self.affinity.get(tid))
+        except OSError:
+            return
+        if tid not in self.orig:
+            # A thread started during the boost inherited a boost mask: it gets the process's own one back.
+            self.orig[tid] = now if first or now not in (self.main_set, self.helper_set) else set(self.inherited)
+        cores = want & self.orig[tid]
+        if not cores:
+            self.unplaced.add(tid)
+            return
+        if now != cores:
+            try:
+                self.affinity.set(tid, cores)
+            except OSError:
+                return
+        self.placed[tid] = cores
+
+    def readback(self):
+        ok = bad = 0
+        for tid, cores in self.placed.items():
+            try:
+                same = set(self.affinity.get(tid)) == cores
+            except OSError:
+                continue
+            ok, bad = ok + same, bad + (not same)
+        text = "%d/%d masks as set" % (ok, ok + bad)
+        if self.unplaced:
+            text += ", %d kept their own mask" % len(self.unplaced)
+        if self.resets:
+            text += ", %d resets by the game" % self.resets
+        return text
+
+    def follow(self):
+        """Each second while boosted: new threads to the helpers, masks the game reset set again, the main
+        thread re-picked with hysteresis, and once after each apply the threads' `processor` read back."""
+        tids = set(self.threads.tids)
+        for tid in [t for t in self.orig if t not in tids]:
+            self.orig.pop(tid, None)
+            self.placed.pop(tid, None)
+            self.unplaced.discard(tid)
+        if self.state == "probe":
+            return
+        if self.stack is not None and self.clock() - self.stack_at >= RESCAN:
+            self.stack_at = self.clock()
+            self.stack.hold()  # Steam processes started since go to the slow cores too
+        reset = 0
+        for tid in sorted(tids):
+            if tid not in self.orig:
+                self.place(tid)
+            elif tid in self.placed:
+                try:
+                    if set(self.affinity.get(tid)) != self.placed[tid]:
+                        reset += 1
+                        self.affinity.set(tid, self.placed[tid])
+                except OSError:
+                    pass
+        if reset:
+            self.resets += reset
+            self.say("reset", "%d thread masks were changed by the game and set again (%d this boost)" % (reset, self.resets))
+        shares = self.threads.shares()
+        if shares:
+            if self.main not in shares:
+                self.switch(max(shares, key=lambda t: shares[t][0]), shares, "the main thread exited")
+            else:
+                top = max(shares, key=lambda t: shares[t][0])
+                if top != self.main and shares[top][0] > BOOST_SWITCH * shares[self.main][0]:
+                    count = self.challenger[1] + 1 if self.challenger[0] == top else 1
+                    self.challenger = (top, count)
+                    if count >= BOOST_SWITCH_SAMPLES:
+                        self.switch(top, shares, "busier for %d s" % count)
+                else:
+                    self.challenger = (None, 0)
+        # the sample before the last one taken after the apply: `processor` is where each thread ran since
+        ring = self.threads.ring
+        if self.check_due is not None and len(ring) >= 2 and ring[-2][0] >= self.check_due and ring[-1][0] > self.check_due:
+            self.check_due = None
+            before = self.threads.ring[-2][1]
+            ran = [t for t, (run, _) in self.threads.ring[-1][1].items() if run > before.get(t, (run, 0))[0] and t in self.placed]
+            off = [t for t in ran if self.threads.processor(t) not in self.placed[t]]
+            main_cpu = self.threads.processor(self.main) if self.main is not None else None
+            if off:
+                self.say("check", "%d of %d threads that ran were outside their mask (main on cpu %s)" % (len(off), len(ran), main_cpu))
+
+    def switch(self, tid, shares, why):
+        old = self.main
+        self.main = tid
+        self.challenger = (None, 0)
+        if old in self.orig:
+            self.place(old)
+        self.place(tid)
+        self.say("main", "%s -> %d %s run %d%% (%s)" % (old, tid, self.threads.comm(tid), shares[tid][0] * 100, why))
+
+    def release_masks(self):
+        for tid, cores in list(self.orig.items()):
+            if not (self.proc / str(self.pid) / "task" / str(tid)).exists():
+                continue
+            try:
+                if set(self.affinity.get(tid)) != cores:
+                    self.affinity.set(tid, cores)
+            except OSError:
+                pass
+        self.orig.clear()
+        self.placed.clear()
+        self.unplaced = set()
+        self.resets = 0
+        if self.stack is not None:
+            self.stack.release()
+        self.changed = True
+
+    def restore(self, what, reason):
+        """Everything back, no backoff (focus loss, the game gone, the daemon stopped)."""
+        was = self.state != "idle" or bool(self.orig)
+        if self.orig or (self.stack is not None and self.stack.held):
+            self.release_masks()
+        self.state = "idle"
+        if was:
+            self.say(what, reason)
+
+
+def describe(topology, modes):
+    """One line for session.log: what the chip is and what this session does with it."""
+    kinds = ", ".join("%s %.2f GHz%s" % (fmt(c), topology.freq[min(c)] / 1e6,
+                                          " capacity %d" % topology.capacity[min(c)] if topology.capacity[min(c)] else "")
+                      for c in topology.clusters())
+    small = topology.little()
+    if not small:
+        return "cores %s: no small cores, games and Steam keep every core" % kinds
+    if not modes:
+        return "cores %s: small cores %s, automatic placement off (DD_AUTO_CORES=0)" % (kinds, fmt(small))
+    game = topology.game()
+    parts = []
+    if "game" in modes:
+        parts.append("games on %s" % fmt(game) if game else "games keep every core (fewer than %d other cores)" % MIN_GAME_CORES)
+    if "stack" in modes:
+        parts.append("Steam, gamescope, Xwayland and PipeWire on %s while a game has focus" % fmt(small))
+    return "cores %s: small cores %s; %s" % (kinds, fmt(small), "; ".join(parts))
+
+
+def main(argv):
+    if argv[:1] in (["little"], ["game"], ["slow"]):
+        print(fmt(getattr(Topology(), argv[0])()))
+        return 0
+    if len(argv) == 2 and argv[0] == "hold":
+        topology = Topology()
+        cores = topology.little()
+        log(describe(topology, mode()))
+        holders = []
+        if cores and "stack" in mode():
+            holders.append(StackHolder(cores))
+        nice = webhelper_nice()
+        if nice is None:
+            log("Steam's web helper keeps its priority while a game has focus (DD_WEBHELPER_NICE=0)")
+        else:
+            holders.append(WebHelperPriority(nice))
+            log("Steam's web helper at nice %d while a game has focus (lowest nice this session may set: %d)"
+                % (nice, holders[-1].priority.floor()))
+        booster = make_booster(os.environ, topology)
+        if not holders and booster is None:
+            return 0
+        governor = Governor(argv[1], holders, booster=booster)
+        for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+            signal.signal(sig, governor.stop)
+        hold_loop(governor)
+    print(__doc__.rsplit("Usage: ", 1)[1], file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

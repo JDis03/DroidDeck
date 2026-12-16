@@ -4,6 +4,9 @@ import android.content.Context
 import com.droiddeck.launcher.core.Hashes
 import com.droiddeck.launcher.runtime.LinuxRuntime
 import com.github.luben.zstd.ZstdOutputStream
+import org.apache.commons.compress.compressors.gzip.GzipCompressorOutputStream
+import org.apache.commons.compress.compressors.xz.XZCompressorOutputStream
+import java.io.OutputStream
 import org.apache.commons.compress.archivers.tar.TarArchiveEntry
 import org.apache.commons.compress.archivers.tar.TarArchiveOutputStream
 import org.json.JSONObject
@@ -32,18 +35,30 @@ class ComponentImportTest {
         LinuxRuntime.rootDir(context).deleteRecursively()
     }
 
-    @Test fun refusesOverwritingReferencedPackageWithDifferentContent() {
+    @Test fun reimportWithSameNameAndDifferentContentReplacesAReferencedPackageAndKeepsThePin() {
         val wcpA = createWcp("src-a.wcp", "A")
         val wcpB = createWcp("src-b.wcp", "B")
-        val shaA = Hashes.sha256(wcpA)
+        val shaB = Hashes.sha256(wcpB)
 
         ComponentsManager.importPackage(context, wcpA, "dxvk.wcp")
         ComponentsManager.setGameComponent(context, "10", "dxvk", "dxvk.wcp")
 
-        assertThrows(IllegalStateException::class.java) {
-            ComponentsManager.importPackage(context, wcpB, "dxvk.wcp")
-        }
+        val replaced = ComponentsManager.importPackage(context, wcpB, "dxvk.wcp")
+        assertEquals("B", replaced.version)
 
+        val stored = File(context.filesDir, "components/packages/dxvk.wcp")
+        assertEquals(shaB, Hashes.sha256(stored))
+        assertFalse(File(context.filesDir, "components/packages/dxvk.wcp.part").exists())
+        assertEquals("dxvk.wcp", ComponentsManager.gameComponents(context, "10")["dxvk"])
+        assertEquals(ComponentsManager.IMPORT_REPLACED, replaced.importOutcome)
+    }
+
+    @Test fun reimportOfABrokenFileWithTheSameNameKeepsTheInstalledPackage() {
+        val wcpA = createWcp("src-a.wcp", "A")
+        val shaA = Hashes.sha256(wcpA)
+        ComponentsManager.importPackage(context, wcpA, "dxvk.wcp")
+        val junk = File(context.cacheDir, "junk.wcp").apply { writeText("not a package") }
+        assertThrows(java.io.IOException::class.java) { ComponentsManager.importPackage(context, junk, "dxvk.wcp") }
         val stored = File(context.filesDir, "components/packages/dxvk.wcp")
         assertEquals(shaA, Hashes.sha256(stored))
         assertFalse(File(context.filesDir, "components/packages/dxvk.wcp.part").exists())
@@ -58,6 +73,7 @@ class ComponentImportTest {
 
         val reimported = ComponentsManager.importPackage(context, wcpA, "dxvk.wcp")
         assertEquals("A", reimported.version)
+        assertEquals(ComponentsManager.IMPORT_UNCHANGED, reimported.importOutcome)
         assertEquals("dxvk.wcp", reimported.file)
 
         val stored = File(context.filesDir, "components/packages/dxvk.wcp")
@@ -78,6 +94,7 @@ class ComponentImportTest {
 
         val replaced = ComponentsManager.importPackage(context, wcpB, "dxvk.wcp")
         assertEquals("B", replaced.version)
+        assertEquals(ComponentsManager.IMPORT_REPLACED, replaced.importOutcome)
 
         val stored = File(context.filesDir, "components/packages/dxvk.wcp")
         assertEquals(shaB, Hashes.sha256(stored))
@@ -108,7 +125,26 @@ class ComponentImportTest {
         )
     }
 
-    private fun createWcp(fileName: String, version: String): File {
+    // Winlator-style .wcp packages are tar.xz (some tar.gz); the import read only zstd and failed
+    // with zstd's "Unknown frame descriptor".
+    @Test fun importsXzCompressedPackage() {
+        val wcp = createWcp("sarek.wcp", "sarek-xz") { XZCompressorOutputStream(it) }
+        val p = ComponentsManager.importPackage(context, wcp, "dxvk-sarek.wcp")
+        assertEquals("sarek-xz", p.version)
+    }
+
+    @Test fun importsGzipCompressedPackage() {
+        val wcp = createWcp("gz.wcp", "gz-1") { GzipCompressorOutputStream(it) }
+        assertEquals("gz-1", ComponentsManager.importPackage(context, wcp, "dxvk-gz.wcp").version)
+    }
+
+    @Test fun refusesUnknownFormatWithClearMessage() {
+        val junk = File(context.cacheDir, "junk.wcp").apply { writeBytes(ByteArray(64) { 0x50 }) }
+        val e = assertThrows(java.io.IOException::class.java) { ComponentsManager.importPackage(context, junk, "junk.wcp") }
+        assertTrue(e.message ?: "", (e.message ?: "").contains("not a .wcp package"))
+    }
+
+    private fun createWcp(fileName: String, version: String, wrap: (OutputStream) -> OutputStream = { ZstdOutputStream(it) }): File {
         val out = File(context.cacheDir, fileName)
         val profile = JSONObject()
             .put("type", "DXVK-Linux")
@@ -118,7 +154,7 @@ class ComponentImportTest {
             .toByteArray(Charsets.UTF_8)
         val dll = "dxvk-dll-$version".toByteArray(Charsets.UTF_8)
 
-        TarArchiveOutputStream(ZstdOutputStream(BufferedOutputStream(FileOutputStream(out)))).use { tar ->
+        TarArchiveOutputStream(wrap(BufferedOutputStream(FileOutputStream(out)))).use { tar ->
             tar.setLongFileMode(TarArchiveOutputStream.LONGFILE_POSIX)
             val profEntry = TarArchiveEntry("profile.json").apply { size = profile.size.toLong() }
             tar.putArchiveEntry(profEntry)

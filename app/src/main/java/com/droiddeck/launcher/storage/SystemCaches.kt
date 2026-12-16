@@ -1,12 +1,13 @@
 package com.droiddeck.launcher.storage
 
+import com.droiddeck.launcher.files.guestFiles
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.attribute.BasicFileAttributes
 
 /** Parts of the Linux userland that the system and Steam make again when needed, so clearing them loses nothing. */
-enum class SystemCache { TEMP, PACKAGES, STEAM_WEB, STEAM_CORRUPT }
+enum class SystemCache { TEMP, PACKAGES, STEAM_WEB, STEAM_CORRUPT, PROTON_LOGS }
 
 class SystemCacheUsage(val kind: SystemCache, val files: List<File>, val bytes: Long)
 
@@ -14,6 +15,9 @@ class SystemCacheUsage(val kind: SystemCache, val files: List<File>, val bytes: 
 class CheckoutUsage(val dir: File, val bytes: Long)
 
 object SystemCaches {
+    /** Proton's own debug log, written to the guest's home as steam-<appid>.log when a game's launch options turn PROTON_LOG on. */
+    private val PROTON_LOG = Regex("steam-[0-9]+\\.log")
+
     /** Temporary files nothing has touched for a day belong to no program still running. */
     const val TEMP_IDLE_MS = 24L * 60 * 60 * 1000
 
@@ -23,16 +27,19 @@ object SystemCaches {
      * here, and Steam's web cache and the download chunks it set aside as corrupt come back or are not needed.
      */
     fun find(rootfs: File, steamRoots: List<File>, now: Long): Map<SystemCache, List<File>> = linkedMapOf(
-        SystemCache.TEMP to File(rootfs, "tmp").listFiles().orEmpty().filter { !it.name.startsWith(".") && idle(it, now) },
+        SystemCache.TEMP to File(rootfs, "tmp").guestFiles().orEmpty().filter { !it.name.startsWith(".") && idle(it, now) },
         SystemCache.PACKAGES to File(rootfs, "var/cache/apt/archives").let { dir ->
-            dir.listFiles().orEmpty().filter { it.isFile && it.name.endsWith(".deb") } + File(dir, "partial").listFiles().orEmpty()
+            dir.guestFiles().orEmpty().filter { it.isFile && it.name.endsWith(".deb") } + File(dir, "partial").guestFiles().orEmpty()
         },
         SystemCache.STEAM_WEB to steamRoots.map { File(it, "config/htmlcache") }.filter { it.isDirectory },
         SystemCache.STEAM_CORRUPT to steamRoots.map { File(it, "steamapps/corrupt") }.filter { it.isDirectory },
+        SystemCache.PROTON_LOGS to listOf("root", "root/.droiddeck-x64").flatMap { home ->
+            File(rootfs, home).guestFiles().orEmpty().filter { PROTON_LOG.matches(it.name) && it.isFile && !Files.isSymbolicLink(it.toPath()) }
+        },
     )
 
     /** The home folder's git checkouts but the DroidDeck source, which the Agent tab's own entry covers. */
-    fun checkouts(rootfs: File): List<File> = File(rootfs, "root").listFiles().orEmpty()
+    fun checkouts(rootfs: File): List<File> = File(rootfs, "root").guestFiles().orEmpty()
         .filter { it.isDirectory && it.name != "DroidDeck" && File(it, ".git").exists() }
 
     /**

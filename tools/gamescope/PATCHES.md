@@ -132,6 +132,16 @@ app's Wayland-hosted gamescope never reaches, or need a newer gamescope than the
   the Mali bridge rejected both of the backend's modifiers for AR24, so the session ended at start
   (0933's "no usable modifier"); the bridge makes such images without the handle type and exports
   them through a dma-heap.
+- `0936-nested-composite-reasons-single-layer-passthrough.patch`: the nested (Wayland backend) present
+  names why it composites a frame (`src/Utils/NestedComposite.h`, one bit per reason) and logs every 10 s
+  `nested present, last 10 s: N composited (force a, fade b, ...), M as planes (1 layer x, 2 y, ...)`, so a
+  device log shows which path a scene takes. New convar `composite_force_single_passthrough` (off): when on,
+  `composite_force` spares a frame that is one opaque layer covering the output at its origin, which then goes
+  to the host as one plane without a backing plane (the same buffer the composite would have copied); any
+  other shape or reason still composites. droiddeck-session sets it only with `DROIDDECK_GAMESCOPE_PASSTHROUGH=1`
+  where the bridge's menus are composited (`BL_VKBRIDGE_COMPOSITE=ui`) and never on a Mali-G76 (the app's
+  `BL_GAMESCOPE_PASSTHROUGH_GPU=0`). The overlay plane limit (0135) is one more named reason. Numbered after 0935 because it is made against the tree with all earlier
+  patches. Test: `tools/gamescope/tests/nested-composite.cpp` (build-in-arch.sh).
 
 The shared DroidDeck patch also includes `0116-release-cursor-shm-buffers.patch`: pointer cursor
 surfaces have no X11/xdg window association, so routing their commits through `g_PendingCommits`
@@ -445,54 +455,3 @@ starts there as before, but no motion is sent for it. The fake pointer position 
 With the patch, the Duo starts with only the bottom bar under the parked pointer hovered and controller focus on the
 first tile (4 of 4 starts), and returns from a game the same way (3 of 3). Making 0100 ignore the X server's initial
 pointer instead was tried and rejected: the centre motion still arrived, and the header or search bar ended up hovered.
-
-## 0143 wlserver: only the first finger drives the emulated mouse
-
-In the Hover, Left, Right, Middle and Trackpad touch click modes every finger warped the X pointer and any finger lifting
-released the click. With a second finger down the pointer jumped between both fingers on every frame while the button
-stayed held, so a dragged item followed whichever finger moved last, and lifting the second finger dropped it under the
-first. The first finger of a gesture now owns the emulated mouse: only it moves the pointer and only its lift releases the
-click. Fingers that land while it is down are ignored, and so are the others once it lifts, until every finger is up.
-Touches the click modes never claimed (Passthrough, Disabled, no focused surface) still release a held click when they
-lift, and the nested pointer (`bAlwaysWarpCursor`) moves the pointer as before. `tools/tests/test_gamescope_touch_click_owner.py`
-compiles the rule from this patch.
-
-## 0144 steamcompmgr: motion into the screen edge does not decide the pointer hold
-
-0133 compares the motion gamescope sends with how the X pointer moves. At the edge of the X screen the pointer cannot move
-further, so a drawn-cursor game whose pointer sat at an edge while touch or mouse motion pushed outward counted as
-holding the pointer: the hold stayed on, every such frame restarted the 30 frames needed to release it, and touch drags
-kept turning into relative motion with no button held. The sent motion is now clamped to what the pointer can reach
-inside the X screen before it is compared, so motion into an edge counts as no motion. A recentring game is detected as
-before, since its pointer stays away from the edges. `tools/tests/test_gamescope_pointer_hold_edge.py` compiles the rule
-from this patch with the 0133 rule.
-
-## 0145 steamcompmgr: touch-down warps do not decide the pointer hold
-
-In click mode every touch-down warps the X pointer to the finger. 0133 read that jump as the pointer not following the
-sent motion, so each new stroke on a drawn-cursor game restarted the 30 following frames needed to release the hold.
-Short strokes never released it, and taps kept landing at the relative pointer instead of under the finger. wlserver now
-counts its touch-down warps, and a frame that contains one is left out of the hold decision. Touch drags, mouse motion
-and mouse warps still count, so a drag on a game that follows the pointer releases the hold and a recentring game is
-still held. `tools/tests/test_gamescope_pointer_hold_touch_down.py` compiles the rule with the 0133 rule.
-
-## 0146 rendervulkan: composite only into output images the display has finished scanning out
-
-The host compositor now releases a zero-copy display buffer as soon as the display latches the next one, and attaches
-the display's release fence to the buffer's dma-buf instead of waiting for it on the CPU. That wait had held every
-release back by about one refresh, so a chain of three buffers ran at two thirds of the refresh rate. KGSL Turnip does
-not wait on fences attached to a dma-buf, so the composite now checks each output image's dma-buf with `poll(POLLOUT)`.
-It picks the next image that is neither held by the host nor still being scanned out. Only when every free image is
-still on the display does it wait for one, up to 100 ms. On kernels that cannot attach the fence, the host keeps
-waiting itself and nothing changes. `tools/gamescope/tests/nested-swapchain.cpp` covers the choice and the busy check.
-
-## 0147 Wayland backend: a forwarded client buffer goes back to its client only after scanout
-
-When no composite is needed, gamescope hands a client's own buffer to the host compositor as a plane. The host now
-releases a buffer as soon as the display latches the next one and leaves its release fence on the buffer's dma-buf.
-gamescope returned the buffer to the client on that release, and a client whose Vulkan driver does not wait on
-fences attached to a dma-buf then drew into it while the display was still scanning it out, which showed as black
-tiles in compressed buffers. A forwarded client buffer now stays held until `poll(POLLOUT)` on its dma-buf reports
-that the display has finished with it, on a waiter thread so nothing else blocks. A release that arrives after the
-buffer was shown again is dropped, so the later release decides. Composite output images keep the 0146 path, and a
-host that waits for the fence itself releases buffers that are already idle, so nothing changes there.

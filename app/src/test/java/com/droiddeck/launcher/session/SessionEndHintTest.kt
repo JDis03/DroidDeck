@@ -102,7 +102,10 @@ class SessionEndHintTest {
     fun vulkanFailureOnNonAdrenoIdentifiesTheGpuAndOffersDriverGuidance() {
         for (family in GpuInfo.Family.entries.filter { it.mali || it == GpuInfo.Family.POWERVR || it == GpuInfo.Family.NOT_ADRENO }) {
             DetectedGpu.family = family
-            val expected = "test GPU (${family.label("test GPU")})\n" + activity.getString(R.string.session_end_vulkan_device)
+            // MaliBridge build: Mali and unknown non-Adreno GPUs keep our bridge/unsupported wording after the GPU's name.
+            val res = if (family == GpuInfo.Family.POWERVR) R.string.session_end_vulkan_device
+                else com.droiddeck.launcher.sessionEndNoVulkanRes(false, com.droiddeck.launcher.core.DeviceSupport.vkBridge(activity))
+            val expected = "test GPU (${family.label("test GPU")})\n" + activity.getString(res)
             assertEquals(family.name, expected, hintText(vulkanLog()))
         }
         DetectedGpu.family = GpuInfo.Family.POWERVR
@@ -131,6 +134,39 @@ class SessionEndHintTest {
     }
 
     @Test
+    fun cleanExitAfterResidentEvil5ClosedOnAnotherProtonSaysWhichOneItNeeds() {
+        // an earlier build on a G720 tablet: RE5 on Proton Experimental closes at start, the session keeps running and the player's own exit is status 0.
+        SessionState.logFile = log(re5WrongTool)
+        val hint = exitHint(0)
+        assertNotNull(hint)
+        assertEquals(activity.getString(R.string.session_end_re5_tool), ReflectionHelpers.getField<String>(hint, "text"))
+        assertTrue(ReflectionHelpers.getField(hint, "evenOnSuccess"))
+    }
+
+    @Test
+    fun everyHintNamesWhichOneItIsForTheSessionLog() {
+        // LOGS-056 item 1: the end screen's hint goes into session.log by name, so a Send logs upload says what the player saw.
+        SessionState.logFile = log(re5WrongTool)
+        assertEquals("re5_tool", ReflectionHelpers.getField<String>(exitHint(0), "kind"))
+        assertEquals("steam_sigill", ReflectionHelpers.getField<String>(hint(sigillLog()), "kind"))
+        assertEquals("vulkan_device", ReflectionHelpers.getField<String>(hint(vulkanLog()), "kind"))
+    }
+
+    @Test
+    fun cleanExitAfterResidentEvil5LaterStartedOnDroidDeckProtonHasNoHint() {
+        SessionState.logFile = log(re5WrongTool + re5RightTool)
+        assertNull(exitHint(0))
+        assertNull(hint(SessionState.logFile))
+    }
+
+    @Test
+    fun cleanExitKeepsNoHintForAPlaySessionThatInstalledFexOnTheWay() {
+        // A first session can start before Steam has fetched FEX and then play normally: never a hint after normal play.
+        SessionState.logFile = log("droiddeck-fex: x86 Linux programs need FEX (Steam app 3127680); the Steam client was asked to install it\n")
+        assertNull(exitHint(0))
+    }
+
+    @Test
     fun startFailureShowsTheRecordedMessage() {
         SessionState.failureCode = "POWERVR_MISSING"
         SessionState.failureMessage = "x"
@@ -153,6 +189,10 @@ class SessionEndHintTest {
         assertNull(hint(log("")))
         assertNull(hint(log("game: Illegal instruction\n== steam exited rc=132")))
     }
+
+    private val re5WrongTool = "droiddeck-game-env: Resident Evil 5: FEX not swapped (Proton 'Proton Experimental (ARM64)' is not " +
+        "DroidDeck-Proton 11-11.10); its copy protection may close the game\n"
+    private val re5RightTool = "droiddeck-game-env: Resident Evil 5: MaliBridge's FEX build for its copy protection (other games keep the stock one)\n"
 
     private fun sigillLog() = log("== STEP 12:00:00 starting the Steam client\n== steam exited rc=132\n")
 

@@ -111,6 +111,7 @@ class FrontEndState(
     val gameDebugLogsEnabled: Boolean = false,
     val gameDebugLogsNeedsRestart: Boolean = false,
     val vacDiagnostics: Boolean = false,
+    val diagScreenshots: Boolean = false,
     val agentCommands: Boolean = false,
     val graphicsLogs: Boolean = false,
     val buildWatermark: Boolean = true,
@@ -168,10 +169,10 @@ class FrontEndState(
     val phantomProcessStatus: PhantomProcessStatus = PhantomProcessStatus.NOT_APPLICABLE,
     val adreno: Boolean = true,
     val vkBridge: Boolean = false,
-    val venus: Boolean = false,
-    val venusHostVulkan: String? = null,
     val vkBridgeSafe: Boolean = true,
     val bridgeProtonDxvk: Boolean = false,
+    val steamMenus: String = SessionPrefs.STEAM_MENUS_AUTO,
+    val bridgeComposite: String = SessionPrefs.BRIDGE_COMPOSITE_AUTO,
     val showPhantomGate: Boolean = false,
     val orientation: Int = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE,
     val launcherOrientation: Int = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_USER,
@@ -236,9 +237,10 @@ class FrontEndActions(
     val onRemovePackage: (String) -> Unit,
     val onRuntime: () -> Unit,
     val onVkBridge: (Boolean) -> Unit = {},
-    val onVenus: (Boolean) -> Unit = {},
     val onVkBridgeSafe: (Boolean) -> Unit = {},
     val onBridgeProtonDxvk: (Boolean) -> Unit = {},
+    val onSteamMenus: () -> Unit = {},
+    val onBridgeComposite: () -> Unit = {},
     val onFrameGenPick: (FrameGen.Mode) -> Unit,
     val onImportLossless: () -> Unit,
     val onProtons: () -> Unit,
@@ -258,6 +260,7 @@ class FrontEndActions(
     val onEnhancedDiagnostics: () -> Unit = {},
     val onGameDebugLogs: () -> Unit = {},
     val onVacDiagnostics: () -> Unit = {},
+    val onDiagScreenshots: () -> Unit = {},
     val onAgentCommands: () -> Unit = {},
     val onGraphicsLogs: () -> Unit = {},
     val onBuildWatermark: () -> Unit = {},
@@ -268,6 +271,7 @@ class FrontEndActions(
     val onRestartApp: () -> Unit = {},
     val onBackgroundAppLimit: (Int) -> Unit = {},
     val onShareLogs: () -> Unit = {},
+    val onSendLogs: () -> Unit = {},
     val onShareSessionLog: (File) -> Unit = {},
     val onSaveSessionLog: (File) -> Unit = {},
     val onDeleteSessionLog: (File, () -> Unit) -> Unit = { _, done -> done() },
@@ -311,7 +315,6 @@ class FrontEndActions(
     val onSteamIntegration: (com.droiddeck.launcher.core.SteamIntegration.Feature?) -> Unit = {},
     val onDismissIntegration: () -> Unit = {},
     val onIntegration: (com.droiddeck.launcher.core.SteamIntegration.Feature) -> Unit = {},
-    val onIntegrationAppInfo: () -> Unit = {},
     val onIntegrationLocation: () -> Unit = {},
     val onAndroidApp: (HomeApp.LaunchableApp, Int?) -> Unit = { _, _ -> },
     val onBackActionsInverted: (Boolean) -> Unit = {},
@@ -849,6 +852,8 @@ private fun FrontEndScreenBody(s: FrontEndState, a: FrontEndActions, page: (@Com
         com.droiddeck.launcher.stores.StoresState.gameJoltPicking?.let { item -> StoreTheme(item.store) { GameJoltBuildPicker(item) { com.droiddeck.launcher.stores.StoresState.gameJoltPicking = null } } }
         com.droiddeck.launcher.stores.StoresState.steamPicking?.let { item -> StoreTheme(item.store) { SteamInstallWhereDialog(item) { com.droiddeck.launcher.stores.StoresState.steamPicking = null } } }
         StepsLayer(screenAt)
+        MaliUpdateBanner(s.updates.mali, a.updates.mali, hidden = selected == "updates" || s.sessionRunning)
+        MbAfterPlayHost(s)
         UiZooSheet()
         SessionDrawerPreview(s.secondScreenDisplays)
 

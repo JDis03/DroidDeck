@@ -53,4 +53,35 @@ class GesturePrefsTest {
         GesturePrefs.clear(context, "123")
         assertEquals(defaults, GesturePrefs.read(context, "123"))
     }
+
+    @Test fun aTouchUnderLockGameHoldsTheLeftButtonUnlessThePlayerChoseForIt() {
+        val context = RuntimeEnvironment.getApplication()
+        context.getSharedPreferences("touch_gestures", 0).edit().clear().commit()
+        val none = TouchGestureConfig.MOUSE_BEHAVIOR_NONE
+        assertEquals(none, GesturePrefs.read(context, "1629520", knownTouchGame = true).directHoldBehavior)
+        assertEquals(TouchGestureConfig.MOUSE_BEHAVIOR_CLICK, GesturePrefs.read(context, "1629520").directHoldBehavior)
+        // the player's own all-games hold choice other than the default stays
+        GesturePrefs.save(context, null, TouchGestureConfig(directHoldBehavior = TouchGestureConfig.MOUSE_BEHAVIOR_HOLD))
+        assertEquals(TouchGestureConfig.MOUSE_BEHAVIOR_HOLD, GesturePrefs.read(context, "1629520", knownTouchGame = true).directHoldBehavior)
+        GesturePrefs.clear(context, null)
+        // a choice saved for this game wins, whatever it is
+        GesturePrefs.save(context, "1629520", TouchGestureConfig(directHoldBehavior = TouchGestureConfig.MOUSE_BEHAVIOR_CLICK))
+        assertEquals(TouchGestureConfig.MOUSE_BEHAVIOR_CLICK, GesturePrefs.read(context, "1629520", knownTouchGame = true).directHoldBehavior)
+        GesturePrefs.clear(context, "1629520")
+        // Relative mouse Off for a game is touch under the lock, known or not; On is the camera swipe even for a known game
+        GesturePrefs.save(context, "1332010", TouchGestureConfig(relativeMouseMode = TouchGestureConfig.RELATIVE_MOUSE_OFF))
+        assertEquals(none, GesturePrefs.read(context, "1332010").directHoldBehavior)
+        GesturePrefs.save(context, "1629520", TouchGestureConfig(relativeMouseMode = TouchGestureConfig.RELATIVE_MOUSE_ON))
+        assertEquals(TouchGestureConfig.MOUSE_BEHAVIOR_CLICK, GesturePrefs.read(context, "1629520", knownTouchGame = true).directHoldBehavior)
+        assertEquals(TouchGestureConfig.MOUSE_BEHAVIOR_CLICK, GesturePrefs.readSavedFor(context, "1332010").directHoldBehavior)
+        context.getSharedPreferences("touch_gestures", 0).edit().clear().commit()
+    }
+
+    @Test fun touchUnderLockFollowsTheRelativeMouseChoiceThenTheTable() {
+        for (known in listOf(false, true)) {
+            assertTrue(TouchGestureConfig.touchUnderLock(TouchGestureConfig.RELATIVE_MOUSE_OFF, known))
+            assertFalse(TouchGestureConfig.touchUnderLock(TouchGestureConfig.RELATIVE_MOUSE_ON, known))
+            assertEquals(known, TouchGestureConfig.touchUnderLock(TouchGestureConfig.RELATIVE_MOUSE_AUTO, known))
+        }
+    }
 }

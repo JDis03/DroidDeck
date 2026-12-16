@@ -106,14 +106,14 @@ internal fun BottomBar(
     val shown = Hops.railPreview ?: selected
     val keys = navigationKeys(s)
     val bounds = remember { androidx.compose.runtime.mutableStateMapOf<String, androidx.compose.ui.geometry.Rect>() }
-    val tint = androidx.compose.runtime.rememberUpdatedState(LocalPalette.current.signal)
+    val tint = androidx.compose.runtime.rememberUpdatedState(if (shown == "library") MB_ACCENT else LocalPalette.current.signal)
     val content = remember { arrayOfNulls<LayoutCoordinates>(1) }
     val barContext = LocalContext.current
     remember { RailLabels.load(barContext) }
     val iconOnly = !RailLabels.shown
     Row(modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface), verticalAlignment = Alignment.CenterVertically) {
         BoxWithConstraints(Modifier.weight(1f)) {
-            val itemWidth = (maxWidth / keys.size).coerceIn(56.dp, 88.dp)
+            val itemWidth = bottomItemWidth(maxWidth.value, keys.size).dp
             Box(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).onPlaced { content[0] = it }) {
                 if (shown in keys) ChipGlide(keys.indexOf(shown), bounds[shown], tint, GlideAxis.Horizontal, corner = 14.dp, fill = 0.14f, outline = 0f)
                 Row(Modifier.selectableGroup().padding(vertical = 4.dp), horizontalArrangement = Arrangement.Center) {
@@ -127,7 +127,23 @@ internal fun BottomBar(
     }
 }
 
-internal fun navigationKeys(s: FrontEndState) = NavTabs.bar(s)
+/**
+ * Width of one bottom-bar item: an even share of the bar, 56 to 88 dp; when 56 does not fit them all, narrower down to 48 dp
+ * (the app's touch-target floor, PortraitLayoutTest) so more items stay on screen; the label shrinks to fit (FitText).
+ * Past that the bar scrolls as before.
+ */
+internal fun bottomItemWidth(barWidthDp: Float, count: Int): Float {
+    val even = barWidthDp / count.coerceAtLeast(1)
+    return if (even >= 56f) even.coerceAtMost(88f) else even.coerceAtLeast(48f)
+}
+
+/** Upstream's tab bar (NavTabs: order, hidden and More tabs the player arranged) plus MaliBridge's Library right after Games. */
+internal fun navigationKeys(s: FrontEndState): List<String> {
+    val keys = NavTabs.bar(s)
+    if (!com.droiddeck.launcher.mblibrary.MbLibrary.ENABLED || s.shortcutPicker || "library" in keys) return keys
+    val at = keys.indexOf("games")
+    return if (at < 0) keys else keys.subList(0, at + 1) + "library" + keys.subList(at + 1, keys.size)
+}
 
 internal object RailLabels {
     var shown by mutableStateOf(true)
@@ -163,7 +179,7 @@ internal fun SideRail(
         val shown = Hops.railPreview ?: selected
         val keys = navigationKeys(s)
         val bounds = remember { androidx.compose.runtime.mutableStateMapOf<String, androidx.compose.ui.geometry.Rect>() }
-        val tint = androidx.compose.runtime.rememberUpdatedState(LocalPalette.current.signal)
+        val tint = androidx.compose.runtime.rememberUpdatedState(if (shown == "library") MB_ACCENT else LocalPalette.current.signal)
         val content = remember { arrayOfNulls<LayoutCoordinates>(1) }
         Box(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).onPlaced { content[0] = it }) {
         if (shown in keys) ChipGlide(keys.indexOf(shown), bounds[shown], tint, GlideAxis.Vertical, corner = 14.dp, fill = 0.14f, outline = 0f)
@@ -196,6 +212,7 @@ internal fun SideRail(
 internal fun railLabelIcon(key: String): Pair<Int, ImageVector> = when (key) {
     "steam" -> R.string.rail_steam to Icons.Filled.SportsEsports
     "games" -> R.string.rail_games to Icons.Filled.GridView
+    "library" -> R.string.rail_library to Icons.Filled.GridView
     "soundtracks" -> R.string.rail_music to SoundtrackIcon
     "stores" -> R.string.rail_stores to Icons.Filled.LocalOffer
     "downloads" -> R.string.stores_tab_downloads to Icons.Filled.Download
@@ -243,6 +260,7 @@ private fun NavigationItems(
             RailItem(stringResource(label), icon, key, shown == key, compact, iconOnly, height, width,
                 badge = railBadge(s, key, setupNeedsAttention),
                 count = railCount(s, key),
+                logo = if (key == "library") R.drawable.ic_malibridge_logo else null,
                 place = { k -> if (k == downloadsAt) place(k).onGloballyPositioned { StoresMotion.downloadsChip = it.boundsInRoot() } else place(k) },
                 onFocus = { onFocusSelect(key) }) { onSelect(key) }
         }
@@ -255,6 +273,7 @@ private fun RailItem(
     label: String, icon: ImageVector, key: String, current: Boolean, compact: Boolean, iconOnly: Boolean, height: Dp, width: Dp,
     badge: Boolean = false,
     count: Int = 0,
+    logo: Int? = null,
     place: (String) -> Modifier = { Modifier },
     onFocus: () -> Unit = {}, onClick: () -> Unit,
 ) {
@@ -273,7 +292,7 @@ private fun RailItem(
         else if (frontFocus.focusedRail == key) frontFocus.focusedRail = null
     }
     val fg by animateColorAsState(
-        if (current) pal.signal else if (focused || hovered) colors.onBackground else colors.onSurfaceVariant,
+        if (current) (if (key == "library") MB_ACCENT else pal.signal) else if (focused || hovered) colors.onBackground else colors.onSurfaceVariant,
         Motion.tw(220), label = "railFg",
     )
     val fill by animateColorAsState(
@@ -300,9 +319,13 @@ private fun RailItem(
             .selectable(selected = current, interactionSource = src, indication = LocalIndication.current, role = Role.Tab, onClick = onClick)
             .then(if (iconOnly) Modifier.semantics { contentDescription = label } else Modifier),
     ) {
-        if (iconOnly) androidx.compose.animation.Crossfade(icon, animationSpec = Motion.tw(220), label = "railIcon") { Icon(it, contentDescription = null, tint = fg, modifier = Modifier.size(22.dp)) }
+        val glyph: @Composable (Dp) -> Unit = { px ->
+            if (logo != null) androidx.compose.foundation.Image(androidx.compose.ui.res.painterResource(logo), contentDescription = null, modifier = Modifier.size(px))
+            else androidx.compose.animation.Crossfade(icon, animationSpec = Motion.tw(220), label = "railIcon") { Icon(it, contentDescription = null, tint = fg, modifier = Modifier.size(px)) }
+        }
+        if (iconOnly) glyph(22.dp)
         else Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(3.dp)) {
-            androidx.compose.animation.Crossfade(icon, animationSpec = Motion.tw(220), label = "railIcon") { Icon(it, contentDescription = null, tint = fg, modifier = Modifier.size(if (height < 56.dp) 20.dp else 22.dp)) }
+            glyph(if (height < 56.dp) 20.dp else 22.dp)
             FitText(label, maxSize = 12.sp, modifier = Modifier.padding(horizontal = 4.dp), fontWeight = FontWeight.SemiBold, color = fg)
         }
         if (badge) Box(

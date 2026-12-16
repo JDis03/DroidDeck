@@ -108,7 +108,9 @@ static struct { unsigned replaced; } g_pace;
 static struct { unsigned commit_waits, commit_wait_limits; int64_t commit_wait_ns, commit_wait_max_ns; } g_perf;
 static int logged;
 static void droiddeck_log(const char *tag, const char *fmt, ...) { (void)tag; (void)fmt; logged++; }
-static void send_buffer_release(struct wl_resource *r) { r->released++; }
+enum { BREL_STATE_REPLACED = 12 };
+struct surface;
+static void send_release(struct surface *s, struct wl_resource *r, int site, int shown) { (void)s; (void)site; (void)shown; r->released++; }
 static unsigned feedback_discard_all(struct wl_list *list) {
     unsigned n = 0; struct wl_resource *r, *t; wl_resource_for_each_safe(r, t, list) { wl_resource_destroy(r); n++; } return n;
 }

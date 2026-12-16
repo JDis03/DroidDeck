@@ -36,7 +36,26 @@ class VkDmabufQuarantineTest(unittest.TestCase):
                  'droiddeck_dmabuf_ahb_slot', 'droiddeck_dmabuf_unref',
                  'droiddeck_release_buffer']
         helpers = []
-        if re.search(r'\bstatic int buffer_release_blocked\(', comp):
+        if re.search(r'\bstatic void send_release\(struct surface', comp):
+            # MaliBridge merge: every release goes through our send_release (per-site accounting, buffer_release.h) whose
+            # one gate is upstream's buffer_release_blocked; buffer_release_send/now (double-release block, merge with a
+            # queued paced release) are the real ones. One surface per buffer here: never shown on another.
+            helpers = ['#include "buffer_release.h"',
+                       '#define WLOGE(...) ((void)0)',
+                       'static int g_buffer_trace_left, g_buffer_notes_left, g_buffer_warns_left;',
+                       'static struct buffer_stats { unsigned held, reshown, merged, doubles; } g_buffer_stats;',
+                       'static unsigned __attribute__((unused)) wl_resource_get_id(struct wl_resource *r) { (void)r; return 1; }',
+                       'static void __attribute__((unused)) droiddeck_log(const char *t, const char *f, ...) { (void)t; (void)f; }',
+                       'static void buffer_note(int *left, const char *fmt, ...) { (void)left; (void)fmt; }',
+                       'static uint32_t __attribute__((unused)) buffer_surface_id(const struct surface *s) { (void)s; return 0; }',
+                       'static struct surface *buffer_shown_on(struct wl_resource *b, const struct surface *e) { (void)b; (void)e; return NULL; }',
+                       'void dmabuf_cpu_release(struct dmabuf_cpu *c) { (void)c; }',
+                       function(comp, 'buffer_release_blocked'),
+                       'static void send_release(struct surface *s, struct wl_resource *buffer, int site, int still_shown) {\n'
+                       '    (void)s; (void)site; (void)still_shown; if (buffer_release_blocked(buffer)) return; wl_buffer_send_release(buffer);\n}',
+                       'static void pending_release_free(struct pending_release *pr);',
+                       function(comp, 'buffer_release_send'), function(comp, 'pending_release_of'), function(comp, 'buffer_release_now')]
+        elif re.search(r'\bstatic int buffer_release_blocked\(', comp):
             helpers = [function(comp, 'buffer_release_blocked')]
             if re.search(r'\bstatic void send_buffer_release_at\(', comp):
                 # send_buffer_release is a macro over send_buffer_release_at (with buffer tracing).
@@ -57,10 +76,10 @@ class VkDmabufQuarantineTest(unittest.TestCase):
             names.insert(names.index('on_release_timer'), 'release_due_buffers')
         depth = re.search(r'^#define RELEASE_PACE_DEPTH \d+$', comp, re.M)
         if depth:
+            # the release queue cap (upstream DroidDeck #3310 idea): never reached in these scenarios
             helpers += [depth.group(0),
-                        'static void describe(const struct surface *s, char *out, size_t size) '
-                        '{ (void)s; if (size) out[0] = 0; }',
-                        'static void droiddeck_log(const char *tag, const char *fmt, ...) { (void)tag; (void)fmt; }']
+                        'static void __attribute__((unused)) describe(const struct surface *s, char *out, size_t size) '
+                        '{ (void)s; if (size) out[0] = 0; }']
         if re.search(r'\bvolatile int g_release_unpaced;', comp):
             # Releases stay paced in these scenarios (fps limit -1 sends them at once).
             helpers.insert(0, 'static int g_release_unpaced;')
@@ -84,6 +103,7 @@ class VkDmabufQuarantineTest(unittest.TestCase):
         built = subprocess.run([cc, '-std=c11', '-Wall', '-Wextra', '-Werror',
                                 '-Wno-unused-parameter', '-UNDEBUG',
                                 '-I', str(SRC.parent / 'prebuilt/include'),
+                                '-idirafter', str(SRC),  # MaliBridge merge: buffer_release.h, firstframe.h
                                 str(probe), '-o', str(cls.binary)], capture_output=True, text=True)
         if built.returncode:
             raise AssertionError(built.stdout + built.stderr)

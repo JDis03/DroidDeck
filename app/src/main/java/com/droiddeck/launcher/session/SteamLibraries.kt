@@ -1,5 +1,7 @@
 package com.droiddeck.launcher.session
 
+import com.droiddeck.launcher.files.guestFiles
+import com.droiddeck.launcher.files.guestNames
 import android.content.Context
 import android.os.storage.StorageManager
 import com.droiddeck.launcher.R
@@ -109,7 +111,7 @@ object SteamLibraries {
     private fun rawView(dir: File): File {
         if (!dir.path.startsWith("/storage/") || dir.path.startsWith("/storage/emulated")) return dir
         val raw = File("/mnt/media_rw/" + dir.path.removePrefix("/storage/"))
-        return if (raw.canRead() && raw.list() != null) raw else dir
+        return if (raw.canRead() && raw.guestNames() != null) raw else dir
     }
 
     internal fun innerLibrary(picked: File): File? {
@@ -122,7 +124,7 @@ object SteamLibraries {
         var level = listOf(root)
         repeat(depth) {
             level = level.flatMap { dir ->
-                dir.listFiles { f -> f.isDirectory && !f.name.startsWith(".") && f.name != "steamapps" && !(dir == root && f.name == "Android") }
+                dir.guestFiles { f -> f.isDirectory && !f.name.startsWith(".") && f.name != "steamapps" && !(dir == root && f.name == "Android") }
                     .orEmpty().sortedBy { it.name }
             }.take(SCAN_LIMIT - out.size)
             out += level
@@ -132,21 +134,21 @@ object SteamLibraries {
 
     internal fun gameCount(library: File): Int {
         val steamapps = File(library, "steamapps")
-        val manifests = steamapps.list()?.count { it.startsWith("appmanifest_") && it.endsWith(".acf") } ?: return 0
+        val manifests = steamapps.guestNames()?.count { it.startsWith("appmanifest_") && it.endsWith(".acf") } ?: return 0
         return manifests + depotInstalls(File(steamapps, "common")).size
     }
 
     /** Finished downloads another client left without a Steam manifest; the importer registers them from depot.config. */
     fun depotInstalls(common: File): List<File> {
         val managed = AddedGames.steamInstallDirs(common)
-        return common.listFiles { f ->
+        return common.guestFiles { f ->
             f.isDirectory && f.name.lowercase() !in managed &&
                 File(f, ".download_complete").isFile && depotRecord(File(f, ".DepotDownloader"))
         }.orEmpty().sortedBy { it.name.lowercase() }
     }
 
     private fun depotRecord(dir: File): Boolean = File(dir, "depot.config").isFile ||
-        File(dir, "completed").list()?.any { it.matches(Regex("\\d+_\\d+\\.manifest")) } == true
+        File(dir, "completed").guestNames()?.any { it.matches(Regex("\\d+_\\d+\\.manifest")) } == true
 
     fun rename(context: Context, id: String, label: String) {
         val name = clean(label).takeIf { it.isNotEmpty() } ?: return

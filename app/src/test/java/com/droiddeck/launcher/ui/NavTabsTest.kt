@@ -30,6 +30,8 @@ import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], qualifiers = "w1200dp-h752dp-land", application = android.app.Application::class)
+/* The bar is upstream's NavTabs plus MaliBridge's Library tab, which navigationKeys always puts right after Games
+ * (MbLibraryRailTest); NavTabs itself (order, More, hidden) does not list it. */
 class NavTabsTest {
     @get:Rule val compose = createRobolectricComposeRule()
     private val ctx: Context = ApplicationProvider.getApplicationContext()
@@ -40,8 +42,9 @@ class NavTabsTest {
     }
 
     @Test fun aFreshInstallShowsTheDefaultBarMoreAndHiddenTabs() {
-        assertEquals(listOf("steam", "desktop", "games", "downloads", "setup", "updates", NavTabs.MORE), navigationKeys(state()))
-        assertEquals(listOf("stores", "soundtracks", "components", "storage", "sync", "decky", "boot-movies"), NavTabs.more(state()))
+        assertEquals(listOf("steam", "desktop", "games", "library", "downloads", "setup", "updates", NavTabs.MORE), navigationKeys(state()))
+        // MaliBridge: the soundtrack tab is left out (NavTabs.MB_OFF), so it never appears in the bar or More.
+        assertEquals(listOf("stores", "components", "storage", "sync", "decky", "boot-movies"), NavTabs.more(state()))
         assertEquals(TabPlace.HIDDEN, NavTabs.place(state(), "android-apps"))
         assertEquals(TabPlace.HIDDEN, NavTabs.place(state(), "agent"))
         assertFalse(com.droiddeck.launcher.agent.AgentTab.shown)
@@ -66,13 +69,15 @@ class NavTabsTest {
     @Test fun showingMusicOnceKeepsItShownAfterReload() {
         place("soundtracks", TabPlace.BAR)
         NavTabs.load(ctx)
-        assertEquals(listOf("steam", "desktop", "games", "downloads", "setup", "updates", "soundtracks", NavTabs.MORE), navigationKeys(state()))
+        // MaliBridge: the soundtrack tab is left out (NavTabs.MB_OFF), so it never appears in the bar or More.
+        assertEquals(listOf("steam", "desktop", "games", "library", "downloads", "setup", "updates", NavTabs.MORE), navigationKeys(state()))
     }
 
     @Test fun shelvedTabsLeaveTheBarAndAddMoreAtTheEnd() {
         place("desktop", TabPlace.MORE)
         val s = state()
-        assertEquals(listOf("desktop", "stores", "soundtracks", "components", "storage", "sync", "decky", "boot-movies"), NavTabs.more(s))
+        // MaliBridge: the soundtrack tab is left out (NavTabs.MB_OFF), so it never appears in the bar or More.
+        assertEquals(listOf("desktop", "stores", "components", "storage", "sync", "decky", "boot-movies"), NavTabs.more(s))
         assertEquals(NavTabs.MORE, navigationKeys(s).last())
         assertFalse("desktop" in navigationKeys(s))
     }
@@ -103,7 +108,7 @@ class NavTabsTest {
         NavTabs.reset(ctx)
         NavTabs.load(ctx)
         assertTrue(NavTabs.isDefault())
-        assertEquals(listOf("steam", "desktop", "games", "downloads", "setup", "updates", NavTabs.MORE), navigationKeys(state()))
+        assertEquals(listOf("steam", "desktop", "games", "library", "downloads", "setup", "updates", NavTabs.MORE), navigationKeys(state()))
     }
 
     @Test fun anOldLayoutKeepsWhatItsSwitchesShowed() {
@@ -111,7 +116,7 @@ class NavTabsTest {
             .putBoolean("gameStoresEnabled", false).putBoolean("soundtracksEnabled", false).commit()
         NavTabs.load(ctx)
         val s = state()
-        assertEquals(listOf("steam", "games", "desktop", "components", "setup", "updates", NavTabs.MORE), navigationKeys(s))
+        assertEquals(listOf("steam", "games", "library", "desktop", "components", "setup", "updates", NavTabs.MORE), navigationKeys(s))
         assertEquals(listOf("storage", "sync", "decky", "boot-movies"), NavTabs.more(s))
         listOf("stores", "downloads", "soundtracks", "android-apps", "agent").forEach { assertEquals(it, TabPlace.HIDDEN, NavTabs.place(s, it)) }
         val prefs = ctx.getSharedPreferences("session", Context.MODE_PRIVATE)
@@ -139,9 +144,9 @@ class NavTabsTest {
 
     @Test fun movingSwapsWithTheNextVisibleTabAndPersists() {
         moveTab("games", -1)
-        assertEquals(listOf("steam", "games", "desktop", "downloads"), navigationKeys(state()).take(4))
+        assertEquals(listOf("steam", "games", "library", "desktop"), navigationKeys(state()).take(4))
         NavTabs.load(ctx)
-        assertEquals(listOf("steam", "games", "desktop", "downloads"), navigationKeys(state()).take(4))
+        assertEquals(listOf("steam", "games", "library", "desktop"), navigationKeys(state()).take(4))
     }
 
     @Test fun tabsMissingFromASavedOrderSlotInAfterTheirDefaultNeighbour() {
@@ -156,7 +161,8 @@ class NavTabsTest {
             .putString("navTabOrder", "steam,games,soundtracks,stores,desktop,agent,components,android-apps,setup,updates")
             .putString("navTabShelved", "soundtracks").commit()
         NavTabs.load(ctx)
-        assertEquals(listOf("soundtracks", "storage", "sync", "decky", "boot-movies"), NavTabs.more(state()))
+        // MaliBridge: the soundtrack tab is left out (NavTabs.MB_OFF), so it never appears in the bar or More.
+        assertEquals(listOf("storage", "sync", "decky", "boot-movies"), NavTabs.more(state()))
         place("sync", TabPlace.BAR)
         NavTabs.load(ctx)
         assertTrue("sync" in navigationKeys(state()))

@@ -904,6 +904,11 @@ public final class GogDownloadManager {
         return task == null ? "" : task.path;
     }
 
+    /** No product id known: the folder's goggame-*.info play tasks still decide first (GogPrimaryExeTest). */
+    static String pickExe(File installPath, String tempExe, String title) {
+        return pickExe(installPath, null, tempExe, title);
+    }
+
     /**
      * A word of the game's title in the exe name is the strongest hint: Blood Omen's kain.exe beats
      * the dxconfig.exe beside it (#680). Config and tool exes lose even when their name is the only

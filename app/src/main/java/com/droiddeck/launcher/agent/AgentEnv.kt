@@ -149,6 +149,12 @@ object AgentEnv {
 
     fun revoke(context: Context) = synchronized(lock) {
         val state = load(context)
+        // Debugging tools off: what a tester set stops reaching games. Say which keys (never their values), so a session log
+        // shows why a fix that lived only here is gone (a G925 tablet, 11-21: VKBRIDGE_HIDE_EXTS for Elden Ring).
+        val keys = listOf("pending", "active", "persistent").flatMap { strings(state.optJSONArray(it)) }.map { it.substringBefore('=') }.distinct()
+        val bins = listOf("pendingOverrides", "activeOverrides").flatMap { strings(state.optJSONArray(it)) }.distinct()
+        if (keys.isNotEmpty() || bins.isNotEmpty())
+            Log.w(TAG, "debugging tools off: agent environment cleared; keys no longer set for games: $keys; program overrides removed: $bins")
         for (key in listOf("pending", "active", "persistent", "pendingOverrides", "activeOverrides")) state.put(key, JSONArray())
         save(context, state)
         bin(context).listFiles()?.forEach { it.delete() }

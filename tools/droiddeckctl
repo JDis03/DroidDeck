@@ -1131,8 +1131,11 @@ def execute(args: argparse.Namespace, adb: str, serial: str) -> dict:
             if current in (None, 0, STEAM_CLIENT_APP):
                 raise ControlError("No game has focus; name the app id to quit", "NO_FOCUSED_GAME")
             app_id = current
-        response = provider_call(adb, serial, "quit", request={"appId": app_id, "timeout": args.timeout},
-                                 timeout=args.timeout + 40)
+        request = {"appId": app_id, "timeout": args.timeout}
+        if args.close_wait is not None:
+            request["closeWait"] = args.close_wait
+        response = provider_call(adb, serial, "quit", request=request,
+                                 timeout=args.timeout + (120 if args.close_wait is None else args.close_wait) + 40)
         return add_serial(checked(response, "QUIT_FAILED"), serial)
 
     if command == "library":
@@ -1423,9 +1426,11 @@ def build_parser() -> argparse.ArgumentParser:
     launch.add_argument("--wait", action="store_true", help="wait until the game has focus")
     launch.add_argument("--timeout", type=float, default=180)
 
-    quit_ = commands.add_parser("quit", help="quit a running game (through the client, then signals); the focused one by default")
+    quit_ = commands.add_parser("quit", help="quit a running game (its own close first, then the client, then signals); the focused one by default")
     quit_.add_argument("app_id", type=int, nargs="?")
     quit_.add_argument("--timeout", type=float, default=15)
+    quit_.add_argument("--close-wait", type=float, default=None,
+                       help="seconds the game gets to close itself first (default: the app's, 30; 0 = none)")
 
     library = commands.add_parser("library", help="the library games the front end lists, with the ids launch --game takes")
     library.add_argument("--query", help="only games whose name contains this")

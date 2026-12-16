@@ -11,6 +11,8 @@ object StoreLaunch {
     const val LAUNCHER = ".droiddeck-launch.bat"
     const val EPIC_CODE = ".droiddeck-epic-code"
     const val EPIC_ARGS = ".droiddeck-epic-args"
+    /** Epic's ownership token for a game whose catalog asks for one (-epicovt); written per launch, removed after the game. */
+    const val EPIC_OVT = ".droiddeck-epic-ovt"
     const val UBISOFT_LAUNCH = ".droiddeck-ubisoft.json"
     /** DroidDeck-Bionic's Wine has Android's root on Z:; that tool sets this to the guest's root as its Wine names it. */
     const val GUEST_ROOT = "DROIDDECK_GUEST_ROOT"
@@ -67,16 +69,22 @@ object StoreLaunch {
             lines += "if exist \"%~dp0$EPIC_CODE\" set /p $CODE_VAR=<\"%~dp0$EPIC_CODE\""
             lines += "if exist \"%~dp0$EPIC_CODE\" del \"%~dp0$EPIC_CODE\""
             lines += "if defined $CODE_VAR goto signed"
+            lines += "if exist \"%~dp0$EPIC_OVT\" del \"%~dp0$EPIC_OVT\""
             lines += "$game %*"
             lines += "goto :eof"
             lines += ":signed"
+            lines += "if exist \"%~dp0$EPIC_OVT\" goto signedovt"
             lines += "set \"$CODE_VAR=\" & $game -AUTH_LOGIN=unused -AUTH_PASSWORD=%$CODE_VAR% -AUTH_TYPE=exchangecode %*"
+            lines += "goto :eof"
+            lines += ":signedovt"
+            lines += "set \"$CODE_VAR=\" & $game -AUTH_LOGIN=unused -AUTH_PASSWORD=%$CODE_VAR% -AUTH_TYPE=exchangecode -epicovt=\"%~dp0$EPIC_OVT\" %*"
             lines += "goto :eof"
             lines += ":client"
             lines += "set \"$CLIENT_VAR=\""
             lines += "set /p $CLIENT_VAR=<\"%~dp0$EPIC_ARGS\""
             lines += "del \"%~dp0$EPIC_ARGS\""
             lines += "if exist \"%~dp0$EPIC_CODE\" del \"%~dp0$EPIC_CODE\""
+            lines += "if exist \"%~dp0$EPIC_OVT\" del \"%~dp0$EPIC_OVT\""
             lines += "set \"$CLIENT_VAR=\" & %$PARENT_VAR% \"%~dp0$exe\" %$CLIENT_VAR% %*"
         } else if (sidecar.store == Store.ROCKSTAR) {
             lines += "if not exist \"C:\\Program Files\\Rockstar Games\\Launcher\\launch.json\" goto direct"
@@ -171,37 +179,98 @@ object StoreLaunch {
         }, "stores-launch-prep").start()
     }
 
-    class CodeResult(val written: Boolean, val reason: String)
+    /**
+     * [written]: an exchange code is beside the game; [ovt]: Epic's ownership token "yes" (written), "no" (the catalog asks none),
+     * "failed" (asked, not fetched), "unknown" (catalog not read), "n/a" (no code); [ms]: time to get them; [codeLength] only, never the code.
+     */
+    class CodeResult(val written: Boolean, val reason: String, val ovt: String = "n/a", val ms: Long = 0, val codeLength: Int = 0)
 
     fun epicCode(context: Context, id: String): CodeResult {
         val app = context.applicationContext
         val result = try {
             val folder = StoreInstallRoot.gameFolders(app).firstOrNull { f -> StoreGameSidecar.read(f)?.let { it.store == Store.EPIC && it.id == id } == true }
             val sidecar = folder?.let { StoreGameSidecar.read(it) }
-            sidecar?.let { refreshLauncher(folder, it) }
-            val options = sidecar?.epic
-            if (folder == null) CodeResult(false, "not-installed")
-            else if (options != null && !options.wantsCode) {
-                File(folder, EPIC_CODE).delete()
-                CodeResult(false, if (options.offline) "offline" else "eos-off")
-            } else {
-                val file = File(folder, EPIC_CODE)
-                file.delete()
+            if (folder == null || sidecar == null) CodeResult(false, "not-installed")
+            else {
+                refreshLauncher(folder, sidecar)
                 val support = StoresState.backend(Store.EPIC) as? EpicLaunchSupport
-                val code = support?.exchangeCode(app)
-                when {
-                    support == null -> CodeResult(false, "no-backend")
-                    code != null -> { file.writeText(code); CodeResult(true, "ok") }
-                    StoreAccounts.signedInAs(app, Store.EPIC) == null -> CodeResult(false, "signed-out")
-                    support.signInExpired(app) -> { StoresState.markSignInExpired(Store.EPIC); CodeResult(false, "sign-in-expired") }
-                    else -> CodeResult(false, "exchange-failed")
-                }
+                if (support == null) CodeResult(false, "no-backend")
+                else epicLaunchIn(app, folder, sidecar, support) { StoreAccounts.signedInAs(app, Store.EPIC) != null }
             }
         } catch (e: Exception) {
             CodeResult(false, "error-" + e.javaClass.simpleName)
         }
-        Log.i(TAG, "epic launch id=$id code=${if (result.written) "yes" else "no"} reason=${result.reason}")
+        val title = runCatching {
+            StoreInstallRoot.gameFolders(app).firstNotNullOfOrNull { f -> StoreGameSidecar.read(f)?.takeIf { it.store == Store.EPIC && it.id == id }?.title }
+        }.getOrNull()
+        // The stores log (Send logs carries it), named by title: a 32-hex Epic id becomes '<redacted:key>' in a shared log.
+        StoresState.logLine(epicLogLine(id, result, title), warn = !result.written && epicNotice(result) != null)
+        if (result.reason == "sign-in-expired") StoresState.markSignInExpired(Store.EPIC)
+        notify(app, id, result)
         return result
+    }
+
+    /**
+     * What the Epic Games Launcher would hand the game, minted by the app right before it starts: an exchange code
+     * (-AUTH_PASSWORD) and, for a game whose catalog sets OwnershipToken, Epic's ownership token (-epicovt). Both go into the game's
+     * folder for the launcher .bat only; neither is logged.
+     */
+    fun epicLaunchIn(context: Context, folder: File, sidecar: StoreGameSidecar, support: EpicLaunchSupport, signedIn: () -> Boolean): CodeResult {
+        val started = android.os.SystemClock.elapsedRealtime()
+        val codeFile = File(folder, EPIC_CODE)
+        val ovtFile = File(folder, EPIC_OVT)
+        codeFile.delete()
+        ovtFile.delete()
+        val options = sidecar.epic
+        if (!options.wantsCode) return CodeResult(false, if (options.offline) "offline" else "eos-off")
+        val code = support.exchangeCode(context)
+        if (code == null) {
+            val reason = when {
+                !signedIn() -> "signed-out"
+                support.signInExpired(context) -> "sign-in-expired"
+                else -> "exchange-failed"
+            }
+            return CodeResult(false, reason, ms = android.os.SystemClock.elapsedRealtime() - started)
+        }
+        codeFile.writeText(code)
+        val namespace = sidecar.extra["namespace"].orEmpty()
+        val item = sidecar.extra["catalogItemId"].orEmpty()
+        val ovt = if (namespace.isEmpty() || item.isEmpty()) "unknown" else when (support.needsOwnershipToken(context, namespace, item)) {
+            null -> "unknown"
+            false -> "no"
+            true -> {
+                val bytes = runCatching { support.ownershipToken(context, namespace, item) }.getOrNull()
+                if (bytes != null && bytes.isNotEmpty()) { ovtFile.writeBytes(bytes); "yes" } else "failed"
+            }
+        }
+        return CodeResult(true, "ok", ovt, android.os.SystemClock.elapsedRealtime() - started, code.length)
+    }
+
+    fun epicLogLine(id: String, r: CodeResult, title: String? = null): String =
+        "epic launch ${title?.takeIf { it.isNotBlank() }?.let { "\"$it\"" } ?: "id=$id"} code=${if (r.written) "yes" else "no"} reason=${r.reason} ms=${r.ms}" +
+            (if (r.written) " len=${r.codeLength} ovt=${r.ovt}" else "")
+
+    /** The message for a launch that will start without the player's Epic sign-in; null when the game is meant to (offline / EOS off). */
+    fun epicNotice(r: CodeResult): Int? = when (r.reason) {
+        "signed-out", "sign-in-expired" -> com.droiddeck.launcher.R.string.epic_launch_signed_out
+        "exchange-failed", "no-backend" -> com.droiddeck.launcher.R.string.epic_launch_no_code
+        else -> if (r.reason.startsWith("error-")) com.droiddeck.launcher.R.string.epic_launch_no_code else null
+    }
+
+    @Volatile private var lastNotice: Pair<String, Long>? = null
+
+    private fun notify(app: Context, id: String, result: CodeResult) {
+        val text = epicNotice(result) ?: return
+        val now = android.os.SystemClock.elapsedRealtime()
+        val last = lastNotice
+        if (last != null && last.first == id && now - last.second < 60_000L) return
+        lastNotice = id to now
+        val title = runCatching {
+            StoreInstallRoot.gameFolders(app).firstNotNullOfOrNull { f -> StoreGameSidecar.read(f)?.takeIf { it.store == Store.EPIC && it.id == id }?.title }
+        }.getOrNull() ?: id
+        android.os.Handler(android.os.Looper.getMainLooper()).post {
+            android.widget.Toast.makeText(app, app.getString(text, title), android.widget.Toast.LENGTH_LONG).show()
+        }
     }
 
     fun prepare(context: Context, game: Library.SteamGame, onReady: () -> Unit) {
@@ -215,4 +284,8 @@ object StoreLaunch {
 interface EpicLaunchSupport {
     fun exchangeCode(context: Context): String?
     fun signInExpired(context: Context): Boolean
+    /** The catalog's OwnershipToken attribute for the game; null when the catalog could not be read. */
+    fun needsOwnershipToken(context: Context, namespace: String, catalogItemId: String): Boolean? = false
+    /** Epic's ownership token for the signed-in account and the game, or null. */
+    fun ownershipToken(context: Context, namespace: String, catalogItemId: String): ByteArray? = null
 }

@@ -101,4 +101,43 @@ class NoSteamLaunchTest {
         assertNull(NoSteamLaunch.nameFor("/usr/bin/retroarch", emptyList()))
         assertNull(NoSteamLaunch.nameFor(NoSteamLaunch.PROTON_RUN, listOf("/x/a.exe")))
     }
+
+    // a player log: a player's RE3 (added game 2426315322, Start without Steam on) closed on 'SteamAPI_Init() failed'; the notice
+    // needs_steam turns the setting off for that game alone so its next start goes through the Steam session
+    @Test fun aGameThatNeedsSteamStartsWithSteamNextTime() {
+        val re3 = Library.SteamGame((2426315322L).toInt(), "RE3", null, Library.ADDED)
+        GameEnvironmentStore.setGameNoSteam(context, "2426315322", true)
+        GameEnvironmentStore.setGameNoSteam(context, "2733369024", true)
+        assertTrue(NoSteamLaunch.enabled(context, re3))
+        assertTrue(NoSteamLaunch.steamNeeded(context, "2426315322"))
+        assertFalse(NoSteamLaunch.enabled(context, re3))
+        assertTrue(NoSteamLaunch.enabled(context, shortcut))  // another game keeps its choice
+        assertFalse(NoSteamLaunch.steamNeeded(context, "2426315322"))  // already off: nothing to say
+        assertFalse(NoSteamLaunch.steamNeeded(context, ""))
+        assertFalse(NoSteamLaunch.steamNeeded(context, "../x"))
+        assertNull(NoSteamLaunch.withSteamNeeded(GameEnvironment.Config(), "413150"))
+    }
+
+    // GH #50: controller as mouse and keyboard turned on for Penumbra (an added game) was on for every added game:
+    // all of them run droiddeck-proton-run, and the key was the program alone
+    @Test fun eachGameWithoutSteamKeepsItsOwnInputSettings() {
+        val penumbra = NoSteamLaunch.sessionGameKey(NoSteamLaunch.PROTON_RUN, listOf("--app", "3011234567", "--dir", "/g/P", "--", "/g/P/Penumbra.exe"))
+        val amnesia = NoSteamLaunch.sessionGameKey(NoSteamLaunch.PROTON_RUN, listOf("--app", "3029999999", "--", "/g/A/Amnesia.exe"))
+        assertEquals("program:${NoSteamLaunch.PROTON_RUN}#3011234567", penumbra)
+        assertTrue(penumbra != amnesia)
+        com.droiddeck.launcher.session.SessionPrefs.setPadKbm(context, penumbra, true)
+        assertTrue(com.droiddeck.launcher.session.SessionPrefs.padKbm(context, penumbra))
+        assertFalse(com.droiddeck.launcher.session.SessionPrefs.padKbm(context, amnesia))
+        assertEquals("program:${NoSteamLaunch.BATTLENET}#WOW", NoSteamLaunch.sessionGameKey(NoSteamLaunch.BATTLENET, listOf("launch", "WOW")))
+        assertEquals("program:${NoSteamLaunch.EPIC}", NoSteamLaunch.sessionGameKey(NoSteamLaunch.EPIC, listOf("run")))
+        assertEquals("program:/usr/bin/x", NoSteamLaunch.sessionGameKey("/usr/bin/x", listOf("--app", "../../x")))
+        // touch gestures saved for the program before keep applying to its games until one has its own
+        val old = com.droiddeck.launcher.input.TouchGestureConfig().copy(longPressEnabled = true, longPressDelay = 777)
+        com.droiddeck.launcher.input.GesturePrefs.save(context, "program:${NoSteamLaunch.PROTON_RUN}", old)
+        assertEquals(old.toJson(), com.droiddeck.launcher.input.GesturePrefs.read(context, amnesia).toJson())
+        com.droiddeck.launcher.input.GesturePrefs.save(context, penumbra, old.copy(longPressDelay = 555))
+        assertEquals(555, com.droiddeck.launcher.input.GesturePrefs.read(context, penumbra).longPressDelay)
+        assertEquals(777, com.droiddeck.launcher.input.GesturePrefs.read(context, amnesia).longPressDelay)
+        context.getSharedPreferences("touch_gestures", android.content.Context.MODE_PRIVATE).edit().clear().commit()
+    }
 }

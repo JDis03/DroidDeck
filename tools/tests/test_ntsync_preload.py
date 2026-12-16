@@ -570,6 +570,29 @@ class NtsyncPreloadTest(unittest.TestCase):
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
         self.assertIn("done fails=0", out.stdout)
 
+    # DD_NTSYNC_STATS=1 (default off): how long the game's waits on Wine sync objects really sleep. Sekiro on a test tablet, 11-21: the main
+    # thread slept ~2,850 times a second (~80 per frame), 19 of 22 futex samples inside droiddeck-ntsync; whether a longer spin before
+    # the futex would catch them depends on these durations. One line per DD_NTSYNC_STATS_S seconds and one at exit, on stderr.
+    def test_wait_stats_line_when_asked_and_silent_when_not(self):
+        env = dict(os.environ, LD_PRELOAD=str(self.preload), DD_SYNC="1", DD_NTSYNC_STATS="1", DD_NTSYNC_STATS_S="1")
+        out = subprocess.run([str(self.program)], env=env, capture_output=True, text=True, timeout=90)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        lines = [l for l in out.stderr.splitlines() if l.startswith("droiddeck-ntsync: waits ")]
+        self.assertTrue(lines, out.stderr[-2000:])
+        last = lines[-1]
+        for key in ("waits ", "met in the spin ", "slept ", "<20us ", "<50us ", "<200us ", "<1ms ", "<5ms ", "longer ", "timeouts "):
+            self.assertIn(key, last)
+        waits = int(last.split("waits ")[1].split()[0].rstrip(","))
+        slept = int(last.split("slept ")[1].split()[0].rstrip(","))
+        self.assertGreater(waits, 100)  # the program waits thousands of times
+        self.assertGreater(slept, 0)    # its cross-thread waits sleep
+        spun = int(last.split("met in the spin ")[1].split()[0].rstrip(","))
+        hist = sum(int(last.split(k)[1].split()[0].rstrip(",)")) for k in ("<20us ", "<50us ", "<200us ", "<1ms ", "<5ms ", "longer "))
+        self.assertEqual(hist, slept)              # the duration buckets hold the futex sleeps only
+        self.assertLessEqual(spun + slept, waits)  # a wait met in the spin is not also a sleep
+        plain = self.run_program()
+        self.assertNotIn("droiddeck-ntsync: waits", plain.stderr)
+
     def test_repeated_runs_stay_consistent(self):
         for _ in range(3):
             out = self.run_program()

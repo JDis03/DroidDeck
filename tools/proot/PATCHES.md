@@ -196,6 +196,18 @@ Old kernel fixes:
   by the kernel instead. The original clone flags are preserved. When the kernel supplies a valid
   ID in the notification, normal setup is unchanged. No timers or background polling are added.
   Completely missing notifications and ambiguous matches for separate processes are not recovered.
+- `0025-no-seccomp-void-sigsys.patch` - with `PROOT_NO_SECCOMP` (Performance → "Run proot without
+  seccomp") PRoot never gets a seccomp event, so it never learns that Linux 4.8 and newer run the
+  system's filter after the ptrace stop. Android's app policy then saw the void number PRoot writes
+  at that stop for the calls it emulates or refuses (`getcwd`, `chdir`, `brk`, a path that does not
+  exist), raised SIGSYS, and PRoot answered the SIGSYS with `ENOSYS` over the call's real result:
+  `getcwd: cannot access parent directories: Function not implemented`, tar `Cannot open: Function
+  not implemented` for new files, uutils aborting on `/proc/self/exe` (log T014, Huawei P30 Pro,
+  4.14). A SIGSYS for the void number on a call PRoot voided itself now tells it the order, and the
+  call keeps its result. Kernels before 4.8 never raise that SIGSYS, a void number the program
+  passed itself still answers `ENOSYS`, and with PRoot's filter on the order was already known.
+  `bench/android10-filter-check.sh` builds the patched proot on an x86_64 host and checks both modes
+  under a filter shaped like Android 10's (it fails without this patch).
 
 Development diagnostics:
 

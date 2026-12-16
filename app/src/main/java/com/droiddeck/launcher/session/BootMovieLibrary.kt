@@ -1,5 +1,7 @@
 package com.droiddeck.launcher.session
 
+import com.droiddeck.launcher.files.guestFiles
+import com.droiddeck.launcher.files.guestWalk
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Bitmap.CompressFormat
@@ -106,7 +108,7 @@ object BootMovieLibrary {
         restore(context)
         val meta = readMeta(context)
         val names = HashSet<String>()
-        customMovieDirs(context).flatMap { dir -> dir.listFiles { f -> isMovie(f) }.orEmpty().toList() }
+        customMovieDirs(context).flatMap { dir -> dir.guestFiles { f -> isMovie(f) }.orEmpty().toList() }
             .filter { names.add(it.name) }.sortedBy { it.name.lowercase() }.forEach { f ->
             val info = meta.optJSONObject(f.name)
             val source = info?.optString("source")?.takeIf { it.isNotEmpty() } ?: SOURCE_STEAM
@@ -119,7 +121,7 @@ object BootMovieLibrary {
         }
         val bought = HashMap<String, String>()
         for (root in steamRoots(context)) {
-            File(root, "steamui/movies").listFiles { f -> isWebm(f) && f.nameWithoutExtension.lowercase() in NATIVE }.orEmpty()
+            File(root, "steamui/movies").guestFiles { f -> isWebm(f) && f.nameWithoutExtension.lowercase() in NATIVE }.orEmpty()
                 .sortedBy { it.name.lowercase() }.forEach { steam.putIfAbsent(STEAM_PREFIX + "/movies/" + it.name, it) }
             val scan = pointShopMovies(root)
             bought.putAll(scan.titles)
@@ -155,8 +157,7 @@ object BootMovieLibrary {
         val found = listOf("config", "userdata", "appcache", "steamui").flatMap { top ->
             val base = File(root, top)
             if (!base.isDirectory) return@flatMap emptyList()
-            base.walkTopDown().maxDepth(5)
-                .onEnter { dir -> dir.name !in skippedFolders && !(top == "steamui" && dir.parentFile == base && dir.name == "movies") }
+            base.guestWalk(5) { dir -> dir.name !in skippedFolders && !(top == "steamui" && dir.parentFile == base && dir.name == "movies") }
                 .take(20_000).filter { isMovie(it) }.toList()
         }.sortedBy { it.path.lowercase() }
         val titles = HashMap<String, String>()
@@ -171,7 +172,7 @@ object BootMovieLibrary {
     private fun boughtTitle(root: File, id: String): String? {
         val key = "communityitemid\\\":\\\"$id\\\""
         val title = Regex("item_title\\\\\":\\\\\"([^\\\\\"]*)")
-        for (user in File(root, "userdata").listFiles { f -> f.isDirectory }.orEmpty()) {
+        for (user in File(root, "userdata").guestFiles { f -> f.isDirectory }.orEmpty()) {
             val text = runCatching { File(user, "config/localconfig.vdf").readText() }.getOrNull() ?: continue
             val at = text.indexOf(key)
             if (at < 0) continue
@@ -281,12 +282,12 @@ object BootMovieLibrary {
                         if (gone) {
                             editMeta(context) { it.remove(name) != null }
                             File(thumbsDir(context), coverName(name)).delete()
-                            thumbsDir(context).listFiles { f -> f.name.startsWith("frame-" + safe(name) + "-") }?.forEach { it.delete() }
+                            thumbsDir(context).guestFiles { f -> f.name.startsWith("frame-" + safe(name) + "-") }?.forEach { it.delete() }
                         }
                     }
                     if (gone) {
                         val prefixes = listOfNotNull(target, main.takeIf { ownsRecord }).map { variantPrefix(it) }
-                        File(context.filesDir, "boot-movie/variants").listFiles { f -> prefixes.any { f.name.startsWith(it) } }?.forEach { it.delete() }
+                        File(context.filesDir, "boot-movie/variants").guestFiles { f -> prefixes.any { f.name.startsWith(it) } }?.forEach { it.delete() }
                     }
                     gone
                 }
@@ -356,7 +357,7 @@ object BootMovieLibrary {
             val width = 480
             val scaled = if (bitmap.width > width) Bitmap.createScaledBitmap(bitmap, width, (bitmap.height * width / bitmap.width).coerceAtLeast(1), true) else bitmap
             thumbsDir(context).mkdirs()
-            thumbsDir(context).listFiles { f -> f.name.startsWith("frame-" + safe(name) + "-") }?.forEach { it.delete() }
+            thumbsDir(context).guestFiles { f -> f.name.startsWith("frame-" + safe(name) + "-") }?.forEach { it.delete() }
             val staged = File(thumbsDir(context), "$key.staged")
             staged.outputStream().use { scaled.compress(CompressFormat.JPEG, 82, it) }
             if (staged.renameTo(frame)) frame else null

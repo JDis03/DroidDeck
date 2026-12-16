@@ -25,6 +25,7 @@ public:
     bool destroy();
     void abandon();
     bool valid() const { return device_ != VK_NULL_HANDLE && ready_; }
+    bool scratchFailed() const { return scratchFailed_; }
     const Config& config() const { return cfg_; }
 
     struct Img { VkImage image = VK_NULL_HANDLE; VkDeviceMemory mem = VK_NULL_HANDLE;
@@ -91,6 +92,7 @@ private:
     VkExtent2D extent_{};
     uint64_t imageGeneration_ = 0;
     bool ready_ = false;
+    bool scratchFailed_ = false;  // the per-size descriptor sets could not be made: generation stays off
     bool completionUnknown_ = false;
     bool deviceLost_ = false;
     int  flowFinest_ = kFlowFinestDefault;

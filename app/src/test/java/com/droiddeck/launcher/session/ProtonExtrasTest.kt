@@ -21,6 +21,10 @@ import java.io.File
 class ProtonExtrasTest {
     @get:Rule val temp = TemporaryFolder()
 
+    // The update mechanics are tested unpinned; the pin (VALIDATED_OWN) has its own tests below.
+    @org.junit.Before fun unpinned() { ProtonExtras.validatedOwn = null }
+    @org.junit.After fun pinned() { ProtonExtras.validatedOwn = ProtonExtras.VALIDATED_OWN }
+
     private fun tool(id: String) = ProtonExtras.tools.single { it.id == id }
 
     private fun asset(name: String, digest: String? = null) = JSONObject()
@@ -305,16 +309,130 @@ class ProtonExtrasTest {
     }
 
     @Test
-    fun anUpdateKeepsTheUsersProtonSettingsFile() {
+    fun anInstallTakesTheUsersProtonSettingsFileAndRemovesOnlyUnusedBuilds() {
         val context = RuntimeEnvironment.getApplication()
         val tools = File(LinuxRuntime.rootDir(context), "root/.local/share/Steam/compatibilitytools.d")
         tools.deleteRecursively()
+        File(LinuxRuntime.rootDir(context), "root/.local/share/droiddeck-compat").deleteRecursively()
+        File(LinuxRuntime.rootDir(context), "root/.local/share/Steam/config").deleteRecursively()
         File(installTool(tools, "DroidDeck-Proton 11-11.1"), "user_settings.py").writeText("old")
         File(installTool(tools, "DroidDeck-Proton 11-11.4"), "user_settings.py").writeText("mine")
+        for (name in listOf("DroidDeck-Proton 11-11.1", "DroidDeck-Proton 11-11.4"))
+            File(tools, "$name/compatibilitytool.vdf").writeText(vdf(name.replace(' ', '-')))
         installTool(tools, "DroidDeck-Proton 11-11.5")
-        ProtonExtras.tidy(context)
+        ProtonExtras.settleAfterInstall(context, tool("droiddeck"), "DroidDeck-Proton 11-11.5")
         assertEquals(listOf("DroidDeck-Proton 11-11.5"), ProtonExtras.installedAll(context, tool("droiddeck")))
         assertEquals("mine", File(tools, "DroidDeck-Proton 11-11.5/user_settings.py").readText())
+    }
+
+    // as a real build's file: 0.7.1 counts a build as usable only with a Windows from_oslist (ProtonExtras.usable)
+    private fun vdf(internal: String) = "\"compatibilitytools\"\n{\n  \"compat_tools\"\n  {\n    \"$internal\" // Internal name\n    {\n      \"from_oslist\" \"windows\"\n    }\n  }\n}\n"
+
+    private fun mapping(vararg entries: Pair<String, String>) =
+        "\"InstallConfigStore\" { \"Software\" { \"Valve\" { \"Steam\" { \"CompatToolMapping\" { " +
+            entries.joinToString(" ") { (app, name) -> "\"$app\" { \"name\" \"$name\" \"config\" \"\" \"priority\" \"250\" }" } + " } } } } }"
+
+    // 11-04 golden: DroidDeck-Proton 11-12.1 appeared upstream; v0.5.5.2 moved the app's picks to it and deleted 11-11.x.
+    @Test
+    fun aBuildAGameOrAPickIsOnIsNeverRemovedAndNothingIsMoved() {
+        ProtonExtras.validatedOwn = listOf("DroidDeck-Proton-11-11.10", "DroidDeck-Proton-11-11.11")
+        val context = RuntimeEnvironment.getApplication()
+        val root = LinuxRuntime.rootDir(context)
+        val tools = File(root, "root/.local/share/Steam/compatibilitytools.d").apply { deleteRecursively() }
+        val compat = File(root, "root/.local/share/droiddeck-compat").apply { deleteRecursively(); mkdirs() }
+        for (v in listOf("11-11.8", "11-11.9", "11-11.10", "11-11.11", "11-12.1")) {
+            File(installTool(tools, "DroidDeck-Proton $v"), "compatibilitytool.vdf").writeText(vdf("DroidDeck-Proton-$v"))
+        }
+        File(root, "root/.local/share/Steam/config").mkdirs()
+        File(root, "root/.local/share/Steam/config/config.vdf").writeText(mapping("0" to "DroidDeck-Proton-11-11.10", "42" to "DroidDeck-Proton-11-11.10"))
+        val games = """{"version":1,"games":{"43":{"valve":false,"dir":"DroidDeck-Proton 11-11.9"}}}"""
+        File(compat, "games.json").writeText(games)
+        File(compat, "state.json").writeText("""{"default":"DroidDeck-Proton-11-11.10","tools":[{"name":"DroidDeck-Proton-11-11.8"}],"own_builds":["DroidDeck-Proton-11-11.8"]}""")
+        ProtonExtras.tidy(context)
+        // 11-11.8: nothing uses it (the catalog lists in state.json don't count). 11-11.9: the app's pick for 43. 11-11.10: game 42
+        // and the default. 11-11.11: the newest validated. 11-12.1: the newest installed.
+        assertEquals(listOf("DroidDeck-Proton 11-11.9", "DroidDeck-Proton 11-11.10", "DroidDeck-Proton 11-11.11", "DroidDeck-Proton 11-12.1"),
+            ProtonExtras.installedAll(context, tool("droiddeck")))
+        assertEquals(games, File(compat, "games.json").readText())
+        assertTrue(File(root, "root/.local/share/Steam/config/config.vdf").readText().contains("\"42\" { \"name\" \"DroidDeck-Proton-11-11.10\""))
+        // a state file that cannot be read keeps everything
+        File(compat, "state.json").writeText("{not json")
+        File(installTool(tools, "DroidDeck-Proton 11-11.7"), "compatibilitytool.vdf").writeText(vdf("DroidDeck-Proton-11-11.7"))
+        assertTrue(ProtonExtras.removable(context, tool("droiddeck")).isEmpty())
+    }
+
+    @Test
+    fun underThePinOnlyValidatedBuildsAreOfferedAndInstalled() {
+        val pin = listOf("DroidDeck-Proton-11-11.10", "DroidDeck-Proton-11-11.11")
+        ProtonExtras.validatedOwn = pin
+        val context = RuntimeEnvironment.getApplication()
+        assertEquals("DroidDeck-Proton-11-11.11", ProtonExtras.pinnedLatest())
+        assertEquals("DroidDeck-Proton-11-11.10", ProtonExtras.cachedLatest(context, tool("droiddeck")))
+        assertNull(ProtonExtras.pinnedUpdate(listOf("DroidDeck-Proton 11-11.11"), pin))
+        assertNull(ProtonExtras.pinnedUpdate(listOf("DroidDeck-Proton 11-11.11", "DroidDeck-Proton 11-12.1"), pin))
+        assertEquals("DroidDeck-Proton-11-11.11", ProtonExtras.pinnedUpdate(listOf("DroidDeck-Proton 11-11.10"), pin))
+        assertEquals("DroidDeck-Proton-11-11.10", ProtonExtras.pinnedUpdate(listOf("DroidDeck-Proton 11-12.1"), pin))
+        assertNull(ProtonExtras.pinnedUpdate(emptyList(), pin))
+        val feed = JSONArray().put(droiddeckRelease("11-12.1")).put(droiddeckRelease("11-11.11")).put(droiddeckRelease("11-11.10"))
+        assertEquals("DroidDeck-Proton-11-11.11", ProtonExtras.pickAsset(tool("droiddeck"), feed)?.tag)
+        assertNull(ProtonExtras.pickAsset(tool("droiddeck"), JSONArray().put(droiddeckRelease("11-12.1"))))
+        assertEquals("GE-Proton11-12", ProtonExtras.pickAsset(tool("ge"), JSONArray().put(
+            release("GE-Proton11-12", asset("GE-Proton11-12-aarch64.tar.gz"))))?.tag)
+        assertTrue(ProtonExtras.isValidated("DroidDeck-Proton 11-11.10"))
+        assertFalse(ProtonExtras.isValidated("DroidDeck-Proton 11-12.1"))
+        assertFalse("11-12.1 must not be in the shipped list", ProtonExtras.VALIDATED_OWN.any { it.endsWith("11-12.1") })
+    }
+
+    // Release prep T11 (11-04): new installs get 11-11.10, the build tested most, ahead of 11-11.11, which
+    // stays validated and selectable. Fails on t10 (84b4f1e32): the newest validated build (11-11.11) was what the app installed.
+    @Test
+    fun theDefaultIsTheTabletTestedBuildAndTheNewerOneStaysSelectable() {
+        // the shipped pin (the class's @Before turns it off for the older unpinned tests)
+        ProtonExtras.validatedOwn = ProtonExtras.VALIDATED_OWN
+        val context = RuntimeEnvironment.getApplication()
+        val own = tool("droiddeck")
+        assertEquals("DroidDeck-Proton-11-11.10", ProtonExtras.VALIDATED_OWN.first())
+        assertEquals("DroidDeck-Proton-11-11.10", ProtonExtras.pinnedDefault())
+        // a fresh install: what the Proton list offers to install, what the session install asks for
+        assertEquals("DroidDeck-Proton-11-11.10", ProtonExtras.cachedLatest(context, own))
+        val requests = File(LinuxRuntime.rootDir(context), "root/.dd-proton-extra").apply { delete() }
+        ProtonExtras.enqueue(context, own)
+        assertEquals("droiddeck --tag DroidDeck-Proton-11-11.10\n", requests.readText())
+        ProtonExtras.unqueue(context, own)
+        // the tags tried in turn: the default first; an update the player tapped first when it is validated
+        assertEquals(listOf("DroidDeck-Proton-11-11.10", "DroidDeck-Proton-11-11.11"), ProtonExtras.pinnedTries(null, ProtonExtras.VALIDATED_OWN))
+        assertEquals(listOf("DroidDeck-Proton-11-11.11", "DroidDeck-Proton-11-11.10"),
+            ProtonExtras.pinnedTries("DroidDeck-Proton-11-11.11", ProtonExtras.VALIDATED_OWN))
+        assertEquals(listOf("DroidDeck-Proton-11-11.10", "DroidDeck-Proton-11-11.11"),
+            ProtonExtras.pinnedTries("DroidDeck-Proton-11-12.1", ProtonExtras.VALIDATED_OWN))
+        // 11-11.11 stays validated and is offered (selectable) to a player on 11-11.10, never installed on its own
+        assertTrue(ProtonExtras.isValidated("DroidDeck-Proton 11-11.11"))
+        assertEquals("DroidDeck-Proton-11-11.11", ProtonExtras.pinnedUpdate(listOf("DroidDeck-Proton 11-11.10"), ProtonExtras.VALIDATED_OWN))
+        // a player v0.5.5.2 moved to 11-12.1 gets the default next to it
+        assertEquals("DroidDeck-Proton-11-11.10", ProtonExtras.pinnedUpdate(listOf("DroidDeck-Proton 11-12.1"), ProtonExtras.VALIDATED_OWN))
+    }
+
+    @Test
+    fun theGuestGetsTheValidatedList() {
+        val root = temp.newFolder("rootfs")
+        SessionFiles.writeValidatedProtons(root, ProtonExtras.VALIDATED_OWN)
+        assertEquals(ProtonExtras.VALIDATED_OWN, File(root, "etc/droiddeck/proton-validated").readLines())
+        SessionFiles.writeValidatedProtons(root, null)
+        assertFalse(File(root, "etc/droiddeck/proton-validated").exists())
+    }
+
+    @Test
+    fun aSessionInstallAsksForTheValidatedTag() {
+        ProtonExtras.validatedOwn = listOf("DroidDeck-Proton-11-11.10", "DroidDeck-Proton-11-11.11")
+        val context = RuntimeEnvironment.getApplication()
+        val requests = File(LinuxRuntime.rootDir(context), "root/.dd-proton-extra").apply { delete() }
+        ProtonExtras.enqueue(context, tool("droiddeck"))
+        assertEquals("droiddeck --tag DroidDeck-Proton-11-11.10\n", requests.readText())
+        assertTrue(ProtonExtras.queued(context, tool("droiddeck")))
+        ProtonExtras.enqueue(context, tool("droiddeck"))
+        assertEquals(1, requests.readText().lines().count { it.isNotBlank() })
+        ProtonExtras.unqueue(context, tool("droiddeck"))
+        assertFalse(requests.exists())
     }
 
     @Test
@@ -333,6 +451,92 @@ class ProtonExtrasTest {
         installTool(tools, "DroidDeck-Proton 11-11.2")
         assertNull(ProtonExtras.missing(context, tool("droiddeck")))
         assertEquals("DroidDeck-Proton-11-11.4", ProtonExtras.update(context, tool("droiddeck")))
+    }
+
+    // A title the known-games table starts on a validated build (Resident Evil 5 -> DroidDeck-Proton 11-11.10, its FEX and movie fixes
+    // act only there): the app's known-games.json in the guest names it, the title has an appmanifest.
+    private fun knownGame(context: android.content.Context, app: String, dir: String) {
+        val root = LinuxRuntime.rootDir(context)
+        File(root, "root/.local/share/droiddeck-compat/known-games.json").apply { parentFile!!.mkdirs() }
+            .writeText("""{"version": 1, "games": {"$app": {"valve": false, "dir": "$dir"}}}""")
+        File(root, "root/.local/share/Steam/steamapps/appmanifest_$app.acf").apply { parentFile!!.mkdirs() }
+            .writeText("\"AppState\" { \"appid\" \"$app\" }")
+    }
+
+    @Test
+    fun theBuildAKnownGameNeedsIsNamedOnlyWhenItIsValidatedMissingAndTheGameIsThere() {
+        val pin = listOf("DroidDeck-Proton-11-11.10", "DroidDeck-Proton-11-11.11")
+        val re5 = mapOf("21690" to "DroidDeck-Proton 11-11.10")
+        assertEquals(listOf("21690" to "DroidDeck-Proton-11-11.10"),
+            ProtonExtras.neededOwn(re5, setOf("21690"), listOf("DroidDeck-Proton 11-11.11"), pin))
+        // already installed, title not installed, a Valve depot, a build that is not validated, no pin: nothing
+        assertTrue(ProtonExtras.neededOwn(re5, setOf("21690"), listOf("DroidDeck-Proton 11-11.10", "DroidDeck-Proton 11-11.11"), pin).isEmpty())
+        assertTrue(ProtonExtras.neededOwn(re5, emptySet(), listOf("DroidDeck-Proton 11-11.11"), pin).isEmpty())
+        assertTrue(ProtonExtras.neededOwn(mapOf("21690" to "Proton Experimental (ARM64)"), setOf("21690"), emptyList(), pin).isEmpty())
+        assertTrue(ProtonExtras.neededOwn(mapOf("21690" to "DroidDeck-Proton 11-12.1"), setOf("21690"), emptyList(), pin).isEmpty())
+        assertTrue(ProtonExtras.neededOwn(re5, setOf("21690"), listOf("DroidDeck-Proton 11-11.11"), null).isEmpty())
+    }
+
+    // Player log 11-15 (v0.5.6): only DroidDeck-Proton 11-11.11 installed, Resident Evil 5 closed at start in every session and the end
+    // screen sent him to the Proton list, which offered nothing (pinnedUpdate offers only NEWER builds, missing() only when no
+    // DroidDeck-Proton is installed). Fails on 189164c0a: autoUpdate null, no offer.
+    @Test
+    fun aValidatedBuildAKnownGameNeedsIsInstalledNextToTheNewerOneAndOfferedInTheList() {
+        ProtonExtras.validatedOwn = ProtonExtras.VALIDATED_OWN
+        val context = RuntimeEnvironment.getApplication()
+        val own = tool("droiddeck")
+        val root = LinuxRuntime.rootDir(context)
+        val tools = File(root, "root/.local/share/Steam/compatibilitytools.d").apply { deleteRecursively() }
+        File(root, "root/.local/share/droiddeck-compat").deleteRecursively()
+        File(root, "root/.local/share/Steam/steamapps").deleteRecursively()
+        File(root, "root/.local/share/Steam/config").deleteRecursively()
+        ProtonExtras.setDeclined(context, false)
+        File(installTool(tools, "DroidDeck-Proton 11-11.11"), "compatibilitytool.vdf").writeText(vdf("DroidDeck-Proton-11-11.11"))
+        // no known game: nothing changes for anyone else (11-11.11 is the newest validated build)
+        assertNull(ProtonExtras.autoUpdate(context, own))
+        assertNull(ProtonExtras.offer(context, own))
+        knownGame(context, "21690", "DroidDeck-Proton 11-11.10")
+        assertEquals("DroidDeck-Proton-11-11.10", ProtonExtras.autoUpdate(context, own))
+        assertEquals(ProtonExtras.Offer("DroidDeck-Proton-11-11.10", "Resident Evil 5"), ProtonExtras.offer(context, own))
+        // the player turned DroidDeck-Proton installs off (removed every build earlier): nothing on its own, the list still offers it
+        ProtonExtras.setDeclined(context, true)
+        assertNull(ProtonExtras.autoUpdate(context, own))
+        assertEquals("DroidDeck-Proton-11-11.10", ProtonExtras.offer(context, own)?.tag)
+        ProtonExtras.setDeclined(context, false)
+        // installed next to 11-11.11: nothing more to get, and tidy keeps both (default + newest; known-games.json uses 11-11.10)
+        File(installTool(tools, "DroidDeck-Proton 11-11.10"), "compatibilitytool.vdf").writeText(vdf("DroidDeck-Proton-11-11.10"))
+        assertNull(ProtonExtras.autoUpdate(context, own))
+        assertNull(ProtonExtras.offer(context, own))
+        ProtonExtras.tidy(context)
+        assertEquals(listOf("DroidDeck-Proton 11-11.10", "DroidDeck-Proton 11-11.11"), ProtonExtras.installedAll(context, own))
+        // the player removes it by hand: it is not fetched again on its own, but stays offered; installing it clears the mark
+        ProtonExtras.remove(context, own, "DroidDeck-Proton 11-11.10")
+        assertEquals(listOf("DroidDeck-Proton 11-11.11"), ProtonExtras.installedAll(context, own))
+        assertNull(ProtonExtras.autoUpdate(context, own))
+        assertEquals("DroidDeck-Proton-11-11.10", ProtonExtras.offer(context, own)?.tag)
+        ProtonExtras.forgetRemoved(context, "DroidDeck-Proton-11-11.10")
+        assertEquals("DroidDeck-Proton-11-11.10", ProtonExtras.autoUpdate(context, own))
+        // the title is uninstalled: nothing
+        File(root, "root/.local/share/Steam/steamapps/appmanifest_21690.acf").delete()
+        assertNull(ProtonExtras.autoUpdate(context, own))
+        assertNull(ProtonExtras.offer(context, own))
+    }
+
+    // "Remove old DroidDeck-Proton versions" removes 11-11.10 when 11-11.11 is the newest: that is a removal by hand too.
+    @Test
+    fun removingOlderBuildsCountsAsRemovedByHand() {
+        ProtonExtras.validatedOwn = ProtonExtras.VALIDATED_OWN
+        val context = RuntimeEnvironment.getApplication()
+        val own = tool("droiddeck")
+        val root = LinuxRuntime.rootDir(context)
+        val tools = File(root, "root/.local/share/Steam/compatibilitytools.d").apply { deleteRecursively() }
+        ProtonExtras.setDeclined(context, false)
+        for (v in listOf("11-11.10", "11-11.11")) File(installTool(tools, "DroidDeck-Proton $v"), "compatibilitytool.vdf").writeText(vdf("DroidDeck-Proton-$v"))
+        knownGame(context, "21690", "DroidDeck-Proton 11-11.10")
+        ProtonExtras.removeOlder(context, own)
+        assertEquals(listOf("DroidDeck-Proton 11-11.11"), ProtonExtras.installedAll(context, own))
+        assertNull(ProtonExtras.autoUpdate(context, own))
+        assertEquals(ProtonExtras.Offer("DroidDeck-Proton-11-11.10", "Resident Evil 5"), ProtonExtras.offer(context, own))
     }
 
     @Test

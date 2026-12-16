@@ -172,6 +172,21 @@ class AgentSecurityTest {
         assertEquals(0, AgentEnv.list(context).getJSONArray("persistent").length())
     }
 
+    // A G925 tablet, 11-21: 'Debugging tools' turned off emptied the agent environment at the next session start, so a
+    // working VKBRIDGE_HIDE_EXTS silently stopped reaching Elden Ring; nothing in the session log said so. The clear names the keys.
+    @Test fun clearingANonEmptyAgentEnvironmentIsLoggedWithItsKeys() {
+        File(context.filesDir, "agent-env.json").writeText("""{"pending":["NEXT=one"],"persistent":["VKBRIDGE_HIDE_EXTS=VK_KHR_fragment_shading_rate"]}""")
+        assertTrue(AgentEnv.beginSession(context).isEmpty())
+        val lines = ShadowLog.getLogsForTag("AgentEnv").map { it.msg }
+        val line = lines.firstOrNull { it.contains("agent environment cleared") }
+        assertNotNull(lines.toString(), line)
+        assertTrue(line!!, line.contains("VKBRIDGE_HIDE_EXTS") && line.contains("NEXT"))
+        assertFalse(line, line.contains("VK_KHR_fragment_shading_rate")) // keys only, never values
+        ShadowLog.clear()
+        assertTrue(AgentEnv.beginSession(context).isEmpty()) // already empty: nothing to say
+        assertTrue(ShadowLog.getLogsForTag("AgentEnv").none { it.msg.contains("agent environment cleared") })
+    }
+
     @Test fun authorisedExperimentsKeepTheirSessionLifecycle() {
         AgentAccess.setCommandsEnabled(context, true)
         AgentEnv.set(context, listOf("TEST=old", "STICKY=1"), true)

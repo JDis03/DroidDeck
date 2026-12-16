@@ -35,17 +35,20 @@ object FileOps {
         return target.delete()
     }
 
+    /** Empties [dir]; an entry whose name is not text (GuestFiles) goes by its bytes path, so the folder can go too. */
     fun clear(dir: File, isCancelled: () -> Boolean = { false }): Boolean {
-        val children = dir.listFiles() ?: return true
+        val listing = GuestFiles.list(dir) ?: return true
         var ok = true
-        for (child in children) if (!delete(child, isCancelled)) ok = false
+        for (child in listing.files) if (!delete(child, isCancelled)) ok = false
+        if (listing.unnamed.isNotEmpty()) Log.w(TAG, "removing ${listing.unnamed.size} entries of $dir whose names are not text")
+        for (p in listing.unnamed) if (!GuestFiles.deleteTree(p, isCancelled)) ok = false
         return ok
     }
 
     fun totalSize(f: File?, isCancelled: () -> Boolean = { false }): Long {
         if (isCancelled()) throw CancellationException("Size scan cancelled: $f")
         if (f == null || !f.exists() || isSymlink(f)) return 0
-        if (f.isDirectory) return f.listFiles()?.sumOf { totalSize(it, isCancelled) } ?: 0
+        if (f.isDirectory) return GuestFiles.list(f)?.let { l -> l.files.sumOf { totalSize(it, isCancelled) } + l.unnamed.sumOf { GuestFiles.treeBytes(it) } } ?: 0
         return f.length()
     }
 
@@ -80,9 +83,19 @@ object FileOps {
             }
             try {
                 var allOk = true
-                src.list()?.forEach { name ->
+                val listing = GuestFiles.list(src)
+                listing?.files?.forEach { child ->
+                    val name = child.name
                     if (!copyWithProgress(File(src, name), File(dst, name), done, total, progress, isCancelled)) {
                         Log.e(TAG, "Failed to copy: ${File(src, name)}")
+                        allOk = false
+                    }
+                }
+                // names that are not text: copied by their bytes path (GuestFiles), so a move never leaves them behind
+                listing?.unnamed?.forEach { p ->
+                    if (isCancelled()) throw CancellationException("Copy cancelled: $src")
+                    if (!GuestFiles.copyTree(p, dst.toPath().resolve(p.fileName))) {
+                        Log.e(TAG, "Failed to copy an entry of $src whose name is not text")
                         allOk = false
                     }
                 }

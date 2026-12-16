@@ -30,6 +30,23 @@ object NoSteamLaunch {
         GameEnvironment.gameNoSteam(GameEnvironmentStore.read(context), (appId and 0xFFFFFFFFL).toString())
     }.getOrDefault(false)
 
+    /**
+     * a player log (a player's RE3, an added game with Start without Steam on): the start ended because the game needs the Steam client
+     * (droiddeck-proton-run's needs_steam: a steam:// request, or its Steam API found no client). Start without Steam goes off
+     * for [app] alone, so its next start goes through the Steam session with the client running behind the game. Null when
+     * nothing changes (no such scope, or the setting is already off).
+     */
+    fun withSteamNeeded(config: GameEnvironment.Config, app: String): GameEnvironment.Config? =
+        app.takeIf { it.isNotEmpty() && GameEnvironment.validScope(it) && GameEnvironment.gameNoSteam(config, it) }
+            ?.let { GameEnvironment.withGameNoSteam(config, it, false) }
+
+    /** [withSteamNeeded] on the stored settings; true when Start without Steam was turned off for [app]. */
+    fun steamNeeded(context: Context, app: String): Boolean {
+        var changed = false
+        GameEnvironmentStore.update(context) { config -> withSteamNeeded(config, app)?.also { changed = true } ?: config }
+        return changed
+    }
+
     fun scopeOf(program: String?, args: List<String>, battleNetTitle: (String) -> String? = { null }): String? = when (program) {
         EPIC -> EpicClient.shortcutAppId.toString()
         BATTLENET -> args.getOrNull(args.indexOf("launch") + 1)?.takeIf { args.contains("launch") }?.let(battleNetTitle)
@@ -84,6 +101,21 @@ object NoSteamLaunch {
         BATTLENET -> args.getOrNull(args.indexOf("launch") + 1)?.takeIf { args.contains("launch") }?.let { names[it] } ?: com.droiddeck.launcher.stores.Store.BATTLENET.label
         PROTON_RUN -> args.getOrNull(args.indexOf("--app") + 1)?.takeIf { args.contains("--app") }?.let { names[it] }
         else -> null
+    }
+
+    /**
+     * The key a session without Steam keeps its per-game input settings under (controller as mouse and keyboard, touch gestures).
+     * GH #50 (Penumbra): every added game runs the same program (droiddeck-proton-run), so "program:<program>" alone
+     * was one key for all of them and turning the control type on for one game turned it on for every other. The game's id
+     * (--app for proton-run, the title code for Battle.net) is added after '#'; any other program keeps the old key.
+     */
+    fun sessionGameKey(program: String, args: List<String>): String {
+        val id = when (program) {
+            PROTON_RUN -> args.getOrNull(args.indexOf("--app") + 1)?.takeIf { args.contains("--app") }
+            BATTLENET -> args.getOrNull(args.indexOf("launch") + 1)?.takeIf { args.contains("launch") }
+            else -> null
+        }?.takeIf { Regex("[A-Za-z0-9._-]{1,64}").matches(it) }
+        return "program:$program" + (id?.let { "#$it" } ?: "")
     }
 
     val names = java.util.concurrent.ConcurrentHashMap<String, String>()

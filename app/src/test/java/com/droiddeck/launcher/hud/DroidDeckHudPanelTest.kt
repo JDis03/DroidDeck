@@ -34,6 +34,23 @@ class DroidDeckHudPanelTest {
         assertEquals(DroidDeckHudSize.MINIMAL, DroidDeckHudSize.from(DroidDeckHudConfig.DEFAULTS["hudSize"]))
     }
 
+    @Test fun generatedFramesAreShownBesideTheGamesOwnRateNotCountedAsIt() {
+        val stats = FrameStats()
+        var now = 1_000_000_000L
+        repeat(200) { now += 33_333_333L; stats.add(33_333_333L, now) }
+        val view = DroidDeckHudView(RuntimeEnvironment.getApplication())
+        view.setFrameStats(stats)
+        view.setPresentedFps(60f)
+        view.showForTest(SNAPSHOT, "DXVK", now)
+        val unspecified = View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
+        view.measure(unspecified, unspecified)
+        view.layout(0, 0, view.measuredWidth, view.measuredHeight)
+        view.draw(Canvas(Bitmap.createBitmap(view.width, view.height, Bitmap.Config.ARGB_8888)))
+        val text = view.linesForTest().joinToString("\n")
+        assertTrue(text, Regex("30(\\.0)?\u219260").containsMatchIn(text))
+        assertEquals(30f, stats.fps, 0.5f)
+    }
+
     @Test fun theHudStartsUnlocked() {
         assertEquals("0", DroidDeckHudConfig.DEFAULTS["hudLocked"])
     }

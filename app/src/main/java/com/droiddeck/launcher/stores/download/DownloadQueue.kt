@@ -352,7 +352,17 @@ object DownloadQueue {
     private var publishPending = false
     private val main = android.os.Handler(android.os.Looper.getMainLooper())
 
+    /**
+     * The rows as they are now, set under the queue's lock at every change. StoresState.latestDownloads is the same
+     * list but taken in later on the main thread (posted below), so a thread that has just changed a row must not
+     * decide from it: the download service's stop decision read it there and saw a finished install still RUNNING
+     * (Xiaomi 15T, "Borderlands 2 · Installing 100%" for an hour).
+     */
+    @Volatile var snapshot: List<DownloadEntry> = emptyList()
+        private set
+
     private fun publishLocked(progressOnly: Boolean = false) {
+        snapshot = items.values.map { it.entry }.sortedByDescending { it.startedAt }
         val now = android.os.SystemClock.uptimeMillis()
         if (progressOnly) {
             val wait = lastPublishAt + PROGRESS_PUBLISH_MS - now
@@ -366,7 +376,7 @@ object DownloadQueue {
         }
         lastPublishAt = now
         if (!progressOnly) SavedQueue.save(items.values.map { it.entry })
-        val list = items.values.map { it.entry }.sortedByDescending { it.startedAt }
+        val list = snapshot
         StoresState.post { StoresState.publishDownloads(list) }
     }
 

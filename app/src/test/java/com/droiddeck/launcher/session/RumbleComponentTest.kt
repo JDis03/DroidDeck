@@ -1,6 +1,7 @@
 package com.droiddeck.launcher.session
 
 import android.content.Context
+import android.content.ContextWrapper
 import android.net.LocalServerSocket
 import android.net.LocalSocket
 import android.os.Build
@@ -73,6 +74,15 @@ class RumbleComponentTest {
         shadowOf(Looper.getMainLooper()).idle()
         effect()
         assertTrue(shadowOf(vibrator).isVibrating)
+    }
+
+    @Test fun sideBySideBuildsListenOnTheirOwnSocket() {
+        val names = listOf("com.droiddeck.launcher", "com.droiddeck.launcher.mali", "com.tencent.ig").map { name ->
+            RumbleComponent.socketName(object : ContextWrapper(context) {
+                override fun getPackageName() = name
+            })
+        }
+        assertEquals(listOf("droiddeck-rumble", "com.droiddeck.launcher.mali.rumble", "com.tencent.ig.rumble"), names)
     }
 
     @Test fun aControllerWithMotorsGetsTheEffectInsteadOfThePhone() {
@@ -443,6 +453,81 @@ class RumbleComponentTest {
         const val SECOND_PAD_ID = 8
         const val SENDER = 4242
         const val OTHER_SENDER = 4343
+    }
+
+    /** Models Linux: close() alone does not wake a blocked accept(), and the name stays bound until that thread leaves. */
+    private class LinuxNames {
+        val bound = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+        val listeners = java.util.concurrent.ConcurrentHashMap<String, Fake>()
+        inner class Fake(val name: String) : RumbleComponent.Listener {
+            val wake = java.util.concurrent.LinkedBlockingQueue<Boolean>()
+            val inAccept = java.util.concurrent.CountDownLatch(1)
+            private var blocked = false
+            private var closed = false
+            override fun accept(): LocalSocket {
+                synchronized(this) {
+                    if (closed) { bound.remove(name); throw IOException("closed") }
+                    blocked = true
+                }
+                inAccept.countDown()
+                wake.take()
+                bound.remove(name)
+                throw IOException("listener gone")
+            }
+            // Linux: the name is released at once only when no thread is blocked in accept().
+            override fun close() = synchronized(this) { closed = true; if (!blocked) bound.remove(name); Unit }
+        }
+        fun open(name: String): RumbleComponent.Listener {
+            if (!bound.add(name)) throw IOException("Address already in use")
+            return Fake(name).also { listeners[name] = it }
+        }
+        fun awaitBlocked(name: String) = assertTrue(listeners[name]!!.inAccept.await(5, java.util.concurrent.TimeUnit.SECONDS))
+        fun wake(name: String) { listeners[name]?.wake?.put(true) }
+    }
+
+    private fun component(names: LinuxNames, wake: Boolean = true) = RumbleComponent().also {
+        it.motorLooper = Looper.getMainLooper(); it.attach(context)
+        it.openListener = names::open
+        it.wakeListener = if (wake) names::wake else { _ -> }
+    }
+
+    @Test fun stopFreesTheSocketNameSoTheNextSessionCanListen() {
+        rumble.stop()
+        val names = LinuxNames()
+        val first = component(names).also { it.start() }
+        names.awaitBlocked(RumbleComponent.socketName(context))
+        assertEquals(1, names.bound.size)
+        first.stop()
+        assertTrue("name still bound after stop()", names.bound.isEmpty())
+        val second = component(names).also { it.start() }
+        assertEquals("second session has no listener", 1, names.bound.size)
+        second.stop()
+        assertTrue(names.bound.isEmpty())
+    }
+
+    @Test fun withoutTheWakeUpTheOldListenerKeepsTheNameAndStartGivesUp() {
+        rumble.stop()
+        val names = LinuxNames()
+        val first = component(names, wake = false).also { it.start() }
+        names.awaitBlocked(RumbleComponent.socketName(context))
+        first.stop()
+        assertEquals(1, names.bound.size)
+        val second = component(names, wake = false).also { it.start() }
+        assertEquals("start() must not have bound a second listener", 1, names.bound.size)
+        names.wake(RumbleComponent.socketName(context))
+        second.stop()
+    }
+
+    @Test fun startRetriesTheBindWhileTheOldListenerLeaves() {
+        rumble.stop()
+        val names = LinuxNames()
+        val first = component(names, wake = false).also { it.start() }
+        names.awaitBlocked(RumbleComponent.socketName(context))
+        first.stop()
+        Thread { Thread.sleep(150); names.wake(RumbleComponent.socketName(context)) }.start()
+        val second = component(names).also { it.start() }
+        assertEquals(1, names.bound.size)
+        second.stop()
     }
 
     @Implements(LocalServerSocket::class)

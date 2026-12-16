@@ -110,8 +110,13 @@ internal fun GameEnvironmentEditor(byPad: Boolean, initialScope: String = "", on
     fun save(next: GameEnvironment.Config) {
         busy = true
         coroutine.launch {
-            val result = runCatching { withContext(Dispatchers.IO) { GameEnvironmentStore.save(context, next) } }
-            result.onSuccess { config = next; error = false }.onFailure { error = true }
+            // only the editor's own changes go onto the stored settings as they are now (a change the app made after the
+            // editor opened, e.g. Start without Steam turned off, is kept; GameEnvironment.rebase)
+            val opened = config ?: next
+            val result = runCatching {
+                withContext(Dispatchers.IO) { GameEnvironmentStore.update(context) { fresh -> GameEnvironment.rebase(opened, next, fresh) } }
+            }
+            result.onSuccess { config = it; error = false }.onFailure { error = true }
             busy = false
         }
     }

@@ -63,7 +63,7 @@ val PC_KEY_GROUP_IDS: Map<Int, String> = mapOf(0 to "function", 1 to "nav", 2 to
 val PC_KEYS: Map<Int, PcKey> = PC_KEY_ROWS.flatten().associateBy { it.code }
 
 fun pcKeyLabel(context: Context, code: Int): String {
-    val key = PC_KEYS[code] ?: return code.toString()
+    val key = PC_KEYS[code] ?: MouseKeys.BY_CODE[code] ?: return code.toString()
     val text = if (key.labelRes != 0) context.getString(key.labelRes) else key.label
     return if (text.length == 1 && text[0].isLetter()) text.uppercase() else text
 }

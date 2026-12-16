@@ -7,6 +7,7 @@ import android.os.ParcelFileDescriptor
 import android.os.Process
 import android.util.Log
 import com.droiddeck.launcher.core.HostProcess
+import com.droiddeck.launcher.core.SignalLedger
 import com.droiddeck.launcher.session.OrphanReaper
 import com.droiddeck.launcher.session.SessionPrefs
 import org.json.JSONObject
@@ -158,13 +159,13 @@ object RootSpawner {
                     while (true) {
                         val kind = input.readUnsignedByte()
                         val body = ByteArray(input.readInt()).also { input.readFully(it) }
-                        if (kind == 'S'.code) String(body).trim().toIntOrNull()?.let { signal(pid, it) }
+                        if (kind == 'S'.code) String(body).trim().toIntOrNull()?.let { signal(pid, it, "root $id: its caller asked for signal $it") }
                     }
                 } catch (e: IOException) {
                 }
                 if (process.isAlive) {
                     Log.i(TAG, "root $id: its caller is gone; stopping it")
-                    signal(pid, android.system.OsConstants.SIGHUP)
+                    signal(pid, android.system.OsConstants.SIGHUP, "root $id: its caller is gone")
                     android.os.Process.sendSignal(pid, android.system.OsConstants.SIGQUIT)
                 }
             }, "root-$id-watch").apply { isDaemon = true; start() }
@@ -178,9 +179,13 @@ object RootSpawner {
         }
     }
 
-    private fun signal(top: Int, signal: Int) {
+    private fun signal(top: Int, signal: Int, why: String) = signalTree(top, signal, why)
+
+    /** [top]'s descendants (read from [proc]) each get [signal] through [send]. Exposed for the host test. */
+    internal fun signalTree(top: Int, signal: Int, why: String, proc: File = File("/proc"),
+                            send: (Int, Int) -> Unit = { p, s -> android.os.Process.sendSignal(p, s) }) {
         val parents = HashMap<Int, Int>()
-        File("/proc").listFiles()?.forEach { dir ->
+        proc.listFiles()?.forEach { dir ->
             val pid = dir.name.toIntOrNull() ?: return@forEach
             val stat = try { File(dir, "stat").readText() } catch (e: IOException) { return@forEach }
             val fields = stat.substringAfterLast(')').trim().split(' ')
@@ -194,7 +199,7 @@ object RootSpawner {
                 if (pid !in tree && (parent == top || parent in tree)) { tree.add(pid); grew = true }
             }
         }
-        tree.forEach { runCatching { android.os.Process.sendSignal(it, signal) } }
+        tree.forEach { SignalLedger.note(it, signal, why); runCatching { send(it, signal) } }
     }
 
     private fun frame(out: DataOutputStream, kind: Char, payload: ByteArray) {

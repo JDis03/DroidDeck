@@ -91,6 +91,8 @@ import com.droiddeck.launcher.storage.ComponentUsage
 import com.droiddeck.launcher.storage.GameUsage
 import com.droiddeck.launcher.storage.KeptPrefix
 import com.droiddeck.launcher.storage.PrefixOwner
+import com.droiddeck.launcher.storage.ShaderPart
+import com.droiddeck.launcher.storage.ShaderParts
 import com.droiddeck.launcher.storage.StoreGameUsage
 import com.droiddeck.launcher.storage.SystemCache
 import com.droiddeck.launcher.agent.AgentHost
@@ -165,6 +167,25 @@ internal fun StoragePanel(s: FrontEndState, a: FrontEndActions) {
         "tools" -> ToolsView(report, s.sessionRunning) { view = "overview" }
         "system" -> SystemView(report, s.sessionRunning) { view = "overview" }
         else -> Overview(summary, s.sessionRunning, onCleanUp = { cleanup = true }, onOpen = { view = it })
+    }
+}
+
+/** Prefix sharing (a switch, default on). Off: every game gets its full copy back at the next session start. */
+@Composable
+private fun PrefixSharingGroup() {
+    val ctx = LocalContext.current
+    var on by remember { mutableStateOf(SessionPrefs.prefixSharing(ctx)) }
+    val saved = StorageState.report?.prefixSharingSaved ?: 0L
+    val title = stringResource(R.string.storage_sharing_title)
+    val hint = stringResource(R.string.storage_sharing_hint) +
+        if (on && saved >= ONE_MB) "\n" + stringResource(R.string.storage_sharing_saved, gb(saved)) else ""
+    SettingsGroup(stringResource(R.string.storage_sharing_group)) {
+        SettingsRow(label = title, hint = hint) {
+            ToggleSwitch(on, label = title, modifier = Modifier.testTag("setting-prefixSharing")) {
+                on = it
+                SessionPrefs.setPrefixSharing(ctx, it)
+            }
+        }
     }
 }
 
@@ -361,6 +382,7 @@ private fun OverviewContent(report: StorageSummary, sessionRunning: Boolean, wid
         Note(stringResource(R.string.storage_session_running))
     }
     DefaultStorageGroup()
+    PrefixSharingGroup()
     SharedStorageGroup()
     SectionTitle(stringResource(R.string.storage_where), null)
     val unused = report.unusedTools
@@ -973,6 +995,12 @@ private fun ConfirmDialog(title: String, body: String, confirm: String, danger: 
     }
 }
 
+private fun shaderPartLabel(part: ShaderPart): Int = when (part) {
+    ShaderPart.VIDEOS -> R.string.storage_part_videos
+    ShaderPart.RECORDINGS -> R.string.storage_part_recordings
+    ShaderPart.FEX -> R.string.storage_part_fex
+}
+
 private class DataTarget(val key: String, val label: String, val prefixes: List<Pair<java.io.File, Long>>, val shaders: List<Pair<java.io.File, Long>>)
 
 @Composable
@@ -984,6 +1012,8 @@ private fun GameDataView(report: StorageReport, sessionRunning: Boolean, onBack:
     var confirmKept by remember { mutableStateOf<KeptPrefix?>(null) }
     var picked by remember { mutableStateOf(emptySet<String>()) }
     var confirmBulk by remember { mutableStateOf(false) }
+    var confirmPipeline by remember { mutableStateOf<GameUsage?>(null) }
+    var confirmPart by remember { mutableStateOf<Pair<GameUsage, ShaderPart>?>(null) }
     val games = report.games.filter { it.data >= ONE_MB || it.prefixDir != null }.sortedByDescending { it.data }
     val leftovers = report.leftovers.sortedByDescending { it.bytes }
     val safe = leftovers.filter { it.safe }
@@ -1018,13 +1048,34 @@ private fun GameDataView(report: StorageReport, sessionRunning: Boolean, onBack:
         games.forEachIndexed { i, g ->
             val key = gameKey(g)
             ItemRow(
-                gameName(g), stringResource(R.string.storage_data_parts, gb(g.prefix), gb(g.shaders), gb(g.workshop)), g.data, i == games.lastIndex,
+                gameName(g), stringResource(R.string.storage_data_parts, gb(g.prefix), gb(g.shaders), gb(g.workshop)), g.data, i == games.lastIndex && g.shaderSplit == null && g.pipelineBytes <= 0,
                 selected = key in picked, selectable = !busy && (g.prefixDir != null || g.shaders > 0), onSelect = { toggle(key) }, stack = true,
                 action = {
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         SecondaryButton(stringResource(R.string.storage_clear_shaders), compact = true, enabled = !busy && g.shaders >= ONE_MB) { StorageState.clearShaders(ctx, g.appId, g.x64) }
                         SecondaryButton(stringResource(R.string.storage_reset_prefix), compact = true, enabled = !busy && g.prefixDir != null) { confirmPrefix = g }
                     }
+                },
+            )
+            g.shaderSplit?.let { sp ->
+                ShaderPart.values().filter { sp.bytes(it) > 0 }.forEach { part ->
+                    ItemRow(
+                        stringResource(shaderPartLabel(part)),
+                        if (part == ShaderPart.RECORDINGS) stringResource(R.string.storage_part_recordings_detail, sp.recordingFiles) else null,
+                        sp.bytes(part), false, slot = true,
+                        action = {
+                            SecondaryButton(stringResource(R.string.storage_part_clear), compact = true,
+                                enabled = ShaderParts.clearEnabled(sessionRunning, StorageState.busy, sp.bytes(part))) { confirmPart = g to part }
+                        },
+                    )
+                }
+                ItemRow(stringResource(R.string.storage_part_other), null, sp.other, i == games.lastIndex && g.pipelineBytes <= 0, slot = true)
+            }
+            if (g.pipelineBytes > 0) ItemRow(
+                stringResource(R.string.storage_part_pipeline), null, g.pipelineBytes, i == games.lastIndex, slot = true,
+                action = {
+                    SecondaryButton(stringResource(R.string.storage_part_clear), compact = true,
+                        enabled = ShaderParts.clearEnabled(sessionRunning, StorageState.busy, g.pipelineBytes)) { confirmPipeline = g }
                 },
             )
         }
@@ -1090,6 +1141,26 @@ private fun GameDataView(report: StorageReport, sessionRunning: Boolean, onBack:
         },
         onDismiss = { confirmBulk = false },
     )
+    confirmPipeline?.let { g ->
+        ConfirmDialog(
+            stringResource(R.string.storage_part_clear_title, stringResource(R.string.storage_part_pipeline)),
+            stringResource(R.string.storage_part_pipeline_confirm), stringResource(R.string.storage_part_clear),
+            onConfirm = { StorageState.clearPipelineCache(ctx, g.appId, g.x64) }, onDismiss = { confirmPipeline = null },
+        )
+    }
+    confirmPart?.let { (g, part) ->
+        val label = stringResource(shaderPartLabel(part))
+        ConfirmDialog(
+            stringResource(R.string.storage_part_clear_title, label),
+            stringResource(when (part) {
+                ShaderPart.VIDEOS -> R.string.storage_part_videos_confirm
+                ShaderPart.RECORDINGS -> R.string.storage_part_recordings_confirm
+                ShaderPart.FEX -> R.string.storage_part_fex_confirm
+            }),
+            stringResource(R.string.storage_part_clear),
+            onConfirm = { StorageState.clearShaderPart(ctx, g.appId, g.x64, part) }, onDismiss = { confirmPart = null },
+        )
+    }
     confirmKept?.let { k ->
         val reset = k.owner == PrefixOwner.SHARED || k.owner == PrefixOwner.GAME
         ConfirmDialog(
@@ -1235,6 +1306,7 @@ private fun cacheName(kind: SystemCache) = when (kind) {
     SystemCache.PACKAGES -> R.string.storage_cache_packages
     SystemCache.STEAM_WEB -> R.string.storage_cache_steam_web
     SystemCache.STEAM_CORRUPT -> R.string.storage_cache_steam_corrupt
+    SystemCache.PROTON_LOGS -> R.string.storage_cache_proton_logs
 }
 
 /**
@@ -1259,18 +1331,20 @@ private fun SystemView(report: StorageReport, sessionRunning: Boolean, onBack: (
     val agentTotal = agent.sumOf { it.second } + checkouts.sumOf { it.bytes }
     val rest = (report.buckets.getValue(Bucket.SYSTEM) - report.systemCacheBytes - agentTotal).coerceAtLeast(0)
     SubHeader(stringResource(R.string.storage_system), stringResource(R.string.storage_system_clearable, gb(report.systemCacheBytes + agentTotal)), onBack) {
-        if (caches.isNotEmpty()) PrimaryButton(stringResource(R.string.storage_free_button, gb(report.systemCacheBytes)), compact = true, enabled = !busy) {
+        if (report.systemCacheBulkBytes > 0) PrimaryButton(stringResource(R.string.storage_free_button, gb(report.systemCacheBulkBytes)), compact = true, enabled = !busy) {
             StorageState.clean(ctx, setOf(CleanItem.SYSTEM_CACHES)) { }
         }
     }
     ActionStatus()
     if (sessionRunning) { Note(stringResource(R.string.storage_session_running)); Spacer(Modifier.height(4.dp)) }
+    if (report.unreadableNames > 0) { Note(pluralStringResource(R.plurals.storage_unreadable_names, report.unreadableNames, report.unreadableNames)); Spacer(Modifier.height(4.dp)) }
     if (caches.isNotEmpty()) {
         SectionTitle(stringResource(R.string.storage_item_system_caches), gb(report.systemCacheBytes))
         ListCard {
             caches.forEachIndexed { i, c ->
-                ItemRow(stringResource(cacheName(c.kind)), stringResource(R.string.storage_cache_detail), c.bytes, i == caches.lastIndex,
-                    pill = { Pill(stringResource(R.string.storage_tag_safe), LocalPalette.current.good) },
+                val logs = c.kind == SystemCache.PROTON_LOGS
+                ItemRow(stringResource(cacheName(c.kind)), stringResource(if (logs) R.string.storage_cache_proton_logs_detail else R.string.storage_cache_detail), c.bytes, i == caches.lastIndex,
+                    pill = if (logs) null else { { Pill(stringResource(R.string.storage_tag_safe), LocalPalette.current.good) } },
                     action = { SecondaryButton(stringResource(R.string.storage_clear), compact = true, enabled = !busy) { StorageState.clearSystemCache(ctx, c.kind) } })
             }
         }

@@ -22,6 +22,15 @@ class AllFilesAccessTest {
         assertFalse(AllFilesAccess.missing(sdk = 35) { true })
     }
 
+    // MaliBridge test87 targets 28: Android keeps such an app on legacy shared storage (READ/WRITE_EXTERNAL_STORAGE),
+    // so it must not send players to the all-files Settings page (upstream #2683 asked by the phone's Android version).
+    @Test
+    fun anAppTargetingAndroidTenOrOlderNeverAsks() {
+        assertFalse(AllFilesAccess.missing(sdk = 35, target = 28) { false })
+        assertFalse(AllFilesAccess.missing(sdk = 30, target = 29) { false })
+        assertTrue(AllFilesAccess.missing(sdk = 35, target = 34) { false })
+    }
+
     @Test
     fun onlySharedStorageNeedsIt() {
         assertTrue(AllFilesAccess.covers("/storage/emulated/0"))

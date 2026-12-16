@@ -60,6 +60,7 @@ fun KeyCombinationPicker(
     sequenceLimit: Int = 4,
     allowEmpty: Boolean = false,
     slots: List<String> = emptyList(),
+    mouseKeys: Boolean = false,
     title: String = stringResource(R.string.input_keys),
     confirm: String = stringResource(R.string.gesture_save_changes),
 ) {
@@ -78,7 +79,8 @@ fun KeyCombinationPicker(
         val functionRow = PC_KEY_ROWS[0]
         val nav = listOfNotNull(PC_KEYS[110], PC_KEYS[111], PC_KEYS[102], PC_KEYS[107], PC_KEYS[104], PC_KEYS[109]) +
             listOfNotNull(PC_KEYS[103], PC_KEYS[105], PC_KEYS[108], PC_KEYS[106])
-        listOf(functionRow.take(13), nav) + PC_KEY_ROWS.drop(1)
+        listOf(functionRow.take(13), nav) + PC_KEY_ROWS.drop(1) +
+            if (mouseKeys) listOf(com.droiddeck.launcher.input.MouseKeys.ROW) else emptyList()
     }
     val unit = remember { rows.maxOf { row -> row.fold(0f) { sum, key -> sum + key.weight } } }
     Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {

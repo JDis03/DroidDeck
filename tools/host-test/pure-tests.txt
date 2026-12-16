@@ -1,0 +1,6 @@
+# android-free tests
+app/src/test/java/com/droiddeck/launcher/input/KeyLayoutsTest.kt
+app/src/test/java/com/droiddeck/launcher/input/LayoutKeysTest.kt
+app/src/test/java/com/droiddeck/launcher/input/KeyboardPolicyTest.kt
+app/src/test/java/com/droiddeck/launcher/input/TouchToggleTest.kt
+app/src/test/java/com/droiddeck/launcher/core/TranslationCoverageTest.kt

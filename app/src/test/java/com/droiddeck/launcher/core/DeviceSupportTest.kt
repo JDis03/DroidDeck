@@ -12,9 +12,11 @@ class DeviceSupportTest {
         assertFalse(DeviceSupport.graphicsAvailable(adreno = false, powerVrReady = false))
     }
 
-    @Test fun bridgeServesEveryNonAdrenoWithoutASystemDriverRoute() {
+    // MaliBridge: the bridge is usable on every non-Adreno GPU, a system Vulkan route or not (upstream #3164 also required
+    // no system driver; that would hide the bridge on phones whose stock Vulkan loads).
+    @Test fun bridgeServesEveryNonAdreno() {
         assertTrue(DeviceSupport.bridgeUsable(adreno = false, systemDriverReady = false))
         assertFalse(DeviceSupport.bridgeUsable(adreno = true, systemDriverReady = false))
-        assertFalse(DeviceSupport.bridgeUsable(adreno = false, systemDriverReady = true))
+        assertTrue(DeviceSupport.bridgeUsable(adreno = false, systemDriverReady = true))
     }
 }

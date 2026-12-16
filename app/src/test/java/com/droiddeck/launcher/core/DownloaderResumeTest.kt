@@ -32,6 +32,8 @@ class DownloaderResumeTest {
     private var continueBody = CountDownLatch(1)
 
     @Before fun setUp() {
+        // These cases count the requests of one try per call; DownloaderRetryTest covers the retries.
+        Downloader.policy = Downloader.SINGLE_TRY
         dir = Files.createTempDirectory("downloader-resume").toFile()
         server = ServerSocket(0)
         thread = Thread {
@@ -46,6 +48,7 @@ class DownloaderResumeTest {
     }
 
     @After fun tearDown() {
+        Downloader.policy = Downloader.DEFAULT_POLICY
         server.close()
         dir.deleteRecursively()
     }

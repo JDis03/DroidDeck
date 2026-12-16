@@ -24,11 +24,14 @@ static VkDescriptorSet allocSet(const ddfg::DeviceDispatch* dd, VkDevice dev,
                                 VkDescriptorPool pool, VkDescriptorSetLayout layout) {
     VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
     ai.descriptorPool = pool; ai.descriptorSetCount = 1; ai.pSetLayouts = &layout;
-    VkDescriptorSet s = VK_NULL_HANDLE; dd->AllocateDescriptorSets(dev, &ai, &s); return s;
+    VkDescriptorSet s = VK_NULL_HANDLE;
+    if (dd->AllocateDescriptorSets(dev, &ai, &s) != VK_SUCCESS) s = VK_NULL_HANDLE;
+    return s;
 }
 
 static void wImg(const ddfg::DeviceDispatch* dd, VkDevice dev, VkDescriptorSet set, uint32_t binding,
                  VkDescriptorType type, VkImageView view, VkSampler samp, VkImageLayout layout) {
+    if (!set) return;  // a failed allocation: writing to it crashes Arm's driver
     VkDescriptorImageInfo ii{}; ii.imageView = view; ii.sampler = samp; ii.imageLayout = layout;
     VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
     w.dstSet = set; w.dstBinding = binding; w.descriptorCount = 1; w.descriptorType = type; w.pImageInfo = &ii;
@@ -41,6 +44,8 @@ static void wImgBatch(const ddfg::DeviceDispatch* dd, VkDevice dev,
                         uint32_t count) {
     VkDescriptorImageInfo infos[3]{};
     VkWriteDescriptorSet writes[3]{};
+    for (uint32_t i = 0; i < count; ++i)
+        if (!sets[i]) return;  // a failed allocation: writing to it crashes Arm's driver
     for (uint32_t i = 0; i < count; ++i) {
         infos[i].imageView = views[i];
         infos[i].sampler = samplers[i];
@@ -56,6 +61,7 @@ static void wImgBatch(const ddfg::DeviceDispatch* dd, VkDevice dev,
 }
 static void wUbo(const ddfg::DeviceDispatch* dd, VkDevice dev, VkDescriptorSet set, uint32_t binding,
                  VkBuffer buf, VkDeviceSize range) {
+    if (!set || !buf) return;
     VkDescriptorBufferInfo bi{}; bi.buffer = buf; bi.range = range;
     VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
     w.dstSet = set; w.dstBinding = binding; w.descriptorCount = 1;
@@ -64,6 +70,7 @@ static void wUbo(const ddfg::DeviceDispatch* dd, VkDevice dev, VkDescriptorSet s
 }
 static void wSsbo(const ddfg::DeviceDispatch* dd, VkDevice dev, VkDescriptorSet set, uint32_t binding,
                   VkBuffer buf, VkDeviceSize range) {
+    if (!set || !buf) return;
     VkDescriptorBufferInfo bi{}; bi.buffer = buf; bi.range = range;
     VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
     w.dstSet = set; w.dstBinding = binding; w.descriptorCount = 1;
@@ -333,8 +340,13 @@ void FrameGen::record(VkCommandBuffer cmd, VkImageView prevView, VkImageView cur
         if (!ensureScratch(S, this, dd_, device_, memProps_, descPool_, linear_, extent_,
                            pyrA_, pyrB_, pyrAs_, flowLvl_, flowExpA_, flowExpB_,
                            pLuma_, pDown_, flowP, expandP, pSynth_, pGmReduce_, pGmPrewarp_,
-                           pFlowReg_, flowRegA_, flowRegB_, gmSsbo_, kLevels, cfg_, imageGeneration_))
+                           pFlowReg_, flowRegA_, flowRegB_, gmSsbo_, kLevels, cfg_, imageGeneration_)) {
+            DDFG_LOGE("framegen: the descriptor sets for %ux%u could not be made; frame generation stays off",
+                      extent_.width, extent_.height);
+            destroyScratchResources();
+            scratchFailed_ = true;
             return;
+        }
     }
 
     if (S.ownerDevice != device_) return;
@@ -669,6 +681,19 @@ static bool ensureScratch(ScratchState& S, FrameGen* fg, const DeviceDispatch* d
         wImg(dd, dev, S.sSynth[s], 35, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, expB.view, samp, GEN);
     }
 
+    // Every set must exist: a failed allocation (a pool held to its sizes) is reported, not used.
+    bool complete = S.sLumaCurr && S.sLumaPrev;
+    complete = complete && S.sFlowReg0 && S.sFlowRegAB && S.sFlowRegBA;
+    for (VkDescriptorSet d : S.sDownA) complete = complete && d;
+    for (VkDescriptorSet d : S.sDownB) complete = complete && d;
+    for (int l = fg->flowFinest(); l < kLevels; ++l) complete = complete && S.sFlow[l];
+    for (int s = 0; s < FrameGen::kSynthSlots; ++s) complete = complete && S.sSynth[s];
+    for (int s = 0; s < FrameGen::kGmSlots; ++s) {
+        complete = complete && S.sExpand[s];
+        if (gmSsbo && gmSsbo[s]) complete = complete && S.sGmReduce[s];
+        for (int l = fg->flowFinest(); l < kLevels; ++l) complete = complete && S.sGmPrewarp[s][l];
+    }
+    if (!complete) return false;
     S.builtFor = ext; S.builtGeneration = imageGeneration; S.ownerDevice = dev; S.built = true;
     return true;
 }

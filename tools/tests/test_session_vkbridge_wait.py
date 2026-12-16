@@ -122,6 +122,28 @@ class VkBridgeSessionCheckTest(unittest.TestCase):
     def test_a_stop_ends_the_wait(self):
         self.assertRegex(self.text, r"trap '[^']*dd_stopping=1[^']*' TERM INT HUP")
 
+    def run_block(self, mode, inside=False):
+        # The real block with the socket wait stubbed out: no ICD, library or socket on this host, so the
+        # bridge is never usable here.
+        script = ("set -u\nvkbridge_wait_socket() { return 1; }\nstep() { :; }\n"
+                  "mode=$1\nDD_VKBRIDGE=1\nVKBRIDGE_SOCKET=/nonexistent/server.sock\n" +
+                  ("DD_INSIDE=1\n" if inside else "unset DD_INSIDE\n") + self.block + "echo CONTINUED\n")
+        return subprocess.run(["bash", "-c", script, "session", mode], capture_output=True, text=True, timeout=30)
+
+    def test_a_steam_session_without_the_bridge_ends_with_the_reason(self):
+        done = self.run_block("steam")
+        self.assertEqual(69, done.returncode, done.stdout + done.stderr)
+        self.assertIn("Mali bridge requested but NOT usable", done.stdout)
+        self.assertIn("== vulkan driver: the Steam session cannot start without the Mali bridge; ending it", done.stdout)
+        self.assertNotIn("CONTINUED", done.stdout)
+
+    def test_the_desktop_programs_and_inner_passes_carry_on_without_the_bridge(self):
+        for mode, inside in (("lxqt", False), ("desktop", False), ("run", False), ("steam", True)):
+            done = self.run_block(mode, inside)
+            self.assertEqual(0, done.returncode, (mode, inside, done.stdout + done.stderr))
+            self.assertIn("CONTINUED", done.stdout, (mode, inside))
+            self.assertNotIn("cannot start without the Mali bridge", done.stdout, (mode, inside))
+
 
 if __name__ == "__main__":
     unittest.main()

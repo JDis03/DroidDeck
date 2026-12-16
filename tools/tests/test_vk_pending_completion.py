@@ -43,26 +43,39 @@ typedef uintptr_t VkFence;
 #define VK_ERROR_DEVICE_LOST -4
 #define VK_ERROR_OUT_OF_HOST_MEMORY -1
 #define VK_ERROR_UNKNOWN -13
+/* MaliBridge merge: our timed_wait also resumes early driver returns (GetFenceStatus, early_waits, a 30 s cap). */
+#define VK_ERROR_OUT_OF_DEVICE_MEMORY -2
+#define WAIT_RESUME_CAP_NS 30000000000LL
 static int g_dev_state, g_base_black;
 static uintptr_t g_dev = 1;
-static struct { int64_t wait_ns, wait_max_ns; unsigned waits; } g_perf;
+#define CPR_LONG_WAIT_NS 25000000LL  /* comp_prio.h: our learned compositor priority counts long fence waits */
+static struct { int64_t wait_ns, wait_max_ns; unsigned waits, early_waits, long_waits; } g_perf;
+static const char * __attribute__((unused)) vk_result_name(VkResult r) { (void)r; return "?"; }
 static VkResult answer;
+/* a fake clock: a TIMEOUT answer uses up the wait it was given (at most 1 ms of a long one: a scheduling delay) */
+static int64_t clock_ns = 10;
 static unsigned timeouts, wait_calls;
 static unsigned destroyed, unmapped, freed_memory, forgotten, errors;
-static int64_t perf_now(void) { return 10; }
+static int64_t perf_now(void) { return clock_ns; }
 static void perf_add(int64_t *s, int64_t *m, unsigned *c, int64_t d) { *s+=d; *m=d; ++*c; }
 static void __attribute__((unused)) droiddeck_log(const char *tag, const char *fmt, ...) { (void)tag; (void)fmt; ++errors; }
 #define LOGE(...) droiddeck_log("error", __VA_ARGS__)
 static VkResult wait_fn(uintptr_t dev, unsigned n, const VkFence *f, int all, uint64_t timeout) {
     (void)dev; (void)n; (void)f; (void)all;
     ++wait_calls;
-    if (wait_calls > 1) assert(timeout == UINT64_MAX);
-    if (timeouts) { --timeouts; return VK_TIMEOUT; }
+    assert(timeout != UINT64_MAX); /* every wait of a caller with a deadline stays bounded */
+    if (timeouts || answer == VK_TIMEOUT) {
+        int delayed = timeouts > 0;
+        if (delayed) --timeouts;
+        clock_ns += (int64_t)(delayed && timeout > 1000000 ? 1000000 : timeout);
+        return VK_TIMEOUT;
+    }
     return answer;
 }
 static void unmap_fn(uintptr_t dev, uintptr_t mem) { (void)dev; (void)mem; ++unmapped; }
 static void destroy_fn(uintptr_t dev, uintptr_t img, void *allocator) { (void)dev; (void)img; (void)allocator; ++destroyed; }
 static void free_fn(uintptr_t dev, uintptr_t mem, void *allocator) { (void)dev; (void)mem; (void)allocator; ++freed_memory; }
+static VkResult status_fn(uintptr_t dev, VkFence f) { (void)dev; (void)f; return answer == VK_SUCCESS && !timeouts ? VK_SUCCESS : 1; }
 static unsigned destroyed_buffers;
 static void destroy_buffer_fn(uintptr_t dev, uintptr_t buf, void *allocator) { (void)dev; (void)buf; (void)allocator; ++destroyed_buffers; }
 #define VK_NULL_HANDLE 0
@@ -71,8 +84,9 @@ static struct {
     void (*UnmapMemory)(uintptr_t, uintptr_t);
     void (*DestroyImage)(uintptr_t, uintptr_t, void *);
     void (*FreeMemory)(uintptr_t, uintptr_t, void *);
+    VkResult (*GetFenceStatus)(uintptr_t, VkFence);
     void (*DestroyBuffer)(uintptr_t, uintptr_t, void *);
-} g_vk = {wait_fn, unmap_fn, destroy_fn, free_fn, destroy_buffer_fn};
+} g_vk = {wait_fn, unmap_fn, destroy_fn, free_fn, status_fn, destroy_buffer_fn};
 typedef struct AHardwareBuffer AHardwareBuffer;
 static int released_buffers;
 static void AHardwareBuffer_release(AHardwareBuffer *b) { (void)b; ++released_buffers; }
@@ -109,15 +123,18 @@ int main(void) {
     vkp_image_destroy(image());
     assert(destroyed==1 && unmapped==1 && freed_memory==1 && forgotten==1);
 
+    /* delayed GPU fences (upstream DroidDeck #3400): the caller's 1000 ns passes, the fence completes later:
+     * success, the device stays usable (no persistent black) */
     for (unsigned delays=1; delays<=3; ++delays) {
-        g_dev_state=1; g_base_black=1; answer=VK_SUCCESS;
-        timeouts=delays; wait_calls=0;
+        g_dev_state=1; g_base_black=1; answer=VK_SUCCESS; timeouts=delays; wait_calls=0;
         assert(timed_wait(1, 1000)==VK_SUCCESS);
-        assert(g_dev_state==1 && g_base_black==1 && wait_calls==delays+1);
+        assert(g_dev_state==1 && g_base_black==1 && wait_calls>=2 && wait_calls<=delays+1);
     }
 
-    g_dev_state=1; g_base_black=1; answer=VK_ERROR_UNKNOWN; wait_calls=0;
-    assert(timed_wait(1, 1000)==VK_ERROR_UNKNOWN);
+    /* a fence that never completes: quarantined once our 30 s bound passes */
+    g_dev_state=1; g_base_black=1; answer=VK_TIMEOUT; timeouts=0; clock_ns=10;
+    assert(timed_wait(1, 1000)==VK_TIMEOUT);
+    assert(clock_ns - 10 >= WAIT_RESUME_CAP_NS);
     assert(g_dev_state!=1 && g_dev_state!=-2); /* pending work is not DEVICE_LOST */
     struct vkp_image *pending=image();
     vkp_image_destroy(pending);
@@ -135,7 +152,7 @@ int main(void) {
     assert(destroyed==1 && unmapped==1 && freed_memory==1 && forgotten==1);
     free(pending);
 
-    g_dev_state=1; answer=VK_ERROR_DEVICE_LOST; wait_calls=0; timeouts=2;
+    g_dev_state=1; answer=VK_ERROR_DEVICE_LOST; timeouts=2;
     assert(timed_wait(1, 1000)==VK_ERROR_DEVICE_LOST);
     assert(g_dev_state==1); /* existing caller performs genuine device-loss cleanup */
     return 0;

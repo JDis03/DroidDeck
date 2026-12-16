@@ -144,6 +144,13 @@ class ForcedPackageTest {
         assertTrue(ComponentsManager.forcedPackageWanted("dxvk-gplasync-2.7.1-1-linux.wcp", false))
     }
 
+    @Test fun aHandPickIsNotReplacedWhenItsPackageIsStillThere() {
+        assertFalse(ComponentsManager.forcedPackageWanted("dxvk-3.1-linux.wcp", false, handPicked = true))
+        assertTrue(ComponentsManager.forcedPackageWanted(null, false, handPicked = true))
+        assertTrue(ComponentsManager.forcedPackageWanted("", false, handPicked = true))
+        assertTrue(ComponentsManager.forcedPackageWanted("dxvk-3.1-linux.wcp", false, handPicked = false))
+    }
+
     @Test fun catalogMatchPicksTheReleaseAndIgnoresAnother() {
         val wanted = item(dxvk2, "Dxvk-Linux")
         val otherRelease = item(dxvk2, "Dxvk-gplasync-Linux")
@@ -483,6 +490,14 @@ class ForcedPackageTest {
         assertNull(install(gpu(650, GpuInfo.Family.A6XX)))
     }
 
+    @Test fun onlyAnAutomaticChoiceWaitingCountsAsAutoQueued() {
+        assertFalse(ComponentsManager.autoQueuedIn(JSONObject()))
+        assertFalse(ComponentsManager.autoQueuedIn(JSONObject("""{"queued": {}}""")))
+        assertFalse(ComponentsManager.autoQueuedIn(JSONObject("""{"queued": {"p": {"dxvk": {"kind": "package", "file": "x.wcp"}}}}""")))
+        assertTrue(ComponentsManager.autoQueuedIn(JSONObject("""{"queued": {"p": {"dxvk": {"kind": "package", "file": "x.wcp", "auto": true}}}}""")))
+        assertFalse(ComponentsManager.autoQueued(context)) // no saved state at all
+    }
+
     @Test fun aMissingListingLeavesTheShippedCopy() {
         proton("proton-exp")
         val result = install(gpu(650, GpuInfo.Family.A6XX), lookup = { _, _ -> null })
@@ -673,11 +688,15 @@ class ForcedPackageTest {
             .put("fetchedAt", 1)
             .put("items", JSONArray().put(JSONObject()
                 .put("file", dxvk2).put("comp", "dxvk").put("release", "Dxvk-Linux")
-                .put("url", cachedUrl).put("size", 4).put("digest", "sha256:" + "ab".repeat(32))))
+                .put("url", cachedUrl).put("size", 4).put("digest", "sha256:" + listed("Dxvk-Linux", dxvk2))))
             .toString())
     }
 
     private fun item(file: String, release: String) = ComponentsManager.CatalogItem(
-        file, "dxvk", release, "https://github.com/The412Banner/Nightlies/releases/download/$release/$file", 4, "sha256:" + "ab".repeat(32),
+        file, "dxvk", release, "https://github.com/The412Banner/Nightlies/releases/download/$release/$file", 4, "sha256:" + listed(release, file),
     )
+
+    /** The listing carries the build MaliBridge pinned (CatalogPinGoldenTest covers a rebuilt one). */
+    private fun listed(release: String, file: String) =
+        com.droiddeck.launcher.core.CatalogPins.nightlySha256(release, file) ?: "ab".repeat(32)
 }

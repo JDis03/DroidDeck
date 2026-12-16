@@ -29,6 +29,8 @@ internal object NavTabs {
     val ALL = listOf("steam", "desktop", "games", "downloads", "setup", "updates", "stores", "soundtracks", "components", "storage", "sync", "decky", "boot-movies", "android-apps", "agent")
     val DEFAULT_SHELVED = setOf("stores", "soundtracks", "components", "storage", "sync", "decky", "boot-movies", "agent")
     val DEFAULT_HIDDEN = setOf("android-apps", "agent")
+    /** MaliBridge: tabs this build leaves out; always hidden, never listed, never shown again. */
+    val MB_OFF = setOf("soundtracks")
     private val SHELVED_WHEN_NEW = setOf("storage", "sync", "decky", "boot-movies", "agent")
     private val OLD_ORDER = listOf("steam", "games", "soundtracks", "stores", "downloads", "desktop", "agent", "components", "android-apps", "storage", "sync", "setup", "updates")
     private val OLD_SHELVED = setOf("soundtracks", "agent", "storage", "sync")
@@ -47,19 +49,19 @@ internal object NavTabs {
         order = arrange(saved)
         shelved = (SessionPrefs.navTabShelved(context) ?: DEFAULT_SHELVED).intersect(ALL.toSet()) +
             if (saved.isEmpty()) emptySet() else SHELVED_WHEN_NEW - saved.toSet()
-        hidden = (SessionPrefs.navTabHidden(context) ?: DEFAULT_HIDDEN).intersect(ALL.toSet()) - "setup"
+        hidden = (SessionPrefs.navTabHidden(context) ?: DEFAULT_HIDDEN).intersect(ALL.toSet()) - "setup" + MB_OFF
     }
 
     fun reset(context: Context) {
         order = ALL
         shelved = DEFAULT_SHELVED
-        hidden = DEFAULT_HIDDEN
+        hidden = DEFAULT_HIDDEN + MB_OFF
         SessionPrefs.setNavTabOrder(context, order)
         SessionPrefs.setNavTabShelved(context, shelved)
         SessionPrefs.setNavTabHidden(context, hidden)
     }
 
-    fun isDefault(): Boolean = order == ALL && shelved == DEFAULT_SHELVED && hidden == DEFAULT_HIDDEN
+    fun isDefault(): Boolean = order == ALL && shelved == DEFAULT_SHELVED && hidden == DEFAULT_HIDDEN + MB_OFF
 
     // Before layout 2, switches for game stores, soundtracks and the agent tab, and the home-screen requirement for Apps,
     // decided which tabs existed. A layout someone had already touched keeps showing what it showed then.
@@ -92,6 +94,7 @@ internal object NavTabs {
 
     fun available(s: FrontEndState, key: String): Boolean = when (key) {
         "agent" -> AgentHost.available
+        in MB_OFF -> false
         else -> true
     }
 
@@ -119,7 +122,7 @@ internal object NavTabs {
     fun bar(s: FrontEndState): List<String> = listed(s).filter { place(s, it) == TabPlace.BAR } + MORE
 
     fun setHidden(context: Context, key: String, hide: Boolean) {
-        hidden = if (hide && hideable(key)) hidden + key else hidden - key
+        hidden = if (hide && hideable(key)) hidden + key else if (key in MB_OFF) hidden else hidden - key
         SessionPrefs.setNavTabHidden(context, hidden)
     }
 

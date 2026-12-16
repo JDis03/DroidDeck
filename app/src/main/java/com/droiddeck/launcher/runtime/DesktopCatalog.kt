@@ -12,8 +12,9 @@ import java.io.File
 
 object DesktopCatalog {
     private const val TAG = "DesktopCatalog"
-    const val CATALOG_URL = "https://raw.githubusercontent.com/Droid-Deck/DroidDeck-Components/main/desktop.json"
-    const val STEAM_SEED_URL = "https://raw.githubusercontent.com/Droid-Deck/DroidDeck-Components/main/steam-seed.json"
+    // MaliBridge: both catalogs are the copies pinned in this build (CatalogPins), never DroidDeck-Components' main.
+    const val CATALOG_URL = com.droiddeck.launcher.core.CatalogPins.DESKTOP
+    const val STEAM_SEED_URL = com.droiddeck.launcher.core.CatalogPins.STEAM_SEED
     const val PROTON_SEED_ID = "proton-arm64"
     const val APPIMAGE_EXEC = "/usr/local/bin/droiddeck-appimage-exec"
 
@@ -23,8 +24,11 @@ object DesktopCatalog {
         val icon: String, val category: String,
     )
 
-    fun fetch(url: String = CATALOG_URL, cancelled: java.util.function.BooleanSupplier? = null): List<Entry>? {
-        val body = Downloader.downloadString(url, cancelled) ?: return null
+    /** The pinned catalog [name] (CATALOG_URL or STEAM_SEED_URL); nothing is read from the network. */
+    fun fetch(name: String = CATALOG_URL, cancelled: java.util.function.BooleanSupplier? = null): List<Entry>? {
+        if (cancelled?.asBoolean == true) return null
+        val body = runCatching { com.droiddeck.launcher.core.CatalogPins.text(name) }
+            .onFailure { Log.w(TAG, "catalog $name: $it") }.getOrNull() ?: return null
         return try {
             val json = JSONObject(body)
             val arr = json.getJSONArray("packages")
@@ -133,6 +137,10 @@ object DesktopCatalog {
 
     fun desktopInstalled(context: Context): Boolean = desktopInstalled(LinuxRuntime.rootDir(context))
 
+    /** False when the desktop that is installed (or would be) needs a runtime other than the installed one. */
+    fun desktopMatchesRuntime(context: Context): Boolean =
+        DesktopRuntimeMatch.matches(desktopEntry(context).version, LinuxRuntimeInstaller.installedVersion(context))
+
     fun desktopFromPack(root: File): Boolean = DesktopPack.info(root) != null
 
     fun desktopInstalled(root: File): Boolean =
@@ -181,6 +189,9 @@ object DesktopCatalog {
                               listener: LinuxRuntimeInstaller.ProgressListener?): String? {
         val root = LinuxRuntime.rootDir(context)
         if (!root.isDirectory) return context.getString(R.string.deskpkg_runtime_missing)
+        if (entry.id == DESKTOP_ID && !DesktopRuntimeMatch.matches(entry.version, LinuxRuntimeInstaller.installedVersion(context))) {
+            return context.getString(R.string.deskpkg_needs_runtime)
+        }
         if (entry.id == EMULATORS_ID && desktopFromPack(root)) return installEmulators(context, entry, cancelled, listener)
         if (entry.sha256.isEmpty()) return context.getString(R.string.deskpkg_no_checksum, entry.name)
         val download = downloadFile(context, entry)
@@ -206,7 +217,11 @@ object DesktopCatalog {
                 } else {
                     Downloader.downloadFile(entry.url, download, true, entry.sha256, cancelled, progress)
                 }
-                if (!ok || cancelled?.getAsBoolean() == true) return context.getString(R.string.user_apps_download_failed)
+                if (!ok || cancelled?.getAsBoolean() == true) {
+                    /* the last try's host, HTTP status or error (a player log: two 'download failed' with nothing else) */
+                    val last = if (cancelled?.getAsBoolean() == true) null else Downloader.lastAttemptSummary()
+                    return context.getString(R.string.user_apps_download_failed) + (last?.let { " ($it)" } ?: "")
+                }
                 report.onProgress(LinuxRuntimeInstaller.Step.VERIFYING, context.getString(R.string.rtinst_verifying), -1)
                 val actual = Hashes.sha256(download)
                 if (!entry.sha256.equals(actual, ignoreCase = true)) return context.getString(R.string.deskpkg_checksum_mismatch)

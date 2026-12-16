@@ -1077,7 +1077,7 @@ class LauncherTest(SyncTestCase):
         )
         for inherited, expected in cases:
             with self.subTest(inherited=inherited):
-                env = self.env(STEAM_COMPAT_APP_ID="2630", PROTON_NO_NTSYNC="1", DD_SYNC="1", WINEESYNC="1", **inherited)
+                env = self.env(STEAM_COMPAT_APP_ID="2630", PROTON_NO_NTSYNC="1", DD_SYNC="1", WINEESYNC="1", DD_UPSTREAM_TABTIP_OFF="1", **inherited)
                 calls = []
 
                 def execvpe(path, args, environment):
@@ -1093,9 +1093,12 @@ class LauncherTest(SyncTestCase):
                 self.assertEqual([call[:2] for call in calls], [(str(dist / "proton"), [str(dist / "proton")] + command[1:]),
                                                                 (str(tool / "proton"), command)])
                 self.assertEqual((calls[0][2]["WINEESYNC"], calls[0][2]["PROTON_NO_ESYNC"], calls[0][2]["DD_SYNC_PACK"]), ("0", "1", pack["id"]))
-                self.assertEqual(calls[1][2], self.env(STEAM_COMPAT_APP_ID="2630", PROTON_NO_NTSYNC="1", DD_SYNC="0", WINEESYNC="1",
+                self.assertEqual(calls[1][2], self.env(STEAM_COMPAT_APP_ID="2630", PROTON_NO_NTSYNC="1", DD_SYNC="0", WINEESYNC="1", DD_UPSTREAM_TABTIP_OFF="1",
                                                        vblank_mode="0", GAMESCOPE_WSI_MIN_IMAGE_COUNT="8",
-                                                       GAMESCOPE_WSI_ENSURE_MIN_IMAGE_COUNT="1", **expected))
+                                                       GAMESCOPE_WSI_ENSURE_MIN_IMAGE_COUNT="1",
+                                                       # the launch log defaults (test_launch_log_defaults)
+                                                       DXVK_LOG_LEVEL="info", DXVK_LOG_PATH="none", VKD3D_DEBUG="err",
+                                                       VKD3D_SHADER_DEBUG="none", WINEDEBUG="fixme-all,+msgbox", **expected))
                 self.assertEqual(calls[0][2].get("WINEDLLOVERRIDES"), expected.get("WINEDLLOVERRIDES"))
                 self.assertEqual(calls[0][2].get("SteamDeck"), expected.get("SteamDeck"))
                 self.assertIn("could not start (", said.getvalue())

@@ -210,6 +210,7 @@
     <string name="session_end_steam_download">Clientul Steam nu a putut fi descărcat. Rețeaua sau VPN-ul tău poate bloca serverele Steam; verifică conexiunea și încearcă din nou.</string>
     <string name="session_end_steam_setup">Clientul Steam nu a putut fi configurat. Verifică conexiunea și spațiul liber, apoi încearcă din nou.</string>
     <string name="session_end_fex_missing">%1$s este compilat pentru PC-uri x86 și rulează prin FEX, care nu este încă instalat. Pornește Steam o dată, fiind autentificat, și lasă-l să descarce FEX și Steam Linux Runtime, apoi pornește din nou acesta.</string>
+    <string name="session_end_re5_tool">Resident Evil 5 are nevoie de DroidDeck-Proton 11-11.10 ca să pornească. Alege-l pentru joc în Steam (Proprietăți &gt; Compatibilitate) sau instalează-l din lista Proton.</string>
     <string name="add_app_flatpak_hint">Un ID de aplicație Flathub sau pagina sa Flathub. Flatpak este configurat mai întâi, dacă nu este deja.</string>
     <string name="add_app_file">Fișier</string>
     <string name="add_app_no_file">Niciun fișier ales</string>
@@ -1439,6 +1440,15 @@
     <string name="load_desktop_detail">Se pregătește desktopul</string>
     <string name="load_opening">Se deschide</string>
     <string name="load_opening_detail">Se așteaptă primul cadru</string>
+    <string name="ff_stalled">Nicio imagine după %1$d s. %2$s Dacă rămâne așa, anulează și atinge Send logs to MaliBridge.</string>
+    <string name="ff_gpu_call">%1$s s-a blocat în driverul GPU al dispozitivului (%2$s, %3$d s).</string>
+    <string name="ff_gpu_wait">%1$s așteaptă GPU-ul dispozitivului (%2$s, %3$d s).</string>
+    <string name="ff_gamescope">gamescope, care afișează Steam pe ecran, nu rulează.</string>
+    <string name="ff_xwayland">Xwayland, afișajul în care desenează Steam, nu a pornit.</string>
+    <string name="ff_screen_refused">Cadrele Steam sosesc, dar driverul GPU al dispozitivului refuză să le afișeze.</string>
+    <string name="ff_steam_process">Steam nu a pornit.</string>
+    <string name="ff_steam_ui">Steam rulează, dar interfața sa (steamwebhelper) nu a pornit.</string>
+    <string name="ff_steam_window">Steam rulează, dar încă nu și-a desenat fereastra.</string>
     <string name="load_starting_steam">Se pornește Steam</string>
     <string name="load_ended">Sesiunea s-a terminat</string>
     <string name="load_step">Pasul %1$d din %2$d</string>
@@ -1485,7 +1495,8 @@
     <string name="proton_queued">În așteptare de la o cerere anterioară</string>
     <string name="proton_not_installed">Neinstalat</string>
     <string name="proton_update_available">Actualizare disponibilă → %1$s</string>
-    <string name="proton_remove_older">Elimină versiunile vechi de %1$s</string>
+    <string name="proton_needed_for">Necesar pentru %1$s → %2$s</string>
+    <string name="proton_remove_older">Elimină %1$s vechi</string>
     <string name="proton_remove_older_body">Elimină %1$s. Jocurile setate pe aceste versiuni trebuie comutate pe alt Proton.</string>
     <string name="proton_remove_body">Jocurile setate pe această versiune trebuie comutate pe alt Proton.</string>
     <string name="proton_install_now">Instalează acum</string>
@@ -2423,11 +2434,9 @@
     <string name="drivers_mali_bridge_auto">Niciun driver open-source nu suportă încă acest Mali: puntea Mali este activată.</string>
     <string name="upd_block_non_adreno_test">Aceasta este versiunea de test non-Snapdragon: versiunile oficiale de aici rulează doar pe Adreno, așa că nu sunt instalate peste ea. Versiunile de test noi se află pe github.com/The412Banner/droiddeck-nonadreno-drivers.</string>
     <string name="session_killed_for_memory">Ultima sesiune s-a încheiat deoarece Android a închis DroidDeck pentru a elibera memorie, nu din cauza unei opriri neașteptate. Închide alte aplicații sau reduce setările de textură ale jocului, apoi încearcă din nou.</string>
-    <string name="drivers_route_venus">Mali (Venus)</string>
     <string name="drivers_route_bridge">puntea Mali</string>
     <string name="drivers_mali_no_pair_auto">Niciun driver open-source nu suportă încă acest Mali: se folosește %1$s, pe driverul propriu al telefonului.</string>
     <string name="drivers_mali_unpublished_auto">%1$s nu este încă publicat: se folosește %2$s până atunci.</string>
-    <string name="drivers_mali_old_vulkan_bridge">%1$s nu este disponibil, iar driverul acestui telefon raportează Vulkan %2$s (Venus necesită 1.2): se folosește puntea Mali.</string>
     <string name="drivers_mali_bridge_fallback">%1$s nu este încă publicat: puntea Mali rămâne activată până atunci.</string>
     <string name="cmgr_powervr_dxvk_queued">În coadă: %1$s (se așteaptă un alt driver de runtime)</string>
     <string name="cmgr_powervr_dxvk_managed">DXVK este furnizat de runtime-ul PowerVR de sistem. Alte pachete DXVK pot fi stocate, dar nu sunt aplicate cu acest driver.</string>
@@ -2673,6 +2682,9 @@
     <string name="epic_client_checking">Se verifică cea mai recentă versiune…</string>
     <string name="epic_client_unpacking">Se dezarhivează…</string>
     <string name="epic_client_unreachable">Serverul de descărcare nu a răspuns</string>
+    <string name="epic_client_not_offered">Momentan Epic nu oferă spre descărcare launcherul său pentru Linux</string>
+    <string name="epic_launch_signed_out">%1$s are nevoie de conectarea ta Epic. Conectează-te la Epic Games pe pagina Magazine, apoi pornește din nou jocul.</string>
+    <string name="epic_launch_no_code">Nu s-a putut obține conectarea Epic pentru %1$s. Verifică conexiunea la internet, apoi pornește din nou jocul.</string>
     <string name="epic_client_needs_fex">Epic Games Launcher are nevoie de FEX, pe care îl descarcă Steam. Deschide din nou launcherul după ce pornește Steam.</string>
     <string name="epic_client_download_failed">Descărcarea a eșuat: %1$s</string>
     <string name="epic_client_unpack_failed">Launcherul nu a putut fi dezarhivat: %1$s</string>
@@ -2978,9 +2990,6 @@
     <string name="gog_achievements_enable_store">Activează realizările GOG din setările Stores</string>
     <string name="gog_achievements_unavailable">Realizări indisponibile; verifică jurnalele sesiunii</string>
     <string name="achievement_unlocked">Realizare deblocată</string>
-    <string name="setup_gpu_venus_off">Mali (Venus): dezactivat</string>
-    <string name="setup_gpu_venus_on">Mali (Venus): activat</string>
-    <string name="setup_gpu_venus_host_too_old">Driverul de pe %1$s raportează Vulkan %2$s. Mali (Venus) necesită Vulkan 1.2 sau mai nou (gamescope nu pornește pe versiuni mai vechi), așa că sesiunile omit Venus și folosesc în schimb perechea de drivere PanVK.</string>
     <string name="touch_paste">Inserează</string>
     <string name="touch_left_stick">Stick stânga</string>
     <string name="touch_right_stick">Stick dreapta</string>
@@ -3925,10 +3934,12 @@
     <string name="integration_wifi_denied">Locație refuzată · permite-o în Informații despre aplicație</string>
     <string name="integration_brightness_hint">Glisorul din Steam setează luminozitatea ecranului</string>
     <string name="integration_home_hint">Acasă deschide meniul Steam într-o sesiune</string>
+    <string name="integration_brightness_needed">Activează Luminozitate în Configurare → Integrare Steam</string>
     <string name="integration_shortcuts_hint">Alt+Tab, tasta Win și butonul Acasă rămân în sesiune</string>
     <string name="integration_shortcuts_maybe_restricted">Inactiv în Android? Informații despre aplicație → ⋮ → Permite setările restricționate</string>
     <string name="integration_shortcuts_restricted">Blocat de Android · Informații despre aplicație → ⋮ → Permite setările restricționate</string>
-    <string name="integration_brightness_needed">Activează Luminozitate în Configurare → Integrare Steam</string>
+    <string name="integration_shortcuts_service">Taste de sistem DroidDeck</string>
+    <string name="integration_shortcuts_service_description">Păstrează Alt+Tab, tasta Win și butonul Acasă într-o sesiune DroidDeck activă în loc de Android.</string>
     <string name="setup_gpu_bridge_off">Punte Mali: oprită</string>
     <string name="setup_gpu_bridge_unusable">%1$s nu poate folosi puntea Mali (are nevoie de un GPU Mali fără o rută prin driverul de sistem), deci acest comutator nu are niciun efect aici.</string>
     <string name="setup_gpu_bridge_on">Punte Mali: pornită</string>
@@ -4042,6 +4053,7 @@
     <string name="gog_repair_action">Repară fișierele</string>
     <string name="gog_refresh_action">Reîmprospătează instalarea</string>
     <string name="gog_select_patch">Selectează</string>
+    <string name="rail_library">MaliBridge</string>
     <string name="stores_gamejolt_not_owned">Nu este în biblioteca ta Game Jolt</string>
     <string name="stores_gamejolt_no_build">Nu există descărcare pentru Windows la acest joc</string>
     <string name="stores_gamejolt_no_exe">Nu s-a găsit niciun joc Windows în descărcare</string>
@@ -4092,6 +4104,8 @@
     <string name="input_layout_import_failed">Acest aranjament nu a putut fi importat</string>
     <string name="epic_third_party_managed">Se instalează prin %1$s</string>
     <string name="theme_white_red">Zăpadă stacojie</string>
+    <string name="game_start_cue">Jocul încă pornește. Unele jocuri au nevoie de un minut ca să arate prima imagine.</string>
+    
     <string name="theme_white_red_detail">Suprafețe albe cu accente roșii.</string>
     <string name="rail_soundtracks">Coloane sonore</string>
     <string name="rail_music">Muzică</string>
@@ -4191,6 +4205,18 @@
     <string name="theme_custom_warning">Avertisment</string>
     <string name="hud_only_during_game">Afișează HUD-ul doar în timpul jocului</string>
     <string name="hud_only_during_game_hint">Ascunde HUD-ul când nu sunt detectate cadre ale jocului.</string>
+    <!-- restored from MaliBridge side (upstream #2853 removed the manual memory controls; PerformanceDialog still uses them) -->
+    <string name="perf_memory">Memorie</string>
+    <string name="perf_cap_auto">Implicit driver</string>
+    <string name="perf_zram_client">Comprimă Steam cât rulează un joc</string>
+    <string name="perf_zram_client_hint">La 20 s după pornirea unui joc, clientul Steam este comprimat în zRAM pentru a lăsa jocului mai multă memorie și este citit înapoi când jocul se închide. Dezactivează dacă sesiunea se închide la scurt timp după pornirea jocurilor. O limită RAM de mai sus tot comprimă Steam când sesiunea o depășește.</string>
+    <string name="perf_ram_cap">Limită RAM</string>
+    <string name="perf_ram_cap_hint">Se aplică cât rulează clientul Steam, în modul Steam sau de pe desktop. Când sesiunea folosește mai mult de atât, Steam și apoi celelalte procese acceptate ale sesiunii sunt comprimate în zRAM. O limită flexibilă: nimic nu se închide, dar jocurile pot sacada cât paginile revin.</string>
+    <string name="perf_ram_cap_unavailable">Necesită swap zRAM, pe care acest dispozitiv nu îl are.</string>
+    <string name="perf_vram_cap">Limită VRAM</string>
+    <string name="perf_vram_cap_hint">Raportează acest buget de memorie video jocurilor Direct3D 9 până la 12 pentru a reduce utilizarea memoriei. Jocurile îl pot depăși; nu adaugă paginare GPU și nu garantează protecție împotriva blocărilor cauzate de lipsa memoriei. Se aplică din sesiunea următoare.</string>
+    <string name="perf_gpuclock_hint">Doar Adreno. Mai puține întreruperi, consum mai mare de baterie și căldură.</string>
+    <string name="drawer_second_screen_mode">Mod</string>
     <string name="steam_store_close_steam">Închide mai întâi Steam</string>
     <string name="steam_store_session_wait">Pune mai întâi pe pauză descărcarea Steam</string>
     <string name="steam_store_linux_build">Acest joc își instalează versiunea pentru Linux. Instalează-l din Steam.</string>

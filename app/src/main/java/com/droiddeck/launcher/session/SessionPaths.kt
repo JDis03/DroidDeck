@@ -10,7 +10,7 @@ import java.util.Locale
 object SessionPaths {
     private const val TAG = "SessionPaths"
 
-    const val KEEP_SESSIONS = 3
+    val KEEP_SESSIONS = com.droiddeck.launcher.core.DiagDefaults.KEEP_SESSIONS
 
     const val TOOLS_DIR = "tools"
 

@@ -19,7 +19,8 @@ class DesktopGpuWindowTest(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.out = self.tmp / "gamescope.json"
         fake = self.tmp / "gamescope"
-        fake.write_text("#!%s\nimport json, os, sys\njson.dump({'args': sys.argv[1:], 'env': {k: os.environ.get(k) for k in %r}}, open(%r, 'w'))\n"
+        # a gamescope with patch 0132 has the option's name in its binary (droiddeck-gpu greps for it)
+        fake.write_text("#!%s\n# follow-game-window-mode\nimport json, os, sys\njson.dump({'args': sys.argv[1:], 'env': {k: os.environ.get(k) for k in %r}}, open(%r, 'w'))\n"
                         % (sys.executable, KEYS, str(self.out)))
         fake.chmod(0o755)
 
@@ -40,6 +41,16 @@ class DesktopGpuWindowTest(unittest.TestCase):
         self.assertEqual(run["env"]["MESA_VK_WSI_DEBUG"], "sw")
         self.assertEqual(run["env"]["DD_GPU_CHILD_WSI"], "linear")
         self.assertEqual(run["env"]["DD_DESKTOP_GPU_CHILD"], "1")
+
+    def test_a_gamescope_without_the_window_mode_option_still_starts_the_game(self):
+        # A player log, 2026-11-20-05-desktop/desktop.log:399-402 (and four more): the pinned gamescope pack has no
+        # patch 0132; "gamescope: unrecognized option '--follow-game-window-mode'" / "droiddeck-gpu ...: exited 1" before the game ran
+        fake = self.tmp / "gamescope"
+        fake.write_text(fake.read_text().replace("# follow-game-window-mode\n", ""))
+        run = self.run_gpu(WAYLAND_DISPLAY="wayland-1")
+        self.assertEqual(run["args"][:2], ["--backend", "sdl"])
+        self.assertNotIn("--follow-game-window-mode", run["args"])
+        self.assertEqual(run["args"][-2:], ["/usr/local/bin/droiddeck-gpu-window", "game.exe"])
 
     def test_full_screen_stays_available(self):
         for env in ({"WAYLAND_DISPLAY": "wayland-1", "DD_DESKTOP_GPU_WINDOW": "0"}, {"WAYLAND_DISPLAY": "wayland-0"}, {}):

@@ -808,10 +808,60 @@ static int pop(char *g) {
 #define MAY_BE_UNSEEN 2
 #define GLUE 3
 
+/* A clean absolute path: "/a/b/c", no "." or ".." component, no "//", no trailing "/", not "/" itself. */
+static int clean_absolute(const char *t) {
+  if (t[0] != '/' || !t[1]) return 0;
+  for (const char *c = t; *c;) {
+    const char *e = strchrnul(c + 1, '/');
+    size_t n = e - c - 1;
+    if (n == 0 || (n == 1 && c[1] == '.') || (n == 2 && c[1] == '.' && c[2] == '.')) return 0;
+    c = e;
+  }
+  return 1;
+}
+
+static long walk_n(struct res *r, const char *text, int follow, int last, int *links, int nested);
+
+/* The final component was a link to the clean absolute `target`. Reach the target's directory through
+ * the verified-parent cache, as resolve_in does for the path it is given (walking and remembering it on
+ * a miss), so that only the leaf is left to walk. Wine stats and reads the xattrs of every entry of a
+ * Proton prefix's system32, whose builtin DLLs are absolute links into the Proton install, and walking
+ * every component of every target was most of the cost (B9, Steam's CEG step). On success r->guest is
+ * the directory's canonical guest path and `target` holds the leaf; otherwise -1, r is as it was, and
+ * the caller walks the whole target as before. */
+static int link_parent(struct res *r, char *target, int *links) {
+  char *slash = strrchr(target, '/');
+  if (slash == target || !clean_absolute(target) || under(target, "/proc", 5)) return -1;
+  int moving = r->moving, magic = r->magic;
+  *slash = 0;
+  unsigned h = hash_of(target);
+  if (!cached(target, h, r->guest)) {
+    strcpy(r->guest, "/");
+    r->moving = 0;
+    long w = walk_n(r, target, 1, 0, links, 1);
+    if (w != 0 || r->magic || !S_ISDIR(r->st.st_mode)) {
+      *slash = '/';
+      r->moving = moving;
+      r->magic = magic;
+      return -1;
+    }
+    if (!r->moving) remember(target, h, r->guest);
+    r->moving |= moving;
+  }
+  r->exists = 0;
+  memmove(target, slash + 1, strlen(slash + 1) + 1);
+  return 0;
+}
+
 static long walk(struct res *r, const char *text, int follow, int last) {
+  int links = 0;
+  return walk_n(r, text, follow, last, &links, 0);
+}
+
+static long walk_n(struct res *r, const char *text, int follow, int last, int *links, int nested) {
   char rest[PATH_MAX];
   size_t len = strlen(text);
-  int links = 0, stated = 0;
+  int stated = 0;
   if (len >= sizeof rest) return FP_SLOW;
   memcpy(rest, text, len + 1);
   char *c = rest;
@@ -850,7 +900,7 @@ static long walk(struct res *r, const char *text, int follow, int last) {
     if (S_ISLNK(r->st.st_mode) && (!final || follow)) {
       char target[PATH_MAX];
       long t;
-      if (++links > MAX_LINKS || binding_below(r->guest)) return FP_SLOW;
+      if (++*links > MAX_LINKS || binding_below(r->guest)) return FP_SLOW;
       if (under(r->guest, "/proc", 5)) {
         t = proc_link(r, target, final && last);
         if (t == FP_SLOW) return FP_SLOW;
@@ -866,6 +916,11 @@ static long walk(struct res *r, const char *text, int follow, int last) {
         target[t] = 0;
         if (detranslated(target, r->host) == FP_SLOW) return FP_SLOW;
         t = strlen(target);
+        if (!nested && !*e && link_parent(r, target, links) == 0) {
+          strcpy(rest, target);
+          c = rest;
+          continue;
+        }
       }
       if (target[0] == '/') strcpy(r->guest, "/");
       else pop(r->guest);
@@ -1180,9 +1235,27 @@ static long statx_call(int dirfd, const char *path, int flags, unsigned mask, st
   return 0;
 }
 
+/* Android before 11 (API 30) leaves statx out of the app seccomp allowlist: the kernel answers it with SIGSYS
+ * before proot's filter can let the trampoline's call through, and proot emulates it as a guest call. The path
+ * the fast path hands over is already a host path, so proot would translate it a second time; on a phone
+ * /data/user/0 is a link to /data/data and the canonical host path does not exist inside the guest, so every
+ * statx answered ENOENT (Rust's metadata(), uutils mkdir -p "Already exists", ls "cannot access"). There, statx
+ * goes the traced way with the guest's own path, as without the fast path. */
+static int statx_refused_by_android(void) {
+  static int refused = -1;
+  if (refused < 0) {
+    const char *value = getenv("PROOT_FP_ANDROID_API");
+    char *end = NULL;
+    long api = value && *value ? strtol(value, &end, 10) : 0;
+    refused = end && !*end && api > 0 && api < 30;
+  }
+  return refused;
+}
+
 static long fp_statx(int dirfd, const char *path, int flags, unsigned mask, struct statx *out) {
   struct res r;
   long rs;
+  if (statx_refused_by_android()) return FP_SLOW;
   if (mask & STATX__RESERVED) return -EINVAL;
   if (!out) return -EFAULT;
   if (!path) return flags & AT_EMPTY_PATH ? FP_SLOW : -EFAULT;

@@ -57,3 +57,47 @@ class SessionAssetsTest(unittest.TestCase):
         self.helper.write_bytes(b'new helper')
         assets.stage(target, self.overlay)
         self.assertEqual(b'new helper', (target / self.name).read_bytes())
+
+
+class MaliBridgePayloadTest(unittest.TestCase):
+    # MaliBridge: RE5 FEX + movie files and the FFmpeg libs + LGPL notice (FIXES ledger 362/378/509) must reach the APK.
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.overlay = self.root / 'overlay'
+        self.payload = ['usr/local/lib/droiddeck-fex/re5/winedmo.so', 'usr/local/share/licenses/mb-ffmpeg/NOTICE']
+        for name in self.payload:
+            (self.overlay / name).parent.mkdir(parents=True, exist_ok=True)
+            (self.overlay / name).write_bytes(name.encode())
+        self.apk = self.root / 'app.apk'
+
+    def test_the_real_list_names_every_payload_file(self):
+        for name in ['usr/local/lib/droiddeck-fex/re5/libwow64fex.dll', 'usr/local/lib/droiddeck-fex/re5/winedmo.dll',
+                     'usr/local/lib/droiddeck-fex/re5/winedmo.so', 'usr/local/share/licenses/mb-ffmpeg/NOTICE']:
+            self.assertIn(name, assets.MALIBRIDGE_PAYLOAD)
+        self.assertEqual(5, len([n for n in assets.MALIBRIDGE_PAYLOAD if n.startswith('usr/local/lib/mb-ffmpeg/lib')]))
+        self.assertEqual([], assets.missing_payload(), 'a MaliBridge payload file is missing from the source tree')
+
+    def test_stage_copies_the_payload(self):
+        target = self.root / 'main'
+        assets.stage(target, self.overlay, self.payload)
+        for name in self.payload:
+            self.assertEqual(name.encode(), (target / 'assets/linuxfs' / name).read_bytes())
+
+    def test_stage_fails_when_a_payload_file_is_gone(self):
+        (self.overlay / self.payload[0]).unlink()
+        with self.assertRaises(SystemExit):
+            assets.stage(self.root / 'main', self.overlay, self.payload)
+
+    def test_apk_without_a_payload_file_is_rejected(self):
+        with ZipFile(self.apk, 'w') as package:
+            package.writestr('assets/linuxfs/' + self.payload[1], self.payload[1].encode())
+        self.assertEqual(['MaliBridge payload missing from the APK: assets/linuxfs/' + self.payload[0],
+                          'missing assets/linuxfs/' + self.payload[0]], assets.check(self.apk, self.overlay, self.payload))
+
+    def test_apk_with_the_payload_passes(self):
+        with ZipFile(self.apk, 'w') as package:
+            for name in self.payload:
+                package.writestr('assets/linuxfs/' + name, name.encode())
+        self.assertEqual([], assets.check(self.apk, self.overlay, self.payload))

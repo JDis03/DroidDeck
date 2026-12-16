@@ -2,6 +2,7 @@ package com.droiddeck.launcher.session
 
 import android.content.Context
 import android.util.Log
+import com.droiddeck.launcher.core.LogDurability
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
@@ -9,9 +10,11 @@ import java.io.FileOutputStream
 object SessionEvents {
     private const val TAG = "SessionEvents"
     private val lock = Any()
+    @Volatile private var startedAt = 0L
 
     fun begin(context: Context, mode: String, label: String? = null) {
         SessionPaths.take()
+        startedAt = System.currentTimeMillis()
         val dir = SessionPaths.beginOrCurrent(context, label ?: SessionPaths.label(mode, null))
         synchronized(SessionState) {
             SessionState.clearRelaunch()
@@ -37,6 +40,11 @@ object SessionEvents {
             SessionState.suspended = false
         }
         record("session.created", mapOf("mode" to mode), dir)
+        // the game the front end just launched (FrontEndActivity.recordLaunchIdentity): taken once, only when fresh
+        if (com.droiddeck.launcher.mblibrary.MbLibrary.ENABLED) runCatching {
+            com.droiddeck.launcher.mblibrary.MbLaunchIdentity.takeFresh(com.droiddeck.launcher.mblibrary.MbLaunchIdentity.libraryDir(context), System.currentTimeMillis())
+                ?.let { record(com.droiddeck.launcher.mblibrary.MbLaunchIdentity.EVENT, it.fields(), dir) }
+        }.onFailure { Log.w(TAG, "game identity not recorded", it) }
     }
 
     fun transition(
@@ -69,6 +77,13 @@ object SessionEvents {
                 FileOutputStream(target, true).use { stream ->
                     stream.write((payload.toString() + "\n").toByteArray(Charsets.UTF_8))
                 }
+            }
+            // A step boundary: make this line and the session log durable, so a hard reset keeps them.
+            // (in the background, and only early in a session or for step events: fsync must never stall the caller)
+            val age = if (startedAt > 0) System.currentTimeMillis() - startedAt else 0L
+            if (LogDurability.shouldSyncEvent(event, age)) {
+                LogDurability.syncAsync(target)
+                LogDurability.syncAsync(File(dir, "session.log"))
             }
         } catch (e: Exception) {
             Log.w(TAG, "writing ${target.name}", e)

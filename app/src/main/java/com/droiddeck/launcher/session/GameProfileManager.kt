@@ -13,10 +13,7 @@ object GameProfileManager {
         }
 
         clear("environment") {
-            GameEnvironmentStore.save(
-                context,
-                GameEnvironmentStore.read(context).withEntries(scope, emptyMap()),
-            )
+            GameEnvironmentStore.update(context) { it.withEntries(scope, emptyMap()) }
         }
         clear("Proton") { ProtonDefault.requestGame(context, scope, null) }
         clear("component packages") { ComponentsManager.clearGameComponents(context, scope) }

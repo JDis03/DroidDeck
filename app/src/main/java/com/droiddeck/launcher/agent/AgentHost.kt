@@ -193,9 +193,16 @@ object AgentHost {
             if (migrated != null) prefs(app).edit().remove(LEGACY_CONVERSATION_KEY).putString(CHAT_KEY, migrated).apply()
             prefs(app).getString(CHAT_KEY, null)?.let { load(app, it) }
             resumeAfterRestart(app)
+        }
+        // MaliBridge: the poll below reads files every 5 s on the main thread for the whole app life; it runs only
+        // while the agent tab is shown or the agent has work, and stops again when neither holds (AgentIdleTest).
+        if (!ticking && (AgentTab.visible || state == State.WORKING)) {
+            ticking = true
             tick()
         }
     }
+
+    private var ticking = false
 
     private fun load(app: Context, id: String) {
         val file = AgentChats.file(app, id)
@@ -717,6 +724,7 @@ object AgentHost {
             AgentHostService.update(app)
         }
         val busy = state == State.WORKING || lab != null || AgentSetup.status.values.any { it == AgentSetup.Status.WORKING }
+        if (!busy && !AgentTab.visible) { ticking = false; return }
         main.postDelayed(::tick, if (busy) TICK_MS else IDLE_TICK_MS)
     }
 

@@ -24,7 +24,8 @@
     "outputs": [
       "app/src/main/assets/linuxfs/usr/local/bin/gamescope",
       "app/src/main/assets/linuxfs/usr/local/lib/droiddeck-vr/droiddeck/bin/linuxarm64/driver_droiddeck.so",
-      "app/src/main/assets/linuxfs/usr/local/lib/droiddeck-gpuload/libVkLayer_droiddeck_gpuload.so"
+      "app/src/main/assets/linuxfs/usr/local/lib/droiddeck-gpuload/libVkLayer_droiddeck_gpuload.so",
+      "app/src/main/assets/linuxfs/usr/local/lib/droiddeck-gpuload/libVkLayer_droiddeck_vramcap.so"
     ],
     "ndk": true,
     "packages": [
@@ -176,6 +177,7 @@
       "app/src/main/assets/linuxfs/libddaudit.so",
       "app/src/main/assets/linuxfs/libssbs.so",
       "app/src/main/assets/linuxfs/usr/local/bin/droiddeck-clipboard",
+      "app/src/main/assets/linuxfs/usr/local/bin/droiddeck-sehfilter",
       "app/src/main/assets/linuxfs/libddnatv-hook.so"
     ],
     "packages": [
@@ -193,6 +195,7 @@
       "tools/proot/fastpath",
       "tools/linuxfs/ssbs",
       "tools/linuxfs/clipboard",
+      "tools/linuxfs/sehfilter",
       "tools/nativeguest"
     ],
     "snapshot_outputs": [
@@ -202,6 +205,7 @@
       "libddaudit.so",
       "libssbs.so",
       "usr/local/bin/droiddeck-clipboard",
+      "usr/local/bin/droiddeck-sehfilter",
       "libddnatv-hook.so"
     ]
   },

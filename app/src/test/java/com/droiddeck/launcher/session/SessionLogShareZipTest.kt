@@ -101,14 +101,51 @@ class SessionLogShareZipTest {
             }
             assertTrue(raw.length() > 64L * 1024 * 1024)
 
+            // Over the zip's 25 MB raw limit (LOG-REVIEW P3): it goes in cut to its start and its end, and the end, where the
+            // last secret is, is still scrubbed; the long first line, cut away, cannot leak.
             val zip = SessionLogShare.zipFolder(app, session)!!
             ZipFile(zip).use { archive ->
-                val entry = archive.getEntry("${session.name}/steam-42.log")!!
-                val shared = archive.getInputStream(entry).bufferedReader().readText()
-                assertTrue(shared.contains("diagnostic file truncated"))
-                assertFalse("early secret survived", shared.contains(earlySecret))
-                assertFalse("trailing secret survived", shared.contains(trailingSecret))
-                assertTrue(shared.contains("refresh_token=<redacted:token>"))
+                val text = archive.getInputStream(archive.getEntry("${session.name}/steam-42.log")!!).bufferedReader().readText()
+                assertFalse("early secret survived", text.contains(earlySecret))
+                assertFalse("trailing secret survived", text.contains(trailingSecret))
+                assertTrue(text, text.trimEnd().endsWith("refresh_token=<redacted:token>"))
+                assertTrue(text, text.contains(" bytes left out]"))
+                val index = archive.getInputStream(archive.getEntry("INDEX.txt")!!).bufferedReader().readText()
+                assertTrue(index, index.contains("${session.name}/steam-42.log: 64.0 -> "))
+            }
+        } finally {
+            SessionLogShare.clear(app)
+            session.deleteRecursively()
+        }
+    }
+
+    // a player log (War Robots: Frontiers, 'Your operating system is not supported'): the diagnostic launch's Proton log grew to
+    // 1.08 GB of one unwind loop at the end ('trace:unwind:RtlVirtualUnwind2 ... unknown module' x21182 in what was kept); the zip
+    // kept only its last 4 MB, so how the launch started (Proton's header, the exes it loaded, the launcher's box) was gone.
+    // The exit-diag copy keeps its start too, as the other long logs do (cut).
+    @Test fun aLongExitDiagnosticProtonLogKeepsItsStartAndItsEnd() {
+        val session = File(LinuxRuntime.logDir(app), "2026-11-09-03-steam").apply { mkdirs() }
+        val diag = File(session, "exit-diag").apply { mkdirs() }
+        val raw = File(diag, "steam-1491000.log")
+        try {
+            raw.bufferedWriter().use { out ->
+                out.write("======================\nProton: 1762000000 DroidDeck-Proton-11-12.3\n")
+                out.write("228200.001:0130:0134:trace:loaddll:build_module Loaded L\"C:\\\\Games\\\\MGL.exe\" at 0000000140000000: native\n")
+                out.write("228200.500:0130:0134:trace:msgbox:MSGBOX_OnInit L\"Your operating system is not supported\"\n")
+                val spam = "228261.103:027c:0280:trace:unwind:RtlVirtualUnwind2 type 1 base 0 pc 7ff848e4a0 rva 7ff848e4a0 sp 1001ff160\n"
+                repeat(80_000) { out.write(spam) }
+                out.write("228261.183:009c:00b8:err:virtual:virtual_setup_exception nested exception on signal stack\n")
+            }
+            assertTrue(raw.length() > 8L * 1024 * 1024)
+            val zip = SessionLogShare.zipFolder(app, session)!!
+            ZipFile(zip).use { archive ->
+                val entry = archive.entries().toList().first { it.name.endsWith("exit-diag/steam-1491000.log") }
+                val text = archive.getInputStream(entry).bufferedReader().readText()
+                assertTrue("start kept", text.startsWith("======================\nProton: "))
+                assertTrue("the launcher's box kept", text.contains("Your operating system is not supported"))
+                assertTrue("end kept", text.trimEnd().endsWith("nested exception on signal stack"))
+                assertTrue(text, text.contains(" bytes left out]"))
+                assertTrue(entry.size <= 4L * 1024 * 1024 + 256)
             }
         } finally {
             SessionLogShare.clear(app)
@@ -141,8 +178,65 @@ class SessionLogShareZipTest {
         assertTrue(all.contains("kept: EResult 5, app 1086940, steamapps/common/Game"))
         assertTrue(all.contains("https://gog-cdn-fastly.gog.com/"))
 
+        // A zip just handed to another app stays (it may still be reading it); an hour-old one goes.
+        SessionLogShare.clear(app)
+        assertTrue(zip.exists())
+        zip.setLastModified(System.currentTimeMillis() - 2 * 60 * 60 * 1000L)
         SessionLogShare.clear(app)
         assertFalse(zip.exists())
+    }
+
+    @Test fun protonLogsWrittenDuringTheSessionComeAlongScrubbedAndALongOneIsCut() {
+        val session = File(LinuxRuntime.logDir(app), "2026-10-22-01-steam").apply { mkdirs() }
+        val start = 1_790_000_000_000L
+        File(session, "session.log").apply { writeText("start\n"); setLastModified(start) }
+        File(session, "events.jsonl").apply { writeText("{}\n"); setLastModified(start + 600_000) }
+        val home = File(LinuxRuntime.rootDir(app), "root").apply { mkdirs() }
+        File(home, "steam-560430.log").apply {
+            writeText("err:d3d:wined3d_check_gl_call invalid camera matrix\nlogin someone@example.com\n"); setLastModified(start + 60_000)
+        }
+        File(home, "steam-413150.log").apply { writeText("an older run\n"); setLastModified(start - 86_400_000) }
+        File(home, "steam-268910.log").apply {
+            writeText("x".repeat(100) + "\n" + "0024:fixme:line\n".repeat(600_000) + "the end\n"); setLastModified(start + 120_000)
+        }
+
+        val zip = SessionLogShare.zipFolder(app, session)!!
+        val text = ZipFile(zip).use { z -> z.entries().toList().associate { e -> e.name to z.getInputStream(e).bufferedReader().readText() } }
+        val p = "2026-10-22-01-steam/proton/"
+        assertTrue(text.keys.containsAll(listOf(p + "steam-560430.log", p + "steam-268910.log")))
+        assertFalse(text.containsKey(p + "steam-413150.log"))
+        assertTrue(text.getValue(p + "steam-560430.log").contains("invalid camera matrix"))
+        assertFalse(text.getValue(p + "steam-560430.log").contains("someone@example.com"))
+        val long = text.getValue(p + "steam-268910.log")
+        // its start and its end (a player log: the end alone can be one loop of spam)
+        val cutAt = long.indexOf(" bytes left out]\n")
+        assertTrue(long, cutAt > 0 && long.substring(0, cutAt).contains("0024:fixme:line") && long.endsWith("the end\n"))
+        assertFalse(long.contains("xxxx"))  // the 100-character first line is scrubbed as a long token (LogRedactor LONG_TOKEN)
+        assertTrue(long.length <= 8 * 1024 * 1024 + 64)
+        SessionLogShare.clear(app)
+    }
+
+    @Test fun theGamesOwnLogsFromTheSessionComeAlongScrubbed() {
+        val session = File(LinuxRuntime.logDir(app), "2026-10-24-05-desktop").apply { mkdirs() }
+        val start = 1_790_100_000_000L
+        File(session, "session.log").apply { writeText("start\n"); setLastModified(start) }
+        File(session, "events.jsonl").apply { writeText("{}\n"); setLastModified(start + 600_000) }
+        val appData = File(LinuxRuntime.rootDir(app), "root/.local/share/Steam/steamapps/compatdata/294100/pfx/drive_c/users/steamuser/AppData")
+        File(appData, "LocalLow/Ludeon Studios/RimWorld by Ludeon Studios").apply { mkdirs() }.let { dir ->
+            File(dir, "Player.log").apply { writeText("Loading game\nlogin someone@example.com\n"); setLastModified(start + 60_000) }
+            File(dir, "Player-prev.log").apply { writeText("an older run\n"); setLastModified(start - 86_400_000) }
+        }
+        File(appData, "Local/b1/Saved/Logs").apply { mkdirs() }.resolve("b1.log").apply { writeText("Fatal error\n"); setLastModified(start + 90_000) }
+
+        val zip = SessionLogShare.zipFolder(app, session)!!
+        val text = ZipFile(zip).use { z -> z.entries().toList().associate { e -> e.name to z.getInputStream(e).bufferedReader().readText() } }
+        val g = "2026-10-24-05-desktop/game/294100/"
+        val player = g + "LocalLow/Ludeon Studios/RimWorld by Ludeon Studios/Player.log"
+        assertTrue(text.keys.containsAll(listOf(player, g + "Local/b1/Saved/Logs/b1.log")))
+        assertFalse(text.containsKey(g + "LocalLow/Ludeon Studios/RimWorld by Ludeon Studios/Player-prev.log"))
+        assertTrue(text.getValue(player).contains("Loading game"))
+        assertFalse(text.getValue(player).contains("someone@example.com"))
+        SessionLogShare.clear(app)
     }
 
     @Test fun battleNetAndBlizzardLogsComeAlongScrubbedAndNewestFirst() {
@@ -223,5 +317,54 @@ class SessionLogShareZipTest {
         val logs = LinuxRuntime.logDir(app)
         for (name in names) assertScrubbed(File(logs, name))
         assertEquals(listOf("Saves"), legacy.list()!!.toList())
+    }
+
+    @Test fun aSessionThatNeverRanBringsTheLastOneThatDid() {
+        val logs = LinuxRuntime.logDir(app)
+        val older = File(logs, "2026-10-29-01-steam").apply { mkdirs() }
+        File(older, "session.log").writeText("an older run\n")
+        // sent before: the sessions since the last Send logs come along compact (SessionLogSharePlanTest), this one is older
+        older.walkTopDown().forEach { it.setLastModified(System.currentTimeMillis() - 7_200_000) }
+        LogSent.mark(app, System.currentTimeMillis() - 3_600_000, older.name)
+        val ran = File(logs, "2026-10-29-02-steam").apply { mkdirs() }
+        File(ran, "session.log").writeText("the run with the problem\n")
+        File(ran, "vkbridge-server.log").writeText("server\n")
+        val cancelled = File(logs, "2026-10-29-03-steam").apply { mkdirs() }
+        File(cancelled, "events.jsonl").writeText("{\"event\":\"session.cancelled\"}\n")
+        File(cancelled, "crash.log").writeText("\n")
+
+        val names = ZipFile(SessionLogShare.zipFolder(app, cancelled)!!).use { z -> z.entries().toList().map { it.name } }
+        assertTrue(names.containsAll(listOf("2026-10-29-03-steam/events.jsonl", "2026-10-29-02-steam/session.log", "2026-10-29-02-steam/vkbridge-server.log")))
+        assertFalse(names.any { it.startsWith("2026-10-29-01-steam/") })
+
+        // A session that ran brings no later one (and no earlier one from before the last Send logs, LOG-DESIGN G8)
+        val alone = ZipFile(SessionLogShare.zipFolder(app, ran)!!).use { z -> z.entries().toList().map { it.name } }
+        assertFalse(alone.any { it.startsWith("2026-10-29-01-steam/") || it.startsWith("2026-10-29-03-steam/") })
+    }
+
+    /* Exit-at-start diagnostics (droiddeck-game-env: a title that closed at its start without a frame gets Proton's log for its
+     * next launch, into <session>/exit-diag/): each file comes along scrubbed, a long one cut to 4 MB: its start and its end (the end
+     * holds the exit). */
+    @Test fun exitDiagnosticLogsComeAlongScrubbedAndALongOneIsCutToItsStartAndEnd() {
+        val session = File(LinuxRuntime.logDir(app), "2026-11-05-03-steam").apply { mkdirs() }
+        File(session, "session.log").writeText("start\n")
+        val diag = File(session, "exit-diag").apply { mkdirs() }
+        File(diag, "steam-424840.log").writeText("x".repeat(100) + "\n" + "0024:trace:loaddll:line\n".repeat(300_000) + "login someone@example.com\nthe exit\n")
+        File(diag, "LittleNightmares_d3d11.log").writeText("info:  DXVK: v2.7\n")
+        try {
+            val zip = SessionLogShare.zipFolder(app, session)!!
+            val text = ZipFile(zip).use { z -> z.entries().toList().associate { e -> e.name to z.getInputStream(e).bufferedReader().readText() } }
+            val p = "2026-11-05-03-steam/exit-diag/"
+            assertEquals("info:  DXVK: v2.7\n", text.getValue(p + "LittleNightmares_d3d11.log"))
+            val long = text.getValue(p + "steam-424840.log")
+            val cutAt = long.indexOf(" bytes left out]\n")
+            assertTrue(cutAt > 0 && long.substring(0, cutAt).contains("0024:trace:loaddll:line") && long.endsWith("the exit\n"))
+            assertFalse(long.contains("xxxx"))
+            assertFalse(long.contains("someone@example.com"))
+            assertTrue(long.length <= 4 * 1024 * 1024 + 64)
+        } finally {
+            SessionLogShare.clear(app)
+            session.deleteRecursively()
+        }
     }
 }

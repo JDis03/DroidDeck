@@ -443,6 +443,11 @@ private fun SurfaceSelection(draft: SurfaceDraft) {
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 PrimaryButton(stringResource(R.string.input_properties), compact = true) { draft.clickProperties = false; draft.properties = true }
                 if (e.hasClick) SecondaryButton(stringResource(R.string.input_click_properties), compact = true) { draft.clickProperties = true; draft.properties = true }
+                SecondaryButton(stringResource(R.string.input_duplicate_element), compact = true, modifier = Modifier.testTag("input-duplicate-element")) {
+                    duplicateElement(draft.elements, draft.actions, draft.clicks, e.id)?.let { c ->
+                        draft.checkpoint(); draft.elements = c.elements; draft.actions = c.actions; draft.clicks = c.clicks; draft.selected = c.id
+                    }
+                }
                 SecondaryButton(stringResource(R.string.input_remove_element), compact = true) { draft.remove(e.id) }
             }
         } ?: Text(stringResource(R.string.input_editor_hint))

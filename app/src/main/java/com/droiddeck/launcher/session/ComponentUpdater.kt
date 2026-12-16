@@ -7,19 +7,42 @@ import com.droiddeck.launcher.R
 import com.droiddeck.launcher.frontend.AutoComponents
 import com.droiddeck.launcher.gpu.GpuInfo
 import java.io.File
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 import org.json.JSONArray
 import org.json.JSONObject
 
 object ComponentUpdater {
     private const val TAG = "ComponentUpdater"
-    private const val CHECK_EVERY_MS = 3_600_000L
+    private const val CHECKED_FOR_APP = "checkedForApp" /* the app (versionCode:lastUpdateTime) the lines were last checked for (12-01) */
+
+    /** This install of the app: a new APK (an update, a test build) changes it. */
+    private fun appIdentity(context: Context): String = runCatching {
+        val pi = context.packageManager.getPackageInfo(context.packageName, 0)
+        "${if (android.os.Build.VERSION.SDK_INT >= 28) pi.longVersionCode else @Suppress("DEPRECATION") pi.versionCode.toLong()}:${pi.lastUpdateTime}"
+    }.getOrDefault("?")
+
+    /** The update that brings the app-update rule (no record yet) keeps what players have: no check now, every existing pick frozen. */
+    private fun migrate(context: Context, state: JSONObject, app: String) {
+        if (state.has(CHECKED_FOR_APP)) return
+        runCatching { ComponentsManager.markPicksByHand(context) }.onFailure { Log.w(TAG, "freeze picks", it) }
+        state.put(CHECKED_FOR_APP, app)
+    }
+
+    private fun freshInstall(context: Context): Boolean = runCatching {
+        val pi = context.packageManager.getPackageInfo(context.packageName, 0)
+        pi.firstInstallTime == pi.lastUpdateTime
+    }.getOrDefault(false)
     private const val BOOTED_KEPT = 200
     private const val HANDED_BACK = "handedBack"
     private const val PINNED_NOTE = "pinnedNote"
     internal const val HAND_BACK_FILES = "handBackFiles"
     private const val IMPORTED = "imported"
-    private val lock = Any()
+    private val lock = ReentrantLock()
     private val io = Any()
+
+    /** Test seam: runs [block] holding the lock ensure() holds across its network work. */
+    internal fun <T> underLockForTest(block: () -> T): T = lock.withLock { block() }
 
     data class Status(val line: String, val current: String, val previous: String, val protons: List<String>, val note: String)
 
@@ -69,12 +92,12 @@ object ComponentUpdater {
         for (comp in ComponentsManager.COMPONENTS) {
             if (SessionPrefs.componentModeChosen(context, comp)) continue
             val manual = choices.any { (c, choice) -> c == comp && ComponentUpdates.manual(choice, null, owned) }
-            SessionPrefs.setComponentMode(context, comp, if (manual) ComponentUpdates.MANUAL else ComponentUpdates.AUTO)
+            SessionPrefs.setComponentMode(context, comp, ComponentUpdates.initialMode(freshInstall(context), manual))
         }
     }
 
     private fun managed(context: Context, comp: String): Boolean =
-        SessionPrefs.componentMode(context, comp) == ComponentUpdates.AUTO && !(comp == "dxvk" && ComponentsManager.hardwareDxvk(context))
+        SessionPrefs.componentMode(context, comp) == ComponentUpdates.AUTO && !(comp == "dxvk" && ComponentsManager.autoUpdatesLeaveDxvk(context))
 
     private fun logLines(context: Context): Sequence<String> {
         val dir = ComponentsManager.steamLogs(context)
@@ -91,12 +114,13 @@ object ComponentUpdater {
         if (!ComponentUpdates.autoFollows(p, comp) || !ComponentsManager.supports(p, comp)) return null
         if (comp == "fex") return ComponentUpdates.fexLine(p)
         val key = "${p.id}|${p.version}"
-        val flavors = state.obj("flavors").obj(key)
-        val arm64ec = if (flavors.has(comp)) flavors.optBoolean(comp) else ComponentsManager.arm64ec(context, p, comp)?.also { flavors.put(comp, it) }
+        val flavors = state.optJSONObject("flavors")?.optJSONObject(key)
+        val arm64ec = if (flavors != null && flavors.has(comp)) flavors.optBoolean(comp)
+        else ComponentsManager.arm64ec(context, p, comp)?.also { state.obj("flavors").obj(key).put(comp, it) }
         return arm64ec?.let { ComponentUpdates.line(comp, it) }
     }
 
-    fun ensure(context: Context, force: Boolean): List<String> = synchronized(lock) {
+    fun ensure(context: Context, force: Boolean): List<String> = lock.withLock {
         if (SessionState.running) return emptyList()
         settle(context)
         val state = load(context)
@@ -112,7 +136,9 @@ object ComponentUpdater {
             if (pinnedHeld(pinned, followers, ComponentsManager.activeChoices(context), pinnedBase())) state.remove(PINNED_NOTE)
             else state.put(PINNED_NOTE, context.getString(R.string.comp_auto_install_failed, pinned.removeSuffix(".wcp")))
         }
-        val due = force || System.currentTimeMillis() - state.optLong("checkedAt") >= CHECK_EVERY_MS
+        val app = appIdentity(context)
+        migrate(context, state, app)
+        val due = ComponentUpdates.checkDue(force, state.optString(CHECKED_FOR_APP), app)
         val wanted = ComponentsManager.COMPONENTS.filter { managed(context, it) }
         if (wanted.isEmpty() || protons.isEmpty()) {
             save(context, state)
@@ -123,11 +149,41 @@ object ComponentUpdater {
             val checked = due && check(context, state, protons, wanted, force, notes)
             apply(context, state, protons, wanted, notes)
             prune(context, state)
-            if (checked) state.put("checkedAt", System.currentTimeMillis())
+            if (checked) state.put("checkedAt", System.currentTimeMillis()).put(CHECKED_FOR_APP, app)
         } finally {
             save(context, state)
         }
         notes
+    }
+
+    /** The session start's share of [ensure]: puts what updates.json already holds (the nightly each line is on) into every follower Proton,
+     *  also one that came in without the front end (the session script's download, a copied folder). No network, no check, hand picks stay. */
+    fun applyStored(context: Context): List<String> {
+        // ensure() holds the lock across its catalog and download work: the session start never waits for it. ensure() runs the
+        // same apply() on the same updates.json before it returns, so what is skipped here is applied there.
+        if (!lock.tryLock()) {
+            Log.i(TAG, "applyStored skipped: an update check is running, it applies the stored components when it ends")
+            return emptyList()
+        }
+        try {
+            val state = load(context)
+            val notes = ArrayList<String>()
+            val protons = runCatching { ComponentsManager.protons(context) }.getOrNull().orEmpty()
+            val wanted = ComponentsManager.COMPONENTS.filter { managed(context, it) }
+            if (wanted.isEmpty() || protons.isEmpty() || state.optJSONObject("lines") == null) return notes
+            val before = state.toString()
+            try {
+                // a session that starts before the front end's first ensure() still never moves an existing pick; updates.json is left
+                // as it is (the session start writes nothing when nothing is due), ensure() records the app
+                if (!state.has(CHECKED_FOR_APP)) runCatching { ComponentsManager.markPicksByHand(context) }.onFailure { Log.w(TAG, "freeze picks", it) }
+                apply(context, state, protons, wanted, notes)
+            } finally {
+                if (state.toString() != before) save(context, state)
+            }
+            return notes
+        } finally {
+            lock.unlock()
+        }
     }
 
     private fun check(
@@ -221,7 +277,7 @@ object ComponentUpdater {
             } else if (current.isNotEmpty() && choices.fileOf(t.p, t.comp) != current) {
                 if (ComponentUpdates.needsArm64x(t.line, listOf(ComponentsManager.arm64x(context, t.p, t.comp))) &&
                     !ComponentsManager.packageArm64x(context, current, t.comp)) continue
-                runCatching { ComponentsManager.swap(context, t.p.id, current) }
+                runCatching { ComponentsManager.swap(context, t.p.id, current, updater = true) }
                     .onFailure { Log.w(TAG, "${t.p.name} ${t.key}", it) }
             }
         }
@@ -256,11 +312,11 @@ object ComponentUpdater {
         state.put(IMPORTED, JSONArray(state.strings(IMPORTED) - file))
     }
 
-    fun importPackage(context: Context, source: File, name: String): ComponentsManager.Package = synchronized(lock) {
+    fun importPackage(context: Context, source: File, name: String): ComponentsManager.Package = lock.withLock {
         ComponentsManager.importPackage(context, source, name).also { disown(context, it.file) }
     }
 
-    fun disown(context: Context, file: String) = synchronized(lock) {
+    fun disown(context: Context, file: String) = lock.withLock {
         val state = load(context)
         state.optJSONObject("lines")?.let { lines ->
             lines.keys().asSequence().mapNotNull { lines.optJSONObject(it) }.filter { file in it.strings("owned") }
@@ -269,6 +325,12 @@ object ComponentUpdater {
         state.put(IMPORTED, JSONArray(state.strings(IMPORTED) + file))
         save(context, state)
     }
+
+    /** Whether Auto manages [choice] in [comp] now: Auto mode, and the pick is Auto's own or a hand pick of a file Auto placed
+     *  (the rule settle() and apply() use through ComponentUpdates.manual). HeapClampPin asks this so a Swap of the nightly Auto
+     *  put there (a G720 tablet, test89 v3 row 3) does not read as the player's own vkd3d. Reads updates.json only (no updater lock). */
+    fun autoOwns(context: Context, comp: String, choice: ComponentsManager.Choice?): Boolean =
+        managed(context, comp) && !ComponentUpdates.manual(choice, null, placed(load(context)))
 
     internal fun placed(state: JSONObject): Set<String> {
         val remembered = state.strings(HAND_BACK_FILES)
@@ -350,7 +412,7 @@ object ComponentUpdater {
         for (p in targets) {
             runCatching {
                 if (back == ComponentUpdates.ORIGINAL) ComponentsManager.restore(context, p.id, comp, ComponentsManager.safeName(p.version))
-                else ComponentsManager.swap(context, p.id, back)
+                else ComponentsManager.swap(context, p.id, back, updater = true)
             }.onFailure { Log.w(TAG, "roll back ${p.name} $key", it) }
         }
         val after = ComponentsManager.activeChoices(context)
