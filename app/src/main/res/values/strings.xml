@@ -5061,4 +5061,5 @@
     <string name="nexus_forever_pick" translatable="false">Elegir launcher</string>
     <string name="nexus_forever_none" translatable="false">Agrega el .exe del launcher con Añadir juego y luego elígelo aquí.</string>
     <string name="nexus_forever_gone" translatable="false">El launcher que elegiste ya no está en tus juegos. Vuelve a agregarlo o elige otro.</string>
+    <string name="nexus_forever_setting_up" translatable="false">Preparando el launcher Forever Plus…</string>
 </resources>

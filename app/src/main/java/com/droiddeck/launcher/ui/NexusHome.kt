@@ -38,8 +38,9 @@ import com.droiddeck.launcher.stores.Store
 /**
  * Nexus: the WoW Forever launcher's one page, in the place of the Steam home ("steam" tab, NavTabs.NEXUS_KEEP).
  * Play starts WoW Forever as the library does (Battle.net's "WoWF" entry, without Steam); Battle.net opens, or is
- * downloaded first, as from the Battle.net store; the Forever launcher is a Windows program the player added with
- * Add game and picked here once, started the same way as any added game.
+ * downloaded first, as from the Battle.net store; the Forever launcher is set up by itself when the build carries it
+ * (NexusForever), and otherwise is a Windows program the player added with Add game and picked here once, started the
+ * same way as any added game.
  */
 internal object NexusGames {
     private const val PREFS = "nexus"
@@ -86,6 +87,8 @@ internal fun NexusHome(s: FrontEndState, a: FrontEndActions, modifier: Modifier)
     val wow = remember(s.steamGames) { NexusGames.wow(s.steamGames) }
     val candidates = remember(s.steamGames) { NexusGames.candidates(s.steamGames) }
     var saved by remember { mutableStateOf(NexusGames.saved(ctx)) }
+    // NexusForever keeps its launcher in the same preference once it has added it; the list then changes.
+    LaunchedEffect(s.steamGames) { saved = NexusGames.saved(ctx) }
     val forever = remember(s.steamGames, saved) { NexusGames.forever(s.steamGames, saved) }
     var picking by remember { mutableStateOf(false) }
 
@@ -104,6 +107,11 @@ internal fun NexusHome(s: FrontEndState, a: FrontEndActions, modifier: Modifier)
         a.onRefreshPhantomStatus()
     }
     val runtimeReady = s.installed != null && !s.busy && !settling
+    val bundled = remember { NexusForever.bundled(ctx) }
+    LaunchedEffect(runtimeReady, bundled) {
+        if (runtimeReady && bundled && kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { NexusForever.needsInstall(ctx) })
+            a.onNexusForever()
+    }
 
     Column(
         modifier.fillMaxSize().verticalScroll(rememberScrollState()).testTag("nexus-home"),
@@ -139,7 +147,11 @@ internal fun NexusHome(s: FrontEndState, a: FrontEndActions, modifier: Modifier)
             ) { a.onSteamGame(forever) }
             SecondaryButton(stringResource(R.string.nexus_forever_change), compact = true, modifier = Modifier.testTag("nexus-forever-change")) { picking = true }
         } else {
-            Note(stringResource(if (saved != null) R.string.nexus_forever_gone else R.string.nexus_forever_none))
+            Note(stringResource(when {
+                bundled -> R.string.nexus_forever_setting_up
+                saved != null -> R.string.nexus_forever_gone
+                else -> R.string.nexus_forever_none
+            }))
             Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 SecondaryButton(stringResource(R.string.games_add), enabled = runtimeReady, modifier = Modifier.testTag("nexus-add-game")) {
                     GamesDialogState.adding = true
