@@ -848,6 +848,27 @@ def steam_running(proc="/proc"):
     return False
 
 
+def prefer_ipv4(gai="/etc/gai.conf"):
+    """Nexus: prefer IPv4 over IPv6 in the Ubuntu rootfs. On phone networks where IPv6 resolves but does not
+    route, Battle.net's login and patch servers time out; uncommenting the IPv4-mapped precedence line in
+    gai.conf makes getaddrinfo return IPv4 addresses first (fix from JDis03/droiddeck-mali acb4d0d)."""
+    try:
+        if os.path.isfile(gai):
+            with open(gai, "r") as f:
+                content = f.read()
+            if "#precedence ::ffff:0:0/96  100" in content:
+                content = content.replace("#precedence ::ffff:0:0/96  100", "precedence ::ffff:0:0/96  100")
+                temporary = gai + ".tmp"
+                with open(temporary, "w") as f:
+                    f.write(content)
+                os.replace(temporary, gai)
+                say("IPv4 preferred over IPv6 (gai.conf)")
+                return True
+    except OSError as error:
+        say("gai.conf: %s" % error)
+    return False
+
+
 def proton_env():
     env = dict(os.environ)
     env = GAME_DEBUG["apply_game_debug_logs"](env)
@@ -1265,6 +1286,7 @@ def stop_leftovers(pfx):
 
 
 def open_client(root, reinstall=False):
+    prefer_ipv4()
     pfx = os.path.join(prefix(root), "pfx")
     write_menu()
     if running(pfx):
@@ -1345,6 +1367,7 @@ def follow(pfx, poll=None, grace=None, tidy=None, ask=None):
 
 
 def launch(root, code):
+    prefer_ipv4()
     pfx = os.path.join(prefix(root), "pfx")
     client = os.path.join(client_dir(root), CLIENT)
     if not installed(root) or not os.path.isfile(client):

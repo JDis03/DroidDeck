@@ -34,6 +34,22 @@ class Temp(unittest.TestCase):
         return path
 
 
+class PreferIpv4Test(Temp):
+    UBUNTU = "#precedence ::1/128       50\n#precedence ::ffff:0:0/96  100\n"
+
+    def test_the_ipv4_mapped_line_is_uncommented_once(self):
+        gai = self.write("gai.conf", self.UBUNTU)
+        with mock.patch.dict(BNET, {"say": lambda message: None}):
+            self.assertTrue(BNET["prefer_ipv4"](str(gai)))
+            self.assertFalse(BNET["prefer_ipv4"](str(gai)))
+        self.assertEqual(gai.read_text(), "#precedence ::1/128       50\nprecedence ::ffff:0:0/96  100\n")
+
+    def test_a_missing_gai_conf_is_left_alone(self):
+        with mock.patch.dict(BNET, {"say": lambda message: None}):
+            self.assertFalse(BNET["prefer_ipv4"](str(self.tmp / "gai.conf")))
+        self.assertFalse((self.tmp / "gai.conf").exists())
+
+
 class LogTest(Temp):
     def test_each_line_is_kept_and_a_long_log_rotates(self):
         log = self.tmp / "battlenet.log"

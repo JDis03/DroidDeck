@@ -326,6 +326,16 @@ object SessionFiles {
         ComponentsManager.migrateLaunchDir(context)
         runCatching { ComponentsManager.migrateBattleNetFex(context) }.onFailure { Log.w(TAG, "Battle.net FEX selection", it) }
         EsyncPacks.stageBundled(context, root)
+        // Nexus: prefer IPv4 over IPv6 (gai.conf), so Battle.net and WoW reach their servers on networks where IPv6
+        // resolves but does not route. droiddeck-battlenet does the same before it starts the client.
+        File(root, "etc/gai.conf").takeIf { it.isFile }?.let { gai ->
+            runCatching {
+                val text = gai.readText()
+                if ("#precedence ::ffff:0:0/96  100" in text) {
+                    gai.writeText(text.replace("#precedence ::ffff:0:0/96  100", "precedence ::ffff:0:0/96  100"))
+                }
+            }.onFailure { Log.w(TAG, "could not configure gai.conf", it) }
+        }
         val directAudio = arrayOf(
             "aarch64-unix/winedirectaudio.so",
             "aarch64-windows/winedirectaudio.drv",
