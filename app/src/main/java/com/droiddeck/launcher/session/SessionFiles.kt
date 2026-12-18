@@ -343,6 +343,8 @@ object SessionFiles {
                 }
             }.onFailure { Log.w(TAG, "could not configure gai.conf", it) }
         }
+        // Nexus: the ForeverPlus launcher of a local build, opened from its Library tab (runtime/ForeverPlusBundle)
+        com.droiddeck.launcher.runtime.ForeverPlusBundle.stage(context, root)
         val directAudio = arrayOf(
             "aarch64-unix/winedirectaudio.so",
             "aarch64-windows/winedirectaudio.drv",

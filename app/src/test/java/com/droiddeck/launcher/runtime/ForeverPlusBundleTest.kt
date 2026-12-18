@@ -1,5 +1,8 @@
 package com.droiddeck.launcher.runtime
 
+import com.droiddeck.launcher.frontend.GameRemoval
+import com.droiddeck.launcher.frontend.Library
+import com.droiddeck.launcher.session.NoSteamLaunch
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -12,48 +15,49 @@ import java.io.File
 class ForeverPlusBundleTest {
     @get:Rule val temp = TemporaryFolder()
 
-    private val opened = mutableListOf<String>()
-    private fun assets(launcher: String?) = { name: String ->
-        opened.add(name)
-        when {
-            name == ForeverPlusBundle.ASSET -> launcher?.byteInputStream()
-            name.endsWith(".dll") -> ("dll " + name.substringAfterLast('/')).byteInputStream()
-            else -> null
-        }
+    private fun assets(launcher: String?) = { name: String -> if (name == ForeverPlusBundle.ASSET) launcher?.byteInputStream() else null }
+
+    private fun rootWithDxvk(): File {
+        val root = temp.newFolder("rootfs")
+        for (dll in ForeverPlusBundle.DXVK_DLLS) File(root, "usr/local/lib/droiddeck/dxvk-mali-arm64x/$dll").apply { parentFile!!.mkdirs() }.writeText("mali $dll")
+        return root
     }
 
-    @Test fun aBuildWithoutTheLauncherCopiesNothing() {
-        val folder = File(temp.root, "WoW Forever+")
-        assertNull(ForeverPlusBundle.stage(folder, "1", assets(null)))
-        assertFalse(folder.exists())
+    @Test fun aBuildWithoutTheLauncherStagesNothing() {
+        val root = rootWithDxvk()
+        assertNull(ForeverPlusBundle.stage(root, assets(null)))
+        assertFalse(File(root, ForeverPlusBundle.GUEST_DIR.removePrefix("/")).exists())
     }
 
-    @Test fun theLauncherAndDxvkAreCopiedOncePerInstall() {
-        val folder = File(temp.root, "WoW Forever+")
-        val exe = ForeverPlusBundle.stage(folder, "100", assets("launcher v1"))!!
-        assertEquals(File(folder, ForeverPlusBundle.EXE), exe)
+    @Test fun theLauncherAndDxvkAreStagedInTheRootfsAndUpdated() {
+        val root = rootWithDxvk()
+        val exe = ForeverPlusBundle.stage(root, assets("launcher v1"))!!
+        assertEquals(File(root, ForeverPlusBundle.GUEST_EXE.removePrefix("/")), exe)
         assertEquals("launcher v1", exe.readText())
-        for (dll in ForeverPlusBundle.DXVK_DLLS) assertEquals("dll $dll", File(folder, "arm64x/$dll").readText())
-        assertEquals("100", File(folder, ForeverPlusBundle.STAMP).readText())
-        assertTrue(folder.listFiles()!!.none { it.name.endsWith(".tmp") })
-
-        // same install: nothing is read again
-        opened.clear()
-        assertEquals(exe, ForeverPlusBundle.stage(folder, "100", assets("launcher v2")))
-        assertTrue(opened.isEmpty())
-        assertEquals("launcher v1", exe.readText())
-
-        // a new install copies the new launcher
-        ForeverPlusBundle.stage(folder, "200", assets("launcher v2"))
+        for (dll in ForeverPlusBundle.DXVK_DLLS) assertEquals("mali $dll", File(exe.parentFile, "arm64x/$dll").readText())
+        assertTrue(exe.parentFile!!.walk().none { it.name.endsWith(".tmp") })
+        ForeverPlusBundle.stage(root, assets("launcher v2"))
         assertEquals("launcher v2", exe.readText())
-        assertEquals("200", File(folder, ForeverPlusBundle.STAMP).readText())
     }
 
-    @Test fun aDeletedLauncherIsCopiedAgain() {
-        val folder = File(temp.root, "WoW Forever+")
-        val exe = ForeverPlusBundle.stage(folder, "100", assets("launcher"))!!
-        exe.delete()
-        ForeverPlusBundle.stage(folder, "100", assets("launcher"))
-        assertTrue(exe.isFile)
+    @Test fun itsEntryOpensTheLauncherInItsOwnPrefixWithoutSteam() {
+        val game = Library.SteamGame(
+            appId = ForeverPlusBundle.APP_ID.toInt(), name = ForeverPlusBundle.NAME, art = null,
+            library = Library.FOREVERPLUS_LAUNCHER, gameId = ForeverPlusBundle.APP_ID, source = Library.SOURCE_FOREVERPLUS,
+        )
+        val command = NoSteamLaunch.command(game, null)!!
+        assertEquals(NoSteamLaunch.PROTON_RUN, command.program)
+        assertEquals(listOf("--prefix", "2596113180", "/usr/local/lib/droiddeck/foreverplus/ForeverPlus-Mali.exe"), command.args)
+        assertEquals("2596113180", NoSteamLaunch.scope(game))
+        assertEquals("2596113180", game.profileKey)
+        assertEquals(GameRemoval.Kind.LAUNCHER, GameRemoval.kind(game))
+    }
+
+    @Test fun itsTabFollowsBattleNetOnlyWhenItsEntryIsListed() {
+        val tabs = listOf("favorites", "steam", "battlenet", "added")
+        assertEquals(tabs, com.droiddeck.launcher.ui.withForeverPlusTab(tabs, emptyList()))
+        val entry = com.droiddeck.launcher.ui.LibraryEntry("fp", Library.SOURCE_FOREVERPLUS, ForeverPlusBundle.NAME, null, null, true)
+        assertEquals(listOf("favorites", "steam", "battlenet", "foreverplus", "added"), com.droiddeck.launcher.ui.withForeverPlusTab(tabs, listOf(entry)))
+        assertEquals(listOf("steam", "foreverplus"), com.droiddeck.launcher.ui.withForeverPlusTab(listOf("steam"), listOf(entry)))
     }
 }

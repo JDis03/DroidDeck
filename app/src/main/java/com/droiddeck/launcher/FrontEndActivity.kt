@@ -606,24 +606,6 @@ class FrontEndActivity : ComponentActivity(), com.droiddeck.launcher.ui.AgentPet
             }
         }, "add-game-exe").start()
     }
-    /** Nexus: the ForeverPlus launcher a local build carries goes to the library once (runtime/ForeverPlusBundle). */
-    private fun addBundledForeverPlus() {
-        if (com.droiddeck.launcher.files.AllFilesAccess.missing(target = applicationInfo.targetSdkVersion)) return
-        Thread({
-            val exe = com.droiddeck.launcher.runtime.ForeverPlusBundle.prepare(this) ?: return@Thread
-            val result = try { com.droiddeck.launcher.frontend.AddedGames.addExe(this, exe) } catch (e: Exception) {
-                Log.w(TAG, "ForeverPlus launcher not added: ${e.message}"); return@Thread
-            }
-            val game = when (result) {
-                is com.droiddeck.launcher.frontend.AddedGames.AddResult.Added -> result.game
-                is com.droiddeck.launcher.frontend.AddedGames.AddResult.Existing -> result.game
-                is com.droiddeck.launcher.frontend.AddedGames.AddResult.Switched -> result.game
-                else -> null
-            } ?: return@Thread
-            com.droiddeck.launcher.runtime.ForeverPlusBundle.setAdded(this)
-            ui.post { updateAddedGames(listOf(game.folder.path), then = { fetchAddedGameArt() }) }
-        }, "foreverplus-bundle").start()
-    }
     private var addedGamesArt by mutableStateOf(true)
     @Volatile private var artFetchRunning = false
     private var sgdbUserKey by mutableStateOf(false)
@@ -1124,6 +1106,7 @@ class FrontEndActivity : ComponentActivity(), com.droiddeck.launcher.ui.AgentPet
 
     private fun startGame(game: Library.SteamGame, returnHome: Boolean, onHandled: () -> Unit, ticket: LaunchTicket): Boolean {
         // The MaliBridge tab's one start through Steam (its launch options apply) for a game whose Start without Steam stays on.
+        if (game.library == Library.FOREVERPLUS_LAUNCHER) return launchWithoutSteam(game, returnHome, onHandled, ticket)
         val throughSteam = com.droiddeck.launcher.mblibrary.MbOneTap.ThroughSteamOnce.take(game.gameIdString)
         if (!throughSteam && com.droiddeck.launcher.session.NoSteamLaunch.enabled(this, game)) return launchWithoutSteam(game, returnHome, onHandled, ticket)
         if (throughSteam) android.util.Log.i("MbOneTap", "${game.gameIdString}: this start goes through Steam (asked on the MaliBridge tab); Start without Steam stays on")
@@ -1661,6 +1644,7 @@ class FrontEndActivity : ComponentActivity(), com.droiddeck.launcher.ui.AgentPet
                                 .putExtra(SessionService.EXTRA_PROGRAM_ARGS, app.args.toTypedArray()))
                         },
                         onBattleNet = { openBattleNet() },
+                        onForeverPlus = { com.droiddeck.launcher.runtime.ForeverPlusBundle.entry(this)?.let { launchWithoutSteam(it, false) } },
                         onFlatpakApp = { id, name ->
                             Library.flatpakNames[id] = name
                             startActivity(Intent(this, SessionActivity::class.java)
@@ -2504,7 +2488,6 @@ class FrontEndActivity : ComponentActivity(), com.droiddeck.launcher.ui.AgentPet
             refreshHomeAppState()
         }
         if (settingsMode == SessionService.MODE_STEAM) refreshFoundSteamLibraries()
-        addBundledForeverPlus()
         settingsMode?.let { hdrOn = SessionPrefs.hdr(this, it) }
         compatLaunchVisible = true
         com.droiddeck.launcher.ui.DualScreenPanel.yieldTo(taskId, false)
@@ -3723,7 +3706,8 @@ class FrontEndActivity : ComponentActivity(), com.droiddeck.launcher.ui.AgentPet
                     soundtracksLoaded = true
                 }
             }
-            val games = if (ready || com.droiddeck.launcher.runtime.LinuxRuntime.hasRootfs(this)) Library.launchableGames(this, arch = scannedArch) else emptyList()
+            val games = (if (ready || com.droiddeck.launcher.runtime.LinuxRuntime.hasRootfs(this)) Library.launchableGames(this, arch = scannedArch) else emptyList()) +
+                listOfNotNull(com.droiddeck.launcher.runtime.ForeverPlusBundle.entry(this))
             val all = games.distinctBy { it.gameId }
             if (ready && scanGeneration == libraryScanGeneration) com.droiddeck.launcher.frontend.LibraryCache.save(this, all, scannedX64)
             val endedSession = SessionState.sessionId.takeIf { !SessionState.running && it != null && it != componentSweepSession }

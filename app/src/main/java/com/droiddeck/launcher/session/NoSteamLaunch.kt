@@ -16,6 +16,7 @@ object NoSteamLaunch {
     fun scope(game: Library.SteamGame): String? = when {
         game.library == Library.EPIC_LAUNCHER -> EpicClient.shortcutAppId.toString()
         game.library == Library.BATTLENET_LAUNCHER -> com.droiddeck.launcher.runtime.BattleNet.APP_ID.toString()
+        game.library == Library.FOREVERPLUS_LAUNCHER -> com.droiddeck.launcher.runtime.ForeverPlusBundle.APP_ID.toString()
         game.library == Library.ADDED || game.appId > 0 -> game.profileKey
         else -> null
     }?.takeIf { it.isNotEmpty() && GameEnvironment.validScope(it) }
@@ -73,6 +74,7 @@ object NoSteamLaunch {
 
     fun command(game: Library.SteamGame, added: AddedGames.Game?): Command? = when {
         game.library == Library.EPIC_LAUNCHER -> Command(EPIC, listOf("run"), game.name)
+        game.library == Library.FOREVERPLUS_LAUNCHER -> Command(PROTON_RUN, com.droiddeck.launcher.runtime.ForeverPlusBundle.args(), game.name)
         viaBattleNet(game) ->
             game.storeId?.let(com.droiddeck.launcher.runtime.BattleNet::title)?.let { Command(BATTLENET, listOf("launch", it.code), game.name) }
         game.library == Library.ADDED -> added?.let { a -> a.steamAppId?.let { Command(PROTON_RUN, listOf("--app", it.toString()), a.name) } ?: addedCommand(a) }

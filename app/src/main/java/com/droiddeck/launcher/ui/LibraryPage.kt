@@ -185,7 +185,7 @@ internal fun librarySources(
 ): List<String> {
     val tabs = arrangeStoreTabs(order, offStores)
     val shown = tabs.filter { it.shown }.map { it.store.id }.toSet() + LIBRARY_OWN_TABS - offTabs
-    return (placeLibraryTabs(tabs.map { it.store.id }, places).filter { it in shown } + Library.SOURCE_COLLECTION)
+    return withForeverPlusTab(placeLibraryTabs(tabs.map { it.store.id }, places).filter { it in shown }, entries).plus(Library.SOURCE_COLLECTION)
         .filter { source ->
             when (source) {
                 LIBRARY_HIDDEN -> true
@@ -193,6 +193,13 @@ internal fun librarySources(
                 else -> source in always || entries.any { it.source == source && !hidden(it) }
             }
         }
+}
+
+/** Nexus: the WoW Forever+ tab (runtime/ForeverPlusBundle) goes right after Battle.net's, or last, when its entry is listed. */
+internal fun withForeverPlusTab(tabs: List<String>, entries: List<LibraryEntry>): List<String> {
+    if (entries.none { it.source == Library.SOURCE_FOREVERPLUS } || Library.SOURCE_FOREVERPLUS in tabs) return tabs
+    val at = tabs.indexOf(Store.BATTLENET.id).let { if (it < 0) tabs.size else it + 1 }
+    return tabs.take(at) + Library.SOURCE_FOREVERPLUS + tabs.drop(at)
 }
 
 internal fun alwaysLibraryTabs(signedIn: Collection<Store>, stores: Boolean, soundMode: Boolean): Set<String> =
@@ -891,6 +898,12 @@ private fun LibraryHeader(
             SecondaryButton(
                 stringResource(R.string.bnet_open), enabled = !s.busy && DevPreview.library == LibraryPreview.OFF,
                 compact = true, modifier = Modifier.testTag("library-battlenet-open"), onClick = a.onBattleNet,
+            )
+        }
+        if (!soundMode && !s.shortcutPicker && source == Library.SOURCE_FOREVERPLUS) {
+            SecondaryButton(
+                stringResource(R.string.bnet_open), enabled = !s.busy && DevPreview.library == LibraryPreview.OFF,
+                compact = true, modifier = Modifier.testTag("library-foreverplus-open"), onClick = a.onForeverPlus,
             )
         }
         if (soundMode) HeaderIconButton(stringResource(R.string.soundtracks_saved), Icons.Filled.BookmarkBorder, "collections", onClick = onCollections)
