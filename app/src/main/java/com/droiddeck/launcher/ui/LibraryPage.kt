@@ -902,7 +902,8 @@ private fun LibraryHeader(
         }
         if (!soundMode && !s.shortcutPicker && source == Library.SOURCE_FOREVERPLUS) {
             SecondaryButton(
-                stringResource(R.string.bnet_open), enabled = !s.busy && DevPreview.library == LibraryPreview.OFF,
+                stringResource(R.string.content_open_named, com.droiddeck.launcher.runtime.ForeverPlusBundle.NAME),
+                enabled = !s.busy && DevPreview.library == LibraryPreview.OFF,
                 compact = true, modifier = Modifier.testTag("library-foreverplus-open"), onClick = a.onForeverPlus,
             )
         }
