@@ -142,7 +142,7 @@ class ReplacedNoticeTest(Replaced):
         entry = self.records()[MAD_MAX]["proton"]
         self.assertEqual((entry["pick"], entry["reason"]), (gone, "removed"))
 
-    def unvalidated_setup(self, version="11-12.1"):
+    def unvalidated_setup(self, version="11-14.8"):
         newer = self.steam / ("compatibilitytools.d/DroidDeck-Proton " + version)
         newer.mkdir(parents=True)
         (newer / "toolmanifest.vdf").write_text('"manifest" { "commandline" "/proton %verb%" }')
@@ -153,9 +153,9 @@ class ReplacedNoticeTest(Replaced):
         return catalog
 
     def test_an_unrecorded_pick_of_an_unvalidated_build_is_kept_without_a_notice(self):
-        # no unvalidated build is moved back on a missing record any more, 11-12.1 included (device runs showed no
+        # no unvalidated build is moved back on a missing record any more, 11-14.8 included (device runs showed no
         # harm on Mali or PowerVR; its first start only compiles shaders once)
-        for version in ("11-13.2", "11-12.1", "11-12.1b"):
+        for version in ("11-13.2", "11-14.8", "11-14.8b"):
             self.setUp()
             catalog = self.unvalidated_setup(version)
             self.write_state(default=EXT, auto={}, tools=catalog, own_proton=True, own_builds=[EXT])
@@ -170,13 +170,13 @@ class ReplacedNoticeTest(Replaced):
     def test_a_move_the_app_made_itself_off_an_unvalidated_build_is_still_made_and_told(self):
         catalog = self.unvalidated_setup()
         self.write_state(default=EXT, auto={}, tools=catalog, own_proton=True, own_builds=[EXT],
-                         new_title_tools={MAD_MAX: "DroidDeck-Proton-11-12.1"})
-        self.write_config({"0": EXT, MAD_MAX: "DroidDeck-Proton-11-12.1"})
+                         new_title_tools={MAD_MAX: "DroidDeck-Proton-11-14.8"})
+        self.write_config({"0": EXT, MAD_MAX: "DroidDeck-Proton-11-14.8"})
         with mock.patch.dict(os.environ, {"DD_PROTON_VALIDATED_FILE": str(self.steam / "no-such-file")}):
             self.start()
         self.assertEqual(self.mapping()[MAD_MAX], EXT)
         entry = self.records()[MAD_MAX]["proton"]
-        self.assertEqual((entry["pick"], entry["to"], entry["reason"]), ("DroidDeck-Proton-11-12.1", EXT, "unvalidated"))
+        self.assertEqual((entry["pick"], entry["to"], entry["reason"]), ("DroidDeck-Proton-11-14.8", EXT, "unvalidated"))
 
     def test_the_notice_names_the_tool_used_and_why_the_pick_cannot_run(self):
         self.write_config({"0": TOOL, MAD_MAX: "proton_10"})

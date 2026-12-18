@@ -4733,7 +4733,7 @@ def build_key(name):
 # 11-11.10 plus one 32-bit loader fix, same GE-Proton11-11 base and prefix version; player logs on Mali run games on it
 # (a player log, a player log, a player log). 11-12.1 (11-03) is NOT here: new GE base, new Wine, DXVK 3.1.1-174, a new prefix version,
 # tested by its author on Adreno only, and the first player who got it lost most of his games (11-04).
-VALIDATED_OWN_BUILDS = ("DroidDeck-Proton-11-11.10", "DroidDeck-Proton-11-11.11")
+VALIDATED_OWN_BUILDS = ("DroidDeck-Proton-11-12.1", "DroidDeck-Proton-11-11.10", "DroidDeck-Proton-11-11.11")
 VALIDATED_FILE = "/etc/droiddeck/proton-validated"
 
 

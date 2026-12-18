@@ -318,6 +318,16 @@ else
     bash "${repo_root}/tools/linuxfs/unwrap-dwarfs.sh" "${dwarfs_wrapper}" "${linuxfs_dir}/usr/local/lib/droiddeck/dwarfsextract"
     printf '%s  %s\n' "${DWARFS_PAYLOAD_SHA256}" "${linuxfs_dir}/usr/local/lib/droiddeck/dwarfsextract" | shasum -a 256 -c - >&2
     install -m644 "${repo_root}/tools/linuxfs/licenses/dwarfs-LICENSE" "${linuxfs_dir}/usr/local/share/licenses/dwarfs/LICENSE"
+    # Nexus: DXVK for Mali (ARM64X) that droiddeck-battlenet copies into Battle.net's system32 (tools/linuxfs/dxvk-mali.env)
+    . "${repo_root}/tools/linuxfs/dxvk-mali.env"
+    dxvk_mali_archive=$(cached "${DXVK_MALI_SHA256}" "${DXVK_MALI_ASSET}" \
+        bash -c 'curl -fsSL --retry 5 --retry-all-errors --connect-timeout 20 -o "$out" "$0"' "https://github.com/JDis03/dxvk/releases/download/${DXVK_MALI_VERSION}/${DXVK_MALI_ASSET}")
+    printf '%s  %s\n' "${DXVK_MALI_SHA256}" "${dxvk_mali_archive}" | shasum -a 256 -c - >&2
+    rm -rf "${linuxfs_dir}/usr/local/lib/droiddeck/dxvk-mali-arm64x"
+    mkdir -p "${linuxfs_dir}/usr/local/lib/droiddeck/dxvk-mali-arm64x" "${linuxfs_dir}/usr/local/share/licenses/dxvk-mali"
+    tar -xzf "${dxvk_mali_archive}" -C "${linuxfs_dir}/usr/local/lib/droiddeck/dxvk-mali-arm64x" --strip-components=1 \
+        arm64x/d3d8.dll arm64x/d3d9.dll arm64x/d3d10core.dll arm64x/d3d11.dll arm64x/dxgi.dll
+    tar -xzf "${dxvk_mali_archive}" -O LICENSE > "${linuxfs_dir}/usr/local/share/licenses/dxvk-mali/LICENSE"
 
     sync_assets="${repo_root}/app/src/main/assets/droiddeck-esync"
     if [[ -f "${repo_root}/tools/droiddeck-esync/release.env" ]]; then
