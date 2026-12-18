@@ -278,6 +278,9 @@ android {
         buildConfigField "String", "MALIBRIDGE_VERSION", "\"${maliBridgeVersion}\""
         buildConfigField "String", "UPDATES_REPO", "\"${maliUpdatesRepo}\""
         buildConfigField "boolean", "APP_UPDATES", "${appUpdates}"
+        // Nexus: the WoW Forever app (applicationId io.github.jdis03.nexus) opens on one Play page and leaves the
+        // other DroidDeck pages hidden; every other applicationId builds the full DroidDeck front end as before.
+        buildConfigField "boolean", "NEXUS", "${droiddeckApplicationId == nexusApplicationId}"
         buildConfigField "String", "MALI_RELEASE", "\"${maliRelease}\""
         buildConfigField "int", "PR_NUMBER", "${prNumber}"
         buildConfigField "String", "PR_TITLE", "\"${escapeJava(prTitle)}\""
@@ -400,6 +403,8 @@ android {
             maxParallelForks = 2
             def jvmTemp = new File(temporaryDir, 'jvm')
             systemProperty 'java.io.tmpdir', jvmTemp.absolutePath
+            // Nexus: the unit tests describe DroidDeck's own front end; a test that checks the WoW app sets Nexus.on itself.
+            systemProperty 'nexus.tests', 'droiddeck'
             doFirst { jvmTemp.mkdirs() }
             def logTarget = providers.systemProperty('robolectric.logging').orNull
             if (logTarget != null) systemProperty 'robolectric.logging', logTarget

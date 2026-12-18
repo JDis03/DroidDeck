@@ -2216,6 +2216,8 @@ class FrontEndActivity : ComponentActivity(), com.droiddeck.launcher.ui.AgentPet
     private val battleNetHook: (List<String>) -> Unit = { args -> openBattleNet(args) }
 
     private fun startSteamAtStartupIfEnabled(cold: Boolean = false) {
+        // Nexus: no Steam or desktop session starts with the app; WoW starts from its Play page.
+        if (com.droiddeck.launcher.core.Nexus.on) return
         if (soundtrackLaunch || intent.getBooleanExtra(EXTRA_RESTARTED, false)) return
         if (intent.action != Intent.ACTION_MAIN && !(cold && intent.action == null)) return
         if (isFinishing || isDestroyed) return
@@ -2465,6 +2467,8 @@ class FrontEndActivity : ComponentActivity(), com.droiddeck.launcher.ui.AgentPet
     }
 
     private fun autoStartSteam() {
+        // Nexus: first run ends on the Play page; nothing starts Steam by itself.
+        if (com.droiddeck.launcher.core.Nexus.on) return
         if (isFinishing || isDestroyed || SessionState.running || !inFront) return
         if (busy) autoSteamPending = true else playSteam()
     }

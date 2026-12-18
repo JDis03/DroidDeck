@@ -304,7 +304,7 @@ object SessionPrefs {
     }
 
     /** The touch mode to bring back when the quick button turns the touchscreen on again. */
-    fun touchBeforeOff(context: Context): String = prefs(context).getString("touchBeforeOff", TOUCH_AUTO) ?: TOUCH_AUTO
+    fun touchBeforeOff(context: Context): String = prefs(context).getString("touchBeforeOff", touchDefault()) ?: touchDefault()
 
     fun setTouchBeforeOff(context: Context, mode: String) {
         prefs(context).edit().putString("touchBeforeOff", mode).apply()
@@ -807,7 +807,13 @@ object SessionPrefs {
     const val TOUCH_GESTURES = "gestures"
     const val TOUCH_OFF = "off"
 
-    fun touchMode(context: Context): String = prefs(context).getString("touch", TOUCH_AUTO) ?: TOUCH_AUTO
+    /**
+     * Nexus: WoW Forever runs as a session without Steam, where Auto would become touchpad (TouchRouter), so the
+     * WoW app starts in Direct touch. A mode the player picks is kept as before; every other build keeps Auto.
+     */
+    fun touchDefault(): String = if (com.droiddeck.launcher.core.Nexus.on) TOUCH_DIRECT else TOUCH_AUTO
+
+    fun touchMode(context: Context): String = prefs(context).getString("touch", touchDefault()) ?: touchDefault()
 
     fun setTouchMode(context: Context, mode: String) {
         prefs(context).edit().putString("touch", mode).apply()

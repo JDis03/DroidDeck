@@ -283,6 +283,8 @@ internal class ProtonMenu(
 
     /** Fetches Steam's client in the background once the runtime exists, so the first Play does not wait for it. */
     fun ensureSteamClient() {
+        // Nexus: WoW Forever starts through Battle.net without Steam, so its client is never fetched.
+        if (com.droiddeck.launcher.core.Nexus.on) return
         if (activity.isFinishing || activity.isDestroyed || !idle() || SessionState.running || LinuxRuntimeInstaller.isBusy() ||
             SessionState.phase !in setOf(SessionPhase.IDLE, SessionPhase.FAILED) || !LinuxRuntime.isInstalled(activity) ||
             !AutoComponents.online(activity) || AutoComponents.firstRunHeldBack(activity) || SteamClientPrefetch.running()) return

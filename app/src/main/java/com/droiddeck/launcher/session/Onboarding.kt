@@ -47,7 +47,7 @@ object Onboarding {
     /** Everything first run installs is in place, with the same Proton rule as [recheck]. */
     private fun installedAndReady(context: Context): Boolean {
         val own = ProtonExtras.tools.first { it.id == ProtonExtras.OWN }
-        return LinuxRuntime.isInstalled(context) && !SteamClientPrefetch.pending(context) &&
+        return LinuxRuntime.isInstalled(context) && (com.droiddeck.launcher.core.Nexus.on || !SteamClientPrefetch.pending(context)) &&
             (ProtonExtras.declined(context) || ProtonExtras.installedAll(context, own).isNotEmpty())
     }
 
@@ -82,7 +82,8 @@ object Onboarding {
         facts.value = Facts(
             runtime = runtime,
             proton = ProtonExtras.declined(context) || ProtonExtras.installedAll(context, own).isNotEmpty(),
-            steam = runtime && !SteamClientPrefetch.pending(context),
+            // Nexus: no Steam client is fetched; WoW Forever starts through Battle.net without it.
+            steam = runtime && (com.droiddeck.launcher.core.Nexus.on || !SteamClientPrefetch.pending(context)),
         )
         settle()
     }
@@ -114,7 +115,10 @@ object Onboarding {
         keepAlive()
     }
 
-    fun rows(active: Map<Step, Progress>, failed: Map<Step, String>, facts: Facts): List<Row> = Step.entries.map { step ->
+    /** The steps first run shows: Nexus leaves Steam out (runtime, then Proton; Battle.net is installed from its Play page). */
+    fun steps(): List<Step> = if (com.droiddeck.launcher.core.Nexus.on) Step.entries - Step.STEAM else Step.entries
+
+    fun rows(active: Map<Step, Progress>, failed: Map<Step, String>, facts: Facts): List<Row> = steps().map { step ->
         val ready = when (step) { Step.RUNTIME -> facts.runtime; Step.PROTON -> facts.proton; Step.STEAM -> facts.steam }
         val progress = active[step]
         when {
@@ -150,7 +154,7 @@ object Onboarding {
 
     internal fun measure(rows: List<Row>): Int {
         val weights = mapOf(Step.RUNTIME to 20, Step.PROTON to 30, Step.STEAM to 50)
-        val total = weights.values.sum()
+        val total = rows.sumOf { weights.getValue(it.step) }.coerceAtLeast(1)
         val got = rows.sumOf { row ->
             val w = weights.getValue(row.step)
             when (row.state) {

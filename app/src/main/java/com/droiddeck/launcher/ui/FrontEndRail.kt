@@ -210,7 +210,7 @@ internal fun SideRail(
 
 // Solid icons in the Steam Deck menu's style; where Steam has the same place (Library, Store, Downloads, Settings) its glyph is used.
 internal fun railLabelIcon(key: String): Pair<Int, ImageVector> = when (key) {
-    "steam" -> R.string.rail_steam to Icons.Filled.SportsEsports
+    "steam" -> (if (com.droiddeck.launcher.core.Nexus.on) R.string.nexus_rail_play else R.string.rail_steam) to Icons.Filled.SportsEsports
     "games" -> R.string.rail_games to Icons.Filled.GridView
     "library" -> R.string.rail_library to Icons.Filled.GridView
     "soundtracks" -> R.string.rail_music to SoundtrackIcon

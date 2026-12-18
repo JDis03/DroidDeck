@@ -5049,4 +5049,16 @@
     <string name="steam_store_close_steam">Close Steam first</string>
     <string name="steam_store_session_wait">Pause the Steam download first</string>
     <string name="steam_store_linux_build">This game installs its Linux build. Install it from Steam.</string>
+    <!-- Nexus (the WoW Forever app built from this branch): written in Spanish for its one player, so not translated. -->
+    <string name="nexus_rail_play" translatable="false">Jugar</string>
+    <string name="nexus_title" translatable="false">World of Warcraft: Forever</string>
+    <string name="nexus_play_wow" translatable="false">Jugar WoW Forever</string>
+    <string name="nexus_bnet_first" translatable="false">Abre Battle.net para instalarlo, inicia sesión e instala WoW Forever. Después vuelve aquí y toca Jugar.</string>
+    <string name="nexus_wow_missing" translatable="false">Todavía no veo WoW Forever. Instálalo desde Battle.net, o agrega su carpeta con Añadir juego si ya lo tienes.</string>
+    <string name="nexus_forever_title" translatable="false">Launcher Forever</string>
+    <string name="nexus_forever_open" translatable="false">Abrir %1$s</string>
+    <string name="nexus_forever_change" translatable="false">Cambiar launcher</string>
+    <string name="nexus_forever_pick" translatable="false">Elegir launcher</string>
+    <string name="nexus_forever_none" translatable="false">Agrega el .exe del launcher con Añadir juego y luego elígelo aquí.</string>
+    <string name="nexus_forever_gone" translatable="false">El launcher que elegiste ya no está en tus juegos. Vuelve a agregarlo o elige otro.</string>
 </resources>

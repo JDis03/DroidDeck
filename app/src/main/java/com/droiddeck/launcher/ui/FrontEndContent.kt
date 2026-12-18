@@ -271,6 +271,10 @@ private fun Content(
         UpdatesPage(s, a, modifier.padding(horizontal = padH).padding(top = padV))
         return
     }
+    if (selected == "steam" && com.droiddeck.launcher.core.Nexus.on) {
+        NexusHome(s, a, modifier.padding(horizontal = padH).padding(top = padV))
+        return
+    }
     if (selected == "steam") {
         Box(modifier) {
             SteamHome(s, a, Modifier.fillMaxSize())
