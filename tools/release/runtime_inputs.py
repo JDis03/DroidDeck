@@ -246,7 +246,9 @@ def pack_digests(root, name):
 # before the DroidDeck merge; every other Windows executable still belongs in an add-on pack.
 # Nexus: DXVK for Mali (ARM64X, JDis03/dxvk, tools/linuxfs/dxvk-mali.env) ships in the APK too; droiddeck-battlenet copies it
 # into Battle.net's system32.
-MB_APK_WINDOWS_PREFIXES = ('assets/linuxfs/usr/local/lib/droiddeck-fex/', 'assets/linuxfs/usr/local/lib/droiddeck/dxvk-mali-arm64x/')
+# Nexus: the private ForeverPlus launcher of local builds (assets/foreverplus/, runtime/ForeverPlusBundle.kt).
+MB_APK_WINDOWS_PREFIXES = ('assets/linuxfs/usr/local/lib/droiddeck-fex/', 'assets/linuxfs/usr/local/lib/droiddeck/dxvk-mali-arm64x/',
+                           'assets/foreverplus/')
 
 
 def windows_binaries(package):

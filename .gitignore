@@ -38,3 +38,7 @@ app/src/main/assets/hybris/
 /tools/vr/out/
 app/src/main/assets/linuxfs/usr/local/lib/droiddeck-rockstar/
 app/src/main/assets/linuxfs/usr/local/lib/droiddeck-epic/
+
+# Nexus: the private ForeverPlus launcher, local builds only (tools/build_local.sh)
+/private/
+app/src/main/assets/foreverplus/

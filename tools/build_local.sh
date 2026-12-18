@@ -594,6 +594,15 @@ ff_overlay=tools/linuxfs/overlay/usr/local
 for ff_file in $(cd "${ff_overlay}" && ls lib/mb-ffmpeg/* share/licenses/mb-ffmpeg/NOTICE); do
     install -D -m "$(stat -c %a "${ff_overlay}/${ff_file}")" "${ff_overlay}/${ff_file}" "app/src/main/assets/linuxfs/usr/local/${ff_file}"
 done
+# Nexus: the private ForeverPlus launcher (runtime/ForeverPlusBundle.kt) goes into local builds only. It is read from
+# private/foreverplus/ForeverPlus-Mali.exe (git-ignored) or NEXUS_FOREVERPLUS_EXE and never committed; without it the
+# APK has no launcher. An APK built with it must not be published.
+foreverplus_exe=${NEXUS_FOREVERPLUS_EXE:-${repo_root}/private/foreverplus/ForeverPlus-Mali.exe}
+rm -rf app/src/main/assets/foreverplus
+if [[ -f "${foreverplus_exe}" ]]; then
+    install -D -m644 "${foreverplus_exe}" app/src/main/assets/foreverplus/ForeverPlus-Mali.exe
+    echo "ForeverPlus launcher bundled from ${foreverplus_exe} (private: do not publish this APK)"
+fi
 python3 tools/release/runtime_inputs.py record
 ./gradlew "${gradle_task}" --console=plain -PndkVersion="${ndk_version}" ${gradle_rust_arg}
 python3 tools/release/check_session_assets.py "app/build/outputs/apk/${build_variant}/app-${build_variant}.apk"

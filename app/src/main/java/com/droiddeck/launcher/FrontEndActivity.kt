@@ -606,6 +606,24 @@ class FrontEndActivity : ComponentActivity(), com.droiddeck.launcher.ui.AgentPet
             }
         }, "add-game-exe").start()
     }
+    /** Nexus: the ForeverPlus launcher a local build carries goes to the library once (runtime/ForeverPlusBundle). */
+    private fun addBundledForeverPlus() {
+        if (com.droiddeck.launcher.files.AllFilesAccess.missing(target = applicationInfo.targetSdkVersion)) return
+        Thread({
+            val exe = com.droiddeck.launcher.runtime.ForeverPlusBundle.prepare(this) ?: return@Thread
+            val result = try { com.droiddeck.launcher.frontend.AddedGames.addExe(this, exe) } catch (e: Exception) {
+                Log.w(TAG, "ForeverPlus launcher not added: ${e.message}"); return@Thread
+            }
+            val game = when (result) {
+                is com.droiddeck.launcher.frontend.AddedGames.AddResult.Added -> result.game
+                is com.droiddeck.launcher.frontend.AddedGames.AddResult.Existing -> result.game
+                is com.droiddeck.launcher.frontend.AddedGames.AddResult.Switched -> result.game
+                else -> null
+            } ?: return@Thread
+            com.droiddeck.launcher.runtime.ForeverPlusBundle.setAdded(this)
+            ui.post { updateAddedGames(listOf(game.folder.path), then = { fetchAddedGameArt() }) }
+        }, "foreverplus-bundle").start()
+    }
     private var addedGamesArt by mutableStateOf(true)
     @Volatile private var artFetchRunning = false
     private var sgdbUserKey by mutableStateOf(false)
@@ -2486,6 +2504,7 @@ class FrontEndActivity : ComponentActivity(), com.droiddeck.launcher.ui.AgentPet
             refreshHomeAppState()
         }
         if (settingsMode == SessionService.MODE_STEAM) refreshFoundSteamLibraries()
+        addBundledForeverPlus()
         settingsMode?.let { hdrOn = SessionPrefs.hdr(this, it) }
         compatLaunchVisible = true
         com.droiddeck.launcher.ui.DualScreenPanel.yieldTo(taskId, false)
