@@ -4267,6 +4267,10 @@
     <string name="settings_copy_title">我的設定</string>
     <string name="settings_copy_hint">把裝置、版本和主要設定複製為純文字，方便貼到論壇。不包含帳號或金鑰。</string>
     <string name="setup_about">關於</string>
+    <string name="upd_off_headline">自動更新已關閉</string>
+    <string name="upd_off_detail">此應用程式不會檢查或安裝更新。如需更新，請手動安裝此應用程式的新版本。</string>
+    <string name="about_modified_version">此應用程式是 DroidDeck 和 MaliBridge 的修改版本。它不是 MaliBridge，也不是其作者製作的。</string>
+    <string name="about_open">開啟</string>
     <string name="setup_version">版本</string>
     <string name="lowspec_title">低階預設</string>
     <string name="lowspec_hint">為效能較弱的裝置設為 540p 並關閉紋理過濾增強。復原會還原你之前的值。</string>

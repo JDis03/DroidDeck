@@ -34,6 +34,38 @@ class Temp(unittest.TestCase):
         return path
 
 
+class FitDxvkTest(Temp):
+    def test_only_missing_or_different_dlls_are_copied(self):
+        source, system32 = self.tmp / "dxvk", self.tmp / "system32"
+        for name in ("d3d11.dll", "dxgi.dll", "d3d9.dll"):
+            self.write("dxvk/" + name, "mali " + name)
+        self.write("system32/d3d11.dll", "wine d3d11")
+        self.write("system32/dxgi.dll", "mali dxgi.dll")
+        with mock.patch.dict(BNET, {"say": lambda message: None}):
+            self.assertEqual(BNET["fit_dxvk"](str(system32), str(source)), ["d3d9.dll", "d3d11.dll"])
+            self.assertEqual(BNET["fit_dxvk"](str(system32), str(source)), [])
+        self.assertEqual((system32 / "d3d11.dll").read_text(), "mali d3d11.dll")
+        self.assertEqual((system32 / "d3d9.dll").read_text(), "mali d3d9.dll")
+        self.assertFalse((system32 / "d3d8.dll").exists())
+        self.assertEqual(sorted(p.name for p in system32.iterdir()), ["d3d11.dll", "d3d9.dll", "dxgi.dll"])
+
+
+class PreferIpv4Test(Temp):
+    UBUNTU = "#precedence ::1/128       50\n#precedence ::ffff:0:0/96  100\n"
+
+    def test_the_ipv4_mapped_line_is_uncommented_once(self):
+        gai = self.write("gai.conf", self.UBUNTU)
+        with mock.patch.dict(BNET, {"say": lambda message: None}):
+            self.assertTrue(BNET["prefer_ipv4"](str(gai)))
+            self.assertFalse(BNET["prefer_ipv4"](str(gai)))
+        self.assertEqual(gai.read_text(), "#precedence ::1/128       50\nprecedence ::ffff:0:0/96  100\n")
+
+    def test_a_missing_gai_conf_is_left_alone(self):
+        with mock.patch.dict(BNET, {"say": lambda message: None}):
+            self.assertFalse(BNET["prefer_ipv4"](str(self.tmp / "gai.conf")))
+        self.assertFalse((self.tmp / "gai.conf").exists())
+
+
 class LogTest(Temp):
     def test_each_line_is_kept_and_a_long_log_rotates(self):
         log = self.tmp / "battlenet.log"

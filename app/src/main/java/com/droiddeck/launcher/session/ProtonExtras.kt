@@ -63,7 +63,7 @@ object ProtonExtras {
      * same list as a fallback (tools/tests/test_proton_pin.py checks all three). 11-11.10: G925 tablet 11-04; 11-11.11: 11-11.10
      * plus one 32-bit loader fix, same GE-Proton11-11 base and prefix version, player logs on Mali run games on it.
      */
-    val VALIDATED_OWN = listOf("DroidDeck-Proton-11-11.10", "DroidDeck-Proton-11-11.11")
+    val VALIDATED_OWN = listOf("DroidDeck-Proton-11-12.1", "DroidDeck-Proton-11-11.10", "DroidDeck-Proton-11-11.11")
     const val VALIDATED_GUEST_FILE = "etc/droiddeck/proton-validated"
     /** The folders of imported builds, for the guest's Steam menu names (SessionFiles.writeImportedProtons). */
     const val IMPORTED_GUEST_FILE = "etc/droiddeck/proton-imported"

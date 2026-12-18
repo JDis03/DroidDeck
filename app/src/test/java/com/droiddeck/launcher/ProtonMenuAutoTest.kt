@@ -447,7 +447,8 @@ class ProtonMenuAutoTest {
     // Player log 11-15 (v0.5.6): only DroidDeck-Proton 11-11.11, Resident Evil 5 installed; the known-games table starts it on 11-11.10.
     // The app installs 11-11.10 by itself next to 11-11.11 (nothing moved or removed); the Proton list row says why. Fails on 189164c0a.
     @Test fun aBuildAKnownGameNeedsIsInstalledByItselfNextToTheNewerOneAndBothStay() {
-        ProtonExtras.validatedOwn = ProtonExtras.VALIDATED_OWN
+        // Nexus ships 11-12.1 first (acb4d0d); this mechanism is tested with MaliBridge 0.5.7's list, where 11-11.11 is the newest.
+        ProtonExtras.validatedOwn = listOf("DroidDeck-Proton-11-11.10", "DroidDeck-Proton-11-11.11")
         ProtonExtras.setDeclined(activity, false)
         install("DroidDeck-Proton 11-11.11")
         File(root, "root/.local/share/droiddeck-compat/known-games.json").apply { parentFile!!.mkdirs() }

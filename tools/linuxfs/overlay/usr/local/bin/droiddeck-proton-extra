@@ -64,7 +64,7 @@ def release_asset(source, tag):
 # VALIDATED_OWN_BUILDS and the app's ProtonExtras.VALIDATED_OWN: tools/tests/test_proton_pin.py). The list is in preference
 # order: the first is the default (11-11.10, the build tested most), tried first; the next if a release vanished.
 # DD_PROTON_PIN=off: newest.
-VALIDATED_OWN_BUILDS = ("DroidDeck-Proton-11-11.10", "DroidDeck-Proton-11-11.11")
+VALIDATED_OWN_BUILDS = ("DroidDeck-Proton-11-12.1", "DroidDeck-Proton-11-11.10", "DroidDeck-Proton-11-11.11")
 VALIDATED_FILE = "/etc/droiddeck/proton-validated"
 
 

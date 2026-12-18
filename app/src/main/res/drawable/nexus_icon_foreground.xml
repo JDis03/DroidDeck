@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Nexus launcher icon, foreground (adaptive icon, 108 dp; the mark stays inside the 66 dp safe circle):
+     a hexagon around an N drawn as four joined nodes. Original artwork for Nexus. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path
+        android:pathData="M54,27 L77.38,40.5 L77.38,67.5 L54,81 L30.62,67.5 L30.62,40.5 Z"
+        android:strokeColor="#3FD0C9"
+        android:strokeWidth="3.5"
+        android:strokeLineJoin="round"
+        android:fillColor="#00000000" />
+    <path
+        android:pathData="M43,66 L43,42 L65,66 L65,42"
+        android:strokeColor="#E8F6F5"
+        android:strokeWidth="5"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:fillColor="#00000000" />
+    <path
+        android:pathData="M43,66 m-3.6,0 a3.6,3.6 0,1 0,7.2 0 a3.6,3.6 0,1 0,-7.2 0
+            M43,42 m-3.6,0 a3.6,3.6 0,1 0,7.2 0 a3.6,3.6 0,1 0,-7.2 0
+            M65,66 m-3.6,0 a3.6,3.6 0,1 0,7.2 0 a3.6,3.6 0,1 0,-7.2 0
+            M65,42 m-3.6,0 a3.6,3.6 0,1 0,7.2 0 a3.6,3.6 0,1 0,-7.2 0"
+        android:fillColor="#3FD0C9" />
+</vector>

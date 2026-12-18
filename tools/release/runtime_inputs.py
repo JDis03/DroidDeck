@@ -244,7 +244,9 @@ def pack_digests(root, name):
 
 # MaliBridge: its own FEX DLLs (the RE5 fix, usr/local/lib/droiddeck-fex/) ship inside the APK as in every MaliBridge build
 # before the DroidDeck merge; every other Windows executable still belongs in an add-on pack.
-MB_APK_WINDOWS_PREFIXES = ('assets/linuxfs/usr/local/lib/droiddeck-fex/',)
+# Nexus: DXVK for Mali (ARM64X, JDis03/dxvk, tools/linuxfs/dxvk-mali.env) ships in the APK too; droiddeck-battlenet copies it
+# into Battle.net's system32.
+MB_APK_WINDOWS_PREFIXES = ('assets/linuxfs/usr/local/lib/droiddeck-fex/', 'assets/linuxfs/usr/local/lib/droiddeck/dxvk-mali-arm64x/')
 
 
 def windows_binaries(package):

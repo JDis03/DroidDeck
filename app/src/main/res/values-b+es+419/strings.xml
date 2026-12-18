@@ -4219,4 +4219,8 @@
     <string name="steam_store_close_steam">Cierra Steam primero</string>
     <string name="steam_store_session_wait">Pausa primero la descarga de Steam</string>
     <string name="steam_store_linux_build">Este juego instala su versión para Linux. Instálalo desde Steam.</string>
+    <string name="upd_off_headline">Las actualizaciones automáticas están desactivadas</string>
+    <string name="upd_off_detail">Esta app no busca ni instala actualizaciones. Para actualizarla, instala a mano una versión más nueva de esta app.</string>
+    <string name="about_modified_version">Esta app es una versión modificada de DroidDeck y MaliBridge. No es MaliBridge ni la hizo su autor.</string>
+    <string name="about_open">Abrir</string>
 </resources>
