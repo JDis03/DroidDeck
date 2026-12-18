@@ -1312,13 +1312,33 @@ internal fun setupGpuDetailRes(bridge: Boolean, mali: Boolean): Int = when {
     else -> R.string.setup_gpu_unsupported_detail
 }
 
-/** Setup > Overview: the app version and the Send logs action, so the version can be read off a screenshot. */
+/**
+ * Setup > Overview: the app version and the Send logs action, so the version can be read off a screenshot.
+ * Nexus: also MaliBridge's credit, which its NOTICE (section 7(b), docs/third-party/malibridge/NOTICE) asks for in an
+ * about screen: "MaliBridge by ASEbrahim" with a link to its repository, and (7(e)) that this app is a changed version
+ * and not MaliBridge.
+ */
 @Composable
 internal fun SetupAboutGroup(onSendLogs: () -> Unit) {
+    val context = LocalContext.current
     SettingsGroup(stringResource(R.string.setup_about)) {
         SettingsRow(stringResource(R.string.setup_version), null) {
             Text(com.droiddeck.launcher.core.appVersionLabel(), fontSize = 14.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
+        val maliBridgeUrl = stringResource(R.string.about_malibridge_url)
+        ActionRow(
+            stringResource(R.string.about_malibridge_notice),
+            stringResource(R.string.about_modified_version) + "\n" + maliBridgeUrl,
+            stringResource(R.string.about_open),
+            onClick = {
+                runCatching {
+                    context.startActivity(
+                        android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(maliBridgeUrl))
+                            .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK),
+                    )
+                }
+            },
+        )
         ActionRow(stringResource(R.string.drawer_send_logs), stringResource(R.string.logsend_row_hint), sendLogsButtonText(), onSendLogs)
     }
 }

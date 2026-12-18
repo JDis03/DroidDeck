@@ -18,5 +18,7 @@ fi
 serial=$(python3 "${repo_root}/tools/adb_device.py" --adb "${adb_bin}")
 
 "${adb_bin}" -s "${serial}" install -r --no-incremental "${apk}"
-installed_path=$("${adb_bin}" -s "${serial}" shell pm path com.droiddeck.launcher | tr -d '\r')
+# Nexus: the package this branch builds by default (app/build.gradle, nexusApplicationId); DROIDDECK_PACKAGE names another.
+package=${DROIDDECK_PACKAGE:-io.github.jdis03.nexus}
+installed_path=$("${adb_bin}" -s "${serial}" shell pm path "${package}" | tr -d '\r')
 printf 'Installed on %s: %s\n' "${serial}" "${installed_path}"

@@ -4542,6 +4542,13 @@
     <string name="settings_copy_title">My settings</string>
     <string name="settings_copy_hint">Copies your device, version and main settings as plain text for a forum post. It has no accounts or keys.</string>
     <string name="setup_about">About</string>
+    <!-- Nexus: MaliBridge NOTICE 7(b) credit, kept word for word with its link (docs/third-party/malibridge/NOTICE) -->
+    <string name="about_malibridge_notice" translatable="false">MaliBridge by ASEbrahim</string>
+    <string name="about_malibridge_url" translatable="false">https://github.com/ASEbrahim/MaliBridge</string>
+    <string name="upd_off_headline">Automatic updates are off</string>
+    <string name="upd_off_detail">This app doesn\'t check for or install updates. To update it, install a newer build of this app by hand.</string>
+    <string name="about_modified_version">This app is a modified version of DroidDeck and MaliBridge. It is not MaliBridge and is not made by its author.</string>
+    <string name="about_open">Open</string>
     <string name="setup_version">Version</string>
     <string name="lowspec_title">Low-spec preset</string>
     <string name="lowspec_hint">Sets 540p and turns texture filtering extras off for weak phones. Undo puts your old values back.</string>

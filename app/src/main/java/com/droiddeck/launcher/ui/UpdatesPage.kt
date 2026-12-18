@@ -1,5 +1,6 @@
 package com.droiddeck.launcher.ui
 
+import com.droiddeck.launcher.BuildConfig
 import com.droiddeck.launcher.R
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
@@ -110,6 +111,7 @@ internal fun UpdatesPage(s: FrontEndState, a: FrontEndActions, modifier: Modifie
     val u = s.updates
     val ua = a.updates
     u.mali?.let { MaliUpdatesPage(s, it, ua.mali, modifier); return }
+    if (!BuildConfig.APP_UPDATES) { UpdatesOffPage(s, a, modifier); return }
     val me = remember { AppUpdates.installed() }
     val colors = MaterialTheme.colorScheme
     Column(modifier = modifier) {
@@ -244,6 +246,34 @@ private fun StatusPanel(s: FrontEndState, u: UpdatesState, ua: UpdatesActions, m
         }
         if (u.follow.channel == Channel.NIGHTLY) {
             PreviewHistory(catalog, me, s, u, ua)
+        }
+    }
+}
+
+/**
+ * Nexus: in-app updates are off (BuildConfig.APP_UPDATES), so the tab says so in place of the channels. No catalog is
+ * read and nothing is offered; the build line and the build watermark switch stay as on the full page.
+ */
+@Composable
+private fun UpdatesOffPage(s: FrontEndState, a: FrontEndActions, modifier: Modifier) {
+    val host = rememberMenuHost()
+    val colors = MaterialTheme.colorScheme
+    val pal = LocalPalette.current
+    val me = remember { AppUpdates.installed() }
+    Column(modifier = modifier.verticalScroll(rememberScrollState()).padding(bottom = 16.dp)) {
+        Text(
+            stringResource(R.string.upd_build, me.version, s.buildLabel), fontSize = 12.5.sp, color = colors.onSurfaceVariant,
+            modifier = Modifier.padding(bottom = 10.dp),
+        )
+        Column(Modifier.fillMaxWidth().clip(Shape16).background(colors.surface).border(1.dp, pal.line, Shape16).padding(18.dp)) {
+            Text(stringResource(R.string.upd_off_headline), fontSize = 22.sp, fontWeight = FontWeight.Bold, color = colors.onBackground)
+            Text(stringResource(R.string.upd_off_detail), fontSize = 14.sp, color = colors.onSurfaceVariant, modifier = Modifier.padding(top = 10.dp))
+        }
+        Box(Modifier.padding(top = 18.dp)) {
+            ToggleRow(
+                host, "build-watermark", stringResource(R.string.setup_build_watermark),
+                stringResource(R.string.setup_build_watermark_hint), s.buildWatermark,
+            ) { a.onBuildWatermark() }
         }
     }
 }

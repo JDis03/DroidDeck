@@ -30,7 +30,7 @@ internal class UpdatesMenu(private val activity: Activity, private val ui: Handl
     var askPermission by mutableStateOf(false)
     private var pending: AppUpdates.Release? = null
     /** The MaliBridge build follows MaliBridge's releases instead of DroidDeck's catalog. */
-    private val mali = if (MaliUpdater.forThisBuild) MaliUpdatesMenu(activity, ui) else null
+    private val mali = if (BuildConfig.APP_UPDATES && MaliUpdater.forThisBuild) MaliUpdatesMenu(activity, ui) else null
     private var lastCheck = 0L
     private var request = 0
     @Volatile private var session = -1
@@ -62,6 +62,8 @@ internal class UpdatesMenu(private val activity: Activity, private val ui: Handl
     }
 
     fun check(force: Boolean) {
+        // Nexus: in-app updates are off (BuildConfig.APP_UPDATES), so no catalog is read, at start or by hand.
+        if (!BuildConfig.APP_UPDATES) return
         mali?.let { it.check(manual = force); return }
         if (checking || stage != null) return
         val now = System.currentTimeMillis()
@@ -91,7 +93,7 @@ internal class UpdatesMenu(private val activity: Activity, private val ui: Handl
     }
 
     private fun install(r: AppUpdates.Release) {
-        if (stage != null) return
+        if (!BuildConfig.APP_UPDATES || stage != null) return
         val apk = r.apk ?: run { error = activity.getString(R.string.upd_no_download); return }
         AppUpdates.installBlock(r)?.let { error = it.message(activity); return }
         if (SessionState.running) { error = activity.getString(R.string.upd_stop_first); return }
@@ -143,7 +145,7 @@ internal class UpdatesMenu(private val activity: Activity, private val ui: Handl
     }
 
     fun start() {
-        if (mali != null) mali.start() else {
+        if (mali != null) mali.start() else if (BuildConfig.APP_UPDATES) {
             catalog = AppUpdates.cached(activity)
             follow = AppUpdates.follow(activity, catalog)
         }
