@@ -27,10 +27,18 @@ object GesturePrefs {
         val p = prefs(context)
         // a game of a session without Steam ("program:<program>#<id>", NoSteamLaunch.sessionGameKey) without its own override
         // keeps what was saved for its program before the key had the id (GH #50), until one is saved for it
-        val json = game?.let { p.getString("game.$it", null) ?: it.substringBefore('#', "").takeIf(String::isNotEmpty)?.let { old -> p.getString("game.$old", null) } }
-            ?: p.getString("default", null)
-        return if (json == null) TouchGestureConfig() else TouchGestureConfig.fromJson(json)
+        val own = game?.let { p.getString("game.$it", null) ?: it.substringBefore('#', "").takeIf(String::isNotEmpty)?.let { old -> p.getString("game.$old", null) } }
+        val json = own ?: p.getString("default", null)
+        val config = if (json == null) TouchGestureConfig() else TouchGestureConfig.fromJson(json)
+        // Nexus: WoW Forever (Battle.net's session, with or without "#WoWF") keeps Relative mouse Off until the player saves
+        // a choice for it, so a drag stays a touch and does not turn the camera; the game is not in known-games.json.
+        return if (own == null && nexusWow(game)) config.copy(relativeMouseMode = TouchGestureConfig.RELATIVE_MOUSE_OFF) else config
     }
+
+    private val NEXUS_WOW_KEY = "program:" + com.droiddeck.launcher.runtime.BattleNet.PROGRAM
+
+    internal fun nexusWow(game: String?): Boolean =
+        com.droiddeck.launcher.core.Nexus.on && game != null && (game == NEXUS_WOW_KEY || game.startsWith("$NEXUS_WOW_KEY#"))
 
     fun save(context: Context, game: String?, config: TouchGestureConfig) {
         prefs(context).edit().putString(game?.let { "game.$it" } ?: "default", config.toJson()).apply()

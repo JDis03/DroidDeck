@@ -278,6 +278,9 @@ android {
         buildConfigField "String", "MALIBRIDGE_VERSION", "\"${maliBridgeVersion}\""
         buildConfigField "String", "UPDATES_REPO", "\"${maliUpdatesRepo}\""
         buildConfigField "boolean", "APP_UPDATES", "${appUpdates}"
+        // Nexus: the WoW Forever app (applicationId io.github.jdis03.nexus) opens on one Play page and leaves the
+        // other DroidDeck pages hidden; every other applicationId builds the full DroidDeck front end as before.
+        buildConfigField "boolean", "NEXUS", "${droiddeckApplicationId == nexusApplicationId}"
         buildConfigField "String", "MALI_RELEASE", "\"${maliRelease}\""
         buildConfigField "int", "PR_NUMBER", "${prNumber}"
         buildConfigField "String", "PR_TITLE", "\"${escapeJava(prTitle)}\""
@@ -400,6 +403,8 @@ android {
             maxParallelForks = 2
             def jvmTemp = new File(temporaryDir, 'jvm')
             systemProperty 'java.io.tmpdir', jvmTemp.absolutePath
+            // Nexus: the unit tests describe DroidDeck's own front end; a test that checks the WoW app sets Nexus.on itself.
+            systemProperty 'nexus.tests', 'droiddeck'
             doFirst { jvmTemp.mkdirs() }
             def logTarget = providers.systemProperty('robolectric.logging').orNull
             if (logTarget != null) systemProperty 'robolectric.logging', logTarget
@@ -484,6 +489,32 @@ if (shortcutsCompanion) {
     }
     android.sourceSets.main.assets.srcDir(layout.buildDirectory.dir('shortcutsAssets'))
     tasks.named('preBuild').configure { dependsOn(stageShortcuts) }
+}
+
+// Nexus: the Forever Plus launcher (ForeverPlus-Mali.exe and its arm64x/ DXVK Mali DLLs) lives in a private repository,
+// so this public source never holds it. DROIDDECK_FOREVER_LAUNCHER_DIR (-Pdroiddeck.foreverLauncherDir) names the folder
+// that repository's win_launcher/build.sh stages in dist/; a Nexus build then carries it under assets/forever-launcher
+// and the app sets it up by itself as it does Battle.net (ui/NexusForever.kt, BuildConfig.FOREVER_BUNDLED). The APK
+// then holds the private launcher: keep such builds to yourself. Without the folder the player picks the launcher.
+def foreverLauncherDir = buildSetting('DROIDDECK_FOREVER_LAUNCHER_DIR', 'droiddeck.foreverLauncherDir')
+def foreverBundled = foreverLauncherDir && droiddeckApplicationId == nexusApplicationId
+if (foreverLauncherDir && !foreverBundled) {
+    logger.warn("DROIDDECK_FOREVER_LAUNCHER_DIR is set, but only the Nexus build (${nexusApplicationId}) carries the Forever launcher")
+}
+android.defaultConfig.buildConfigField "boolean", "FOREVER_BUNDLED", foreverBundled.toString()
+if (foreverBundled) {
+    def foreverDir = file(foreverLauncherDir)
+    if (!new File(foreverDir, 'ForeverPlus-Mali.exe').isFile() || !new File(foreverDir, 'arm64x/dxgi.dll').isFile()) {
+        throw new GradleException("DROIDDECK_FOREVER_LAUNCHER_DIR: ${foreverDir} has no ForeverPlus-Mali.exe and arm64x/dxgi.dll " +
+            "(the folder that forever-launcher's win_launcher/build.sh stages in dist/)")
+    }
+    def stageForever = tasks.register('stageForeverLauncher', Sync) {
+        from(foreverDir) { include 'ForeverPlus-Mali.exe', 'arm64x/*.dll', 'README.txt', 'LEEME.txt' }
+        into(layout.buildDirectory.dir('foreverAssets/forever-launcher'))
+    }
+    android.sourceSets.main.assets.srcDir(layout.buildDirectory.dir('foreverAssets'))
+    tasks.named('preBuild').configure { dependsOn(stageForever) }
+    logger.lifecycle("Nexus: carrying the Forever Plus launcher from ${foreverDir}")
 }
 
 def stageGogNotices = tasks.register('stageGogNotices', Copy) {

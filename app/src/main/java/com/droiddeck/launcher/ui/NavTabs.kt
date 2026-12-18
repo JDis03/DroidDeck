@@ -31,6 +31,10 @@ internal object NavTabs {
     val DEFAULT_HIDDEN = setOf("android-apps", "agent")
     /** MaliBridge: tabs this build leaves out; always hidden, never listed, never shown again. */
     val MB_OFF = setOf("soundtracks")
+    /** Nexus: the only tabs the WoW Forever app shows; "steam" holds its Play page (NexusHome). The others stay in the code, hidden. */
+    val NEXUS_KEEP = setOf("steam", "downloads", "setup")
+    /** Tabs this build never shows: MaliBridge's [MB_OFF], and in Nexus every tab outside [NEXUS_KEEP]. */
+    private val off: Set<String> get() = if (com.droiddeck.launcher.core.Nexus.on) MB_OFF + (ALL.toSet() - NEXUS_KEEP) else MB_OFF
     private val SHELVED_WHEN_NEW = setOf("storage", "sync", "decky", "boot-movies", "agent")
     private val OLD_ORDER = listOf("steam", "games", "soundtracks", "stores", "downloads", "desktop", "agent", "components", "android-apps", "storage", "sync", "setup", "updates")
     private val OLD_SHELVED = setOf("soundtracks", "agent", "storage", "sync")
@@ -49,19 +53,19 @@ internal object NavTabs {
         order = arrange(saved)
         shelved = (SessionPrefs.navTabShelved(context) ?: DEFAULT_SHELVED).intersect(ALL.toSet()) +
             if (saved.isEmpty()) emptySet() else SHELVED_WHEN_NEW - saved.toSet()
-        hidden = (SessionPrefs.navTabHidden(context) ?: DEFAULT_HIDDEN).intersect(ALL.toSet()) - "setup" + MB_OFF
+        hidden = (SessionPrefs.navTabHidden(context) ?: DEFAULT_HIDDEN).intersect(ALL.toSet()) - "setup" + off
     }
 
     fun reset(context: Context) {
         order = ALL
         shelved = DEFAULT_SHELVED
-        hidden = DEFAULT_HIDDEN + MB_OFF
+        hidden = DEFAULT_HIDDEN + off
         SessionPrefs.setNavTabOrder(context, order)
         SessionPrefs.setNavTabShelved(context, shelved)
         SessionPrefs.setNavTabHidden(context, hidden)
     }
 
-    fun isDefault(): Boolean = order == ALL && shelved == DEFAULT_SHELVED && hidden == DEFAULT_HIDDEN + MB_OFF
+    fun isDefault(): Boolean = order == ALL && shelved == DEFAULT_SHELVED && hidden == DEFAULT_HIDDEN + off
 
     // Before layout 2, switches for game stores, soundtracks and the agent tab, and the home-screen requirement for Apps,
     // decided which tabs existed. A layout someone had already touched keeps showing what it showed then.
@@ -94,7 +98,7 @@ internal object NavTabs {
 
     fun available(s: FrontEndState, key: String): Boolean = when (key) {
         "agent" -> AgentHost.available
-        in MB_OFF -> false
+        in off -> false
         else -> true
     }
 
@@ -119,10 +123,11 @@ internal object NavTabs {
 
     fun more(s: FrontEndState) = listed(s).filter { place(s, it) == TabPlace.MORE }
 
-    fun bar(s: FrontEndState): List<String> = listed(s).filter { place(s, it) == TabPlace.BAR } + MORE
+    // Nexus: no More tab either; its tabs are all hidden and there are no tabs left to arrange.
+    fun bar(s: FrontEndState): List<String> = listed(s).filter { place(s, it) == TabPlace.BAR }.let { if (com.droiddeck.launcher.core.Nexus.on) it else it + MORE }
 
     fun setHidden(context: Context, key: String, hide: Boolean) {
-        hidden = if (hide && hideable(key)) hidden + key else if (key in MB_OFF) hidden else hidden - key
+        hidden = if (hide && hideable(key)) hidden + key else if (key in off) hidden else hidden - key
         SessionPrefs.setNavTabHidden(context, hidden)
     }
 

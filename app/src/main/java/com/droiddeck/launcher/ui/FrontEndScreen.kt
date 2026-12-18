@@ -319,6 +319,8 @@ class FrontEndActions(
     val onAndroidApp: (HomeApp.LaunchableApp, Int?) -> Unit = { _, _ -> },
     val onBackActionsInverted: (Boolean) -> Unit = {},
     val onRefreshPhantomStatus: () -> Unit = {},
+    /** Nexus: copies the bundled Forever Plus launcher and adds it as a game (NexusForever), off the main thread. */
+    val onNexusForever: () -> Unit = {},
     val onOpenDeveloperOptions: (Int?) -> Unit = {},
     val onSetPhantomProcessLimit: (Boolean, (String?) -> Unit) -> Unit,
     val onCopyPhantomCommand: (Boolean) -> Unit = {},

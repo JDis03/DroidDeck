@@ -606,6 +606,21 @@ class FrontEndActivity : ComponentActivity(), com.droiddeck.launcher.ui.AgentPet
             }
         }, "add-game-exe").start()
     }
+    @Volatile private var nexusForeverRunning = false
+    /** Nexus: sets up the Forever Plus launcher the build carries (NexusForever) and lists it as an added game. */
+    private fun installNexusForever() {
+        if (nexusForeverRunning) return
+        nexusForeverRunning = true
+        Thread({
+            val game = try { com.droiddeck.launcher.ui.NexusForever.install(this) } catch (e: Exception) {
+                Log.w(TAG, "Forever launcher: ${e.message}"); null
+            }
+            ui.post {
+                nexusForeverRunning = false
+                if (game != null) updateAddedGames(listOf(game.folder.path), then = { fetchAddedGameArt() })
+            }
+        }, "nexus-forever").start()
+    }
     private var addedGamesArt by mutableStateOf(true)
     @Volatile private var artFetchRunning = false
     private var sgdbUserKey by mutableStateOf(false)
@@ -1950,6 +1965,7 @@ class FrontEndActivity : ComponentActivity(), com.droiddeck.launcher.ui.AgentPet
                             backActionsInverted = inverted
                         },
                         onRefreshPhantomStatus = { refreshPhantomStatus() },
+                        onNexusForever = { installNexusForever() },
                         onOpenDeveloperOptions = { displayId -> openDeveloperOptions(displayId) },
                         onSetPhantomProcessLimit = { enabled, complete ->
                             Thread({
@@ -2216,6 +2232,8 @@ class FrontEndActivity : ComponentActivity(), com.droiddeck.launcher.ui.AgentPet
     private val battleNetHook: (List<String>) -> Unit = { args -> openBattleNet(args) }
 
     private fun startSteamAtStartupIfEnabled(cold: Boolean = false) {
+        // Nexus: no Steam or desktop session starts with the app; WoW starts from its Play page.
+        if (com.droiddeck.launcher.core.Nexus.on) return
         if (soundtrackLaunch || intent.getBooleanExtra(EXTRA_RESTARTED, false)) return
         if (intent.action != Intent.ACTION_MAIN && !(cold && intent.action == null)) return
         if (isFinishing || isDestroyed) return
@@ -2465,6 +2483,8 @@ class FrontEndActivity : ComponentActivity(), com.droiddeck.launcher.ui.AgentPet
     }
 
     private fun autoStartSteam() {
+        // Nexus: first run ends on the Play page; nothing starts Steam by itself.
+        if (com.droiddeck.launcher.core.Nexus.on) return
         if (isFinishing || isDestroyed || SessionState.running || !inFront) return
         if (busy) autoSteamPending = true else playSteam()
     }
