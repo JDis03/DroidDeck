@@ -6175,7 +6175,11 @@ class SessionActivity : ComponentActivity(), SurfaceHolder.Callback, com.droidde
                 }
             }
         }
-        if (screenTapsClick) directTouchHold.onTouch(event)
+        if (screenTapsClick) {
+            // Nexus: one finger per click where gamescope emulates the mouse (input/DirectTouchHold.firstFingerOnly)
+            if (event.actionMasked == MotionEvent.ACTION_DOWN) directTouchHold.firstFingerOnly = SessionState.mode == SessionService.MODE_RUN
+            directTouchHold.onTouch(event)
+        }
         else if (!pointerLocked && (event.actionMasked == MotionEvent.ACTION_DOWN || event.actionMasked == MotionEvent.ACTION_MOVE))
             movePointer(event.x, event.y)
         return true

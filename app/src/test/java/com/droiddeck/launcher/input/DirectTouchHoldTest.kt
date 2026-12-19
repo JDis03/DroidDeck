@@ -220,6 +220,37 @@ class DirectTouchHoldTest {
         assertEquals(listOf("down 0 at 40.0,30.0", "up 0 at 40.0,30.0"), touches)
     }
 
+    @Test fun firstFingerOnlyKeepsASecondFingerFromTheGame() {
+        hold.firstFingerOnly = true
+        multi(MotionEvent.ACTION_DOWN, 0, 0 to 40f)
+        multi(MotionEvent.ACTION_POINTER_DOWN, 1, 0 to 40f, 1 to 60f)
+        multi(MotionEvent.ACTION_MOVE, 0, 0 to 45f, 1 to 70f)
+        multi(MotionEvent.ACTION_POINTER_UP, 1, 0 to 45f, 1 to 70f)
+        multi(MotionEvent.ACTION_UP, 0, 0 to 45f)
+        advance(100)
+        assertEquals(listOf("down 0 at 40.0,30.0", "move 0 at 45.0,30.0", "up 0 at 45.0,30.0"), touches)
+        assertTrue(buttons.isEmpty())
+    }
+
+    @Test fun firstFingerOnlyLiftsTheFirstFingerOnceWhenItLiftsFirst() {
+        hold.firstFingerOnly = true
+        multi(MotionEvent.ACTION_DOWN, 0, 0 to 40f)
+        multi(MotionEvent.ACTION_POINTER_DOWN, 1, 0 to 40f, 1 to 60f)
+        multi(MotionEvent.ACTION_POINTER_UP, 0, 0 to 40f, 1 to 60f)
+        multi(MotionEvent.ACTION_MOVE, 0, 1 to 80f)
+        multi(MotionEvent.ACTION_POINTER_DOWN, 1, 1 to 80f, 2 to 20f)
+        multi(MotionEvent.ACTION_POINTER_UP, 1, 1 to 80f, 2 to 20f)
+        multi(MotionEvent.ACTION_UP, 0, 1 to 80f)
+        advance(100)
+        assertEquals(listOf("down 0 at 40.0,30.0", "up 0 at 40.0,30.0"), touches)
+        // the next touch starts afresh
+        touches.clear()
+        touch(MotionEvent.ACTION_DOWN)
+        touch(MotionEvent.ACTION_UP)
+        advance(100)
+        assertEquals(listOf("down 0 at 40.0,30.0", "up 0 at 40.0,30.0"), touches)
+    }
+
     private fun advance(ms: Long) = shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(ms))
     private fun touch(action: Int, x: Float = 40f): Boolean {
         val event = MotionEvent.obtain(0, 0, action, x, 30f, 0)
