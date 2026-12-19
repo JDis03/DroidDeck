@@ -22,8 +22,8 @@ class ProtonExtrasTest {
     @get:Rule val temp = TemporaryFolder()
 
     // The update mechanics are tested unpinned; the pin (VALIDATED_OWN) has its own tests below.
-    @org.junit.Before fun unpinned() { ProtonExtras.validatedOwn = null }
-    @org.junit.After fun pinned() { ProtonExtras.validatedOwn = ProtonExtras.VALIDATED_OWN }
+    @org.junit.Before fun unpinned() { ProtonExtras.validatedOwn = null; com.droiddeck.launcher.runtime.ForeverPlusBundle.installsProton = false }
+    @org.junit.After fun pinned() { ProtonExtras.validatedOwn = ProtonExtras.VALIDATED_OWN; com.droiddeck.launcher.runtime.ForeverPlusBundle.installsProton = null }
 
     private fun tool(id: String) = ProtonExtras.tools.single { it.id == id }
 
@@ -413,6 +413,31 @@ class ProtonExtrasTest {
         assertEquals("DroidDeck-Proton-11-12.1", ProtonExtras.pinnedUpdate(listOf("DroidDeck-Proton 11-11.10"), ProtonExtras.VALIDATED_OWN))
         // a player on an unvalidated newer build gets the default next to it
         assertEquals("DroidDeck-Proton-11-12.1", ProtonExtras.pinnedUpdate(listOf("DroidDeck-Proton 11-14.8"), ProtonExtras.VALIDATED_OWN))
+    }
+
+    // Nexus: WoW Forever+ runs on ForeverPlusBundle.PROTON; a build carrying the launcher installs it next to the player's build.
+    @Test
+    fun aBuildWithTheForeverPlusLauncherInstallsItsProtonNextToThePlayers() {
+        ProtonExtras.validatedOwn = ProtonExtras.VALIDATED_OWN
+        val context = RuntimeEnvironment.getApplication()
+        val own = tool("droiddeck")
+        val root = LinuxRuntime.rootDir(context)
+        val tools = File(root, "root/.local/share/Steam/compatibilitytools.d").apply { deleteRecursively() }
+        File(root, "root/.local/share/droiddeck-compat").deleteRecursively()
+        ProtonExtras.setDeclined(context, false)
+        File(installTool(tools, "DroidDeck-Proton 11-11.10"), "compatibilitytool.vdf").writeText(vdf("DroidDeck-Proton-11-11.10"))
+        assertNull(ProtonExtras.autoUpdate(context, own))
+        com.droiddeck.launcher.runtime.ForeverPlusBundle.installsProton = true
+        assertEquals("DroidDeck-Proton-11-12.1", ProtonExtras.autoUpdate(context, own))
+        // the player turned installs off: nothing on its own
+        ProtonExtras.setDeclined(context, true)
+        assertNull(ProtonExtras.autoUpdate(context, own))
+        ProtonExtras.setDeclined(context, false)
+        File(installTool(tools, "DroidDeck-Proton 11-12.1"), "compatibilitytool.vdf").writeText(vdf("DroidDeck-Proton-11-12.1"))
+        assertNull(ProtonExtras.autoUpdate(context, own))
+        // both stay: 11-12.1 is the default, 11-11.10 the build the player's games are on
+        ProtonExtras.tidy(context)
+        assertEquals(listOf("DroidDeck-Proton 11-11.10", "DroidDeck-Proton 11-12.1"), ProtonExtras.installedAll(context, own))
     }
 
     @Test

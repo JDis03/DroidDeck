@@ -44,8 +44,25 @@ object ForeverPlusBundle {
         )
     }
 
+    /**
+     * The Proton build the launcher and WoW Forever run on (the owner's choice; Battle.net and other games keep theirs). Nexus
+     * installs it on its own when this build carries the launcher ([protonToInstall]); droiddeck-proton-run uses it when it is
+     * installed and otherwise keeps its own choice.
+     */
+    const val PROTON = "DroidDeck-Proton-11-12.1"
+
     /** The command that opens the launcher (session program and arguments). */
-    fun args(): List<String> = listOf("--prefix", APP_ID.toString(), GUEST_EXE)
+    fun args(): List<String> = listOf("--prefix", APP_ID.toString(), "--tool", PROTON, GUEST_EXE)
+
+    /** Whether Nexus installs [PROTON] on its own; null = when this build carries the launcher. Tests of the Proton updates
+     *  set false (a local build's assets carry the launcher). */
+    @Volatile internal var installsProton: Boolean? = null
+
+    fun installsProton(context: Context): Boolean = installsProton ?: bundled(context)
+
+    /** [PROTON] when this build carries the launcher and no installed build ([installed]: tags) is it, else null. */
+    internal fun protonToInstall(bundled: Boolean, installed: List<String>, versionKey: (String) -> List<Long>): String? =
+        PROTON.takeIf { bundled && installed.none { versionKey(it) == versionKey(PROTON) } }
 
     /**
      * Copies the launcher from [open] into [root]'s [GUEST_DIR] when it differs, and DXVK for Mali from the rootfs into

@@ -29,6 +29,7 @@ class ProtonPickerTest {
     private val tools get() = File(LinuxRuntime.rootDir(context), "root/.local/share/Steam/compatibilitytools.d")
 
     @Before fun clean() {
+        com.droiddeck.launcher.runtime.ForeverPlusBundle.installsProton = false
         tools.deleteRecursively()
         File(context.filesDir, "proton-latest.json").delete()
         File(context.filesDir, "proton-extras.json").delete()
@@ -38,7 +39,7 @@ class ProtonPickerTest {
         File(LinuxRuntime.rootDir(context), "root/.local/share/Steam/config").deleteRecursively()
     }
 
-    @After fun pinned() { ProtonExtras.validatedOwn = ProtonExtras.VALIDATED_OWN }
+    @After fun pinned() { ProtonExtras.validatedOwn = ProtonExtras.VALIDATED_OWN; com.droiddeck.launcher.runtime.ForeverPlusBundle.installsProton = null }
 
     private fun tool(id: String) = ProtonExtras.tools.single { it.id == id }
 

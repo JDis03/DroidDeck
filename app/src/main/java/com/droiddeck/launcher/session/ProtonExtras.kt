@@ -191,6 +191,10 @@ object ProtonExtras {
         if (installed.isNotEmpty() && installed.none { isValidated(it) }) return pinnedDefault()
         if (installed.isEmpty() || declined(context)) return null
         val removed = removedByHand(context)
+        // Nexus: WoW Forever+ runs on its own build (ForeverPlusBundle.PROTON), installed next to the player's
+        com.droiddeck.launcher.runtime.ForeverPlusBundle.protonToInstall(
+            com.droiddeck.launcher.runtime.ForeverPlusBundle.installsProton(context), installed, ::versionKey,
+        )?.takeIf { versionKey(it) !in removed }?.let { return it }
         return needed(context, tool).firstOrNull { (_, tag) -> versionKey(tag) !in removed }?.second
     }
 
@@ -546,9 +550,19 @@ object ProtonExtras {
         val default = pinnedDefault()
         // a build the player picked in the version picker stays until he removes it (it is often older and unused yet)
         val keep = setOfNotNull(all.lastOrNull(), all.filter { isValidated(it) }.lastOrNull(),
-            default?.let { d -> all.lastOrNull { versionKey(it) == versionKey(d) } }) + all.filter { picked(context, it) }
+            default?.let { d -> all.lastOrNull { versionKey(it) == versionKey(d) } }) + all.filter { picked(context, it) } +
+            // Nexus: WoW Forever+'s own build does not push out the one Battle.net and the other games run on
+            foreverPlusKeeps(all, com.droiddeck.launcher.runtime.ForeverPlusBundle.installsProton(context))
         val used = BuildUse.read(LinuxRuntime.rootDir(context))
         return all.filter { it !in keep && !used.uses(it, internalName(File(toolsDir(context), it))) }
+    }
+
+    /** Nexus: with WoW Forever+'s build ([com.droiddeck.launcher.runtime.ForeverPlusBundle.PROTON]) installed by the app, the
+     *  newest other validated build stays: Battle.net and the other games keep the build they were on. */
+    internal fun foreverPlusKeeps(all: List<String>, installsProton: Boolean): List<String> {
+        if (!installsProton) return emptyList()
+        val own = versionKey(com.droiddeck.launcher.runtime.ForeverPlusBundle.PROTON)
+        return listOfNotNull(all.lastOrNull { versionKey(it) != own && isValidated(it) })
     }
 
     private val INTERNAL_NAME = Regex("\"compat_tools\"\\s*\\{\\s*\"([^\"]+)\"")

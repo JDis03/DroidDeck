@@ -45,6 +45,7 @@ class ProtonMenuAutoTest {
     @Before fun setup() {
         // The update mechanics below are the unpinned ones; the pin has its own tests at the end.
         ProtonExtras.validatedOwn = null
+        com.droiddeck.launcher.runtime.ForeverPlusBundle.installsProton = false
         activity = Robolectric.buildActivity(Activity::class.java).setup().get()
         root = LinuxRuntime.rootDir(activity)
         for (path in listOf("usr/bin/gamescope", "usr/local/bin/droiddeck-session", "opt/android-host/proot", "opt/android-host/loader")) {
@@ -80,6 +81,7 @@ class ProtonMenuAutoTest {
 
     @After fun reset() {
         ProtonExtras.validatedOwn = ProtonExtras.VALIDATED_OWN
+        com.droiddeck.launcher.runtime.ForeverPlusBundle.installsProton = null
         menu.protonBusyId = null
         menu.protonProblem = null
         menu.protonStage = null
