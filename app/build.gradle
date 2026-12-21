@@ -402,6 +402,8 @@ android {
             }
             maxHeapSize = '2g'
             maxParallelForks = 2
+            // core/WowOnly: unit tests cover the whole app, not just a WoW-only build's two tabs.
+            systemProperty 'droiddeck.fullApp', '1'
             def jvmTemp = new File(temporaryDir, 'jvm')
             systemProperty 'java.io.tmpdir', jvmTemp.absolutePath
             doFirst { jvmTemp.mkdirs() }

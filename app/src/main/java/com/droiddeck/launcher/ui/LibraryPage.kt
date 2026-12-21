@@ -202,6 +202,20 @@ internal fun withForeverPlusTab(tabs: List<String>, entries: List<LibraryEntry>)
     return tabs.take(at) + Library.SOURCE_FOREVERPLUS + tabs.drop(at)
 }
 
+/** Nexus: a WoW-only build (core/WowOnly) lists Battle.net and WoW Forever+ alone, with no All tab and no tab manager. */
+internal object WowOnlyLibrary {
+    val on: Boolean get() = com.droiddeck.launcher.core.WowOnly.on
+    private val kept = setOf(Store.BATTLENET.id, Library.SOURCE_FOREVERPLUS)
+
+    fun entries(all: List<LibraryEntry>): List<LibraryEntry> = all.filter { it.source in kept }
+
+    fun sources(entries: List<LibraryEntry>): List<String> =
+        listOf(Store.BATTLENET.id) + listOfNotNull(Library.SOURCE_FOREVERPLUS.takeIf { entries.any { it.source == Library.SOURCE_FOREVERPLUS } })
+
+    fun source(picked: String, sources: List<String>): String =
+        picked.takeIf { it in sources } ?: Library.SOURCE_FOREVERPLUS.takeIf { it in sources } ?: sources.first()
+}
+
 internal fun alwaysLibraryTabs(signedIn: Collection<Store>, stores: Boolean, soundMode: Boolean): Set<String> =
     (if (soundMode) emptyList() else signedIn.map { it.librarySource }).toSet() +
         listOfNotNull(Library.ADDED.takeIf { stores }, Store.BATTLENET.id.takeIf { stores })
@@ -353,12 +367,13 @@ internal fun LibraryPage(s: FrontEndState, a: FrontEndActions, selected: String,
     remember { SoundtrackCollections.load(ctx) }
     val savedSnapshot = SoundtrackCollections.snapshot
     val favoritesLabel = stringResource(R.string.soundtracks_favorites)
-    val all = remember(soundMode, s.steamGames, s.soundtracks, s.soundtracksEnabled, cloudRows, owned, installedStore, savedSnapshot, favoritesLabel, preview) {
+    val all = remember(soundMode, stores, s.steamGames, s.soundtracks, s.soundtracksEnabled, cloudRows, owned, installedStore, savedSnapshot, favoritesLabel, preview) {
         if (soundMode) s.soundtracks.map { LibraryEntry("sound:${it.appId}", it.source, it.name, it, null, true) } +
             (if (s.soundtracks.isEmpty() && savedSnapshot.favorites.isEmpty() && savedSnapshot.collections.isEmpty()) emptyList() else SoundtrackCollections.games(ctx, favoritesLabel, skipEmptyFavorites = true))
                 .map { LibraryEntry("sound:${it.appId}", it.source, it.name, it, null, true) }
         else libraryEntries(s.steamGames + cloudRows + if (s.soundtracksEnabled) emptyList() else s.soundtracks.filter { it.library != Library.ADDED }, owned, installedStore)
             .let { rows -> if (preview == LibraryPreview.NOTHING_INSTALLED) rows.map { LibraryEntry(it.key, it.source, it.title, it.game, it.item, false) } else rows }
+            .let { rows -> if (WowOnlyLibrary.on && stores) WowOnlyLibrary.entries(rows) else rows }
     }
     var addingSoundtrack by remember { mutableStateOf(false) }
     LaunchedEffect(Unit) { XboxLibraryFilter.load(ctx) }
@@ -383,7 +398,8 @@ internal fun LibraryPage(s: FrontEndState, a: FrontEndActions, selected: String,
     val signInChips = if (!stores || !StoresState.accountsLoaded || preview == LibraryPreview.SAMPLE) emptySet() else storeTabs
         .filter { it.shown && StoresState.backend(it.store) != null && (preview == LibraryPreview.SIGNED_OUT || storeAccount(it.store) != StoreAccount.SIGNED_IN) }
         .map { it.store.id }.toSet()
-    val sources = librarySources(
+    val wowOnly = WowOnlyLibrary.on && stores
+    val sources = if (wowOnly) WowOnlyLibrary.sources(all) else librarySources(
         all, storeTabs.map { it.store.id },
         alwaysLibraryTabs(owned.keys, stores, soundMode) + signInChips,
         favorites, concealed,
@@ -391,7 +407,8 @@ internal fun LibraryPage(s: FrontEndState, a: FrontEndActions, selected: String,
         places = if (soundMode) DEFAULT_LIBRARY_PLACES else StoreTabsState.libraryPlaces,
         offTabs = if (soundMode) setOf(LIBRARY_HIDDEN) else StoreTabsState.libraryHidden,
     )
-    val source = LibraryView.source.takeIf { it == LIBRARY_ALL || it in sources } ?: LIBRARY_ALL
+    val source = if (wowOnly) WowOnlyLibrary.source(LibraryView.source, sources)
+        else LibraryView.source.takeIf { it == LIBRARY_ALL || it in sources } ?: LIBRARY_ALL
     val q = LibraryView.query.trim().lowercase()
     val xboxFilter = if (source == Store.XBOX.id) XboxLibraryFilter.current else XboxLibraryFilter.ALL
     LaunchedEffect(source, itchSignedIn, gameJoltSignedIn) {
@@ -560,7 +577,7 @@ internal fun LibraryPage(s: FrontEndState, a: FrontEndActions, selected: String,
                 hiddenUninstalled = hiddenUninstalled,
                 onSource = { LibraryView.source = it },
                 onCycle = { step ->
-                    val ids = listOf(LIBRARY_ALL) + sources
+                    val ids = if (wowOnly) sources else listOf(LIBRARY_ALL) + sources
                     LibraryView.source = ids[(ids.indexOf(source).coerceAtLeast(0) + step + ids.size) % ids.size]
                     cycled++
                 },
@@ -773,7 +790,8 @@ private fun LibraryGrid(
         val header: @Composable () -> Unit = {
             LibraryHeader(s, a, if (soundMode) total else visible.size + hiddenUninstalled, searchCleared, source == Store.XBOX.id, showUninstalled, onShowUninstalled, collections = Store.byId(source)?.takeIf { it == Store.ITCH || it == Store.GAMEJOLT }, soundMode = soundMode, onAddSoundtrack = onAddSoundtrack, onCollections = onCollections, source = source)
         }
-        val filters: @Composable () -> Unit = { LibraryFilters(sources, source, onSource, manage = !soundMode && !s.shortcutPicker) }
+        val filters: @Composable () -> Unit = { LibraryFilters(sources, source, onSource, manage = !soundMode && !s.shortcutPicker && !WowOnlyLibrary.on,
+            allTab = !(WowOnlyLibrary.on && !soundMode && !s.shortcutPicker)) }
         item(key = if (soundMode) "header" else "filters", span = { GridItemSpan(maxLineSpan) }) {
             Box(Modifier.onSizeChanged { chipsH = it.height }) { Rise(0) { if (soundMode) header() else filters() } }
         }
@@ -924,11 +942,11 @@ private fun LibraryHeader(
 
 @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
-private fun LibraryFilters(sources: List<String>, source: String, onSource: (String) -> Unit, manage: Boolean) {
+private fun LibraryFilters(sources: List<String>, source: String, onSource: (String) -> Unit, manage: Boolean, allTab: Boolean = true) {
     val chips = (manage && sources.isNotEmpty()) || sources.size >= 2 || sources.singleOrNull() == LIBRARY_HIDDEN
     if (!chips && !manage) return
     val pal = LocalPalette.current
-    val keys = if (chips) listOf(LIBRARY_ALL) + sources else emptyList()
+    val keys = if (!chips) emptyList() else if (allTab) listOf(LIBRARY_ALL) + sources else sources
     var focused by remember { mutableStateOf<String?>(null) }
     val highlighted = focused?.takeIf { it in keys } ?: source
     val bounds = remember { androidx.compose.runtime.mutableStateMapOf<String, androidx.compose.ui.geometry.Rect>() }

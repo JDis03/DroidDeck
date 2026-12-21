@@ -20,7 +20,7 @@ class OnboardingTest {
     }
 
     @After fun restore() {
-        Onboarding.steps = Onboarding.stepsFor(com.droiddeck.launcher.BuildConfig.WOW_ONLY)
+        Onboarding.steps = Onboarding.stepsFor(com.droiddeck.launcher.core.WowOnly.on)
     }
 
     @Test fun aWowOnlyBuildHasNoSteamStep() {

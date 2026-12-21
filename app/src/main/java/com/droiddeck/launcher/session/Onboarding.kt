@@ -19,8 +19,8 @@ object Onboarding {
 
     data class Row(val step: Step, val state: State, val label: String?, val percent: Int)
 
-    /** Nexus: a WoW-only build (BuildConfig.WOW_ONLY) needs no Steam client: Battle.net and WoW Forever+ start without it. */
-    @Volatile internal var steps: List<Step> = stepsFor(com.droiddeck.launcher.BuildConfig.WOW_ONLY)
+    /** Nexus: a WoW-only build (core/WowOnly) needs no Steam client: Battle.net and WoW Forever+ start without it. */
+    @Volatile internal var steps: List<Step> = stepsFor(com.droiddeck.launcher.core.WowOnly.on)
 
     internal fun stepsFor(wowOnly: Boolean): List<Step> = if (wowOnly) Step.entries - Step.STEAM else Step.entries
 

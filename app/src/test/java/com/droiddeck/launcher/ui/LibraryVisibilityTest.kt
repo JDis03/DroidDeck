@@ -77,6 +77,25 @@ class LibraryVisibilityTest {
         LibraryView.focusFirst = false
     }
 
+    @Test fun aWowOnlyBuildShowsTheBattleNetAndWowForeverTabsAlone() {
+        com.droiddeck.launcher.core.WowOnly.on = true
+        try {
+            show(frontState = state(listOf(
+                Library.SteamGame(440, "Installed Steam game", null, "internal"),
+                Library.SteamGame(2596113180.toInt(), "WoW Forever+", null, Library.FOREVERPLUS_LAUNCHER, source = Library.SOURCE_FOREVERPLUS),
+            )))
+            compose.onNodeWithTag("library-source-${Store.BATTLENET.id}").assertExists()
+            compose.onNodeWithTag("library-source-${Library.SOURCE_FOREVERPLUS}").assertExists()
+            compose.onNodeWithTag("library-source-$LIBRARY_ALL").assertDoesNotExist()
+            compose.onNodeWithTag("library-source-${Library.SOURCE_STEAM}").assertDoesNotExist()
+            compose.onNodeWithTag("library-source-${Store.GOG.id}").assertDoesNotExist()
+            compose.onNodeWithText("Installed Steam game").assertDoesNotExist()
+            compose.onAllNodesWithText("WoW Forever+").assertCountEquals(2)
+        } finally {
+            com.droiddeck.launcher.core.WowOnly.on = false
+        }
+    }
+
     @Test fun uninstalledGamesStayFoldedUnderTheirRowAndTheChoiceSurvivesReopeningLibrary() {
         show()
         compose.onNodeWithText("Installed Steam game").assertExists()
