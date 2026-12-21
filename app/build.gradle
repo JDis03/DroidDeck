@@ -200,6 +200,9 @@ def appUpdates = (buildSetting('DROIDDECK_APP_UPDATES', 'droiddeck.appUpdates') 
 if (!appUpdates && buildSetting('DROIDDECK_UPDATES_REPO', 'droiddeck.updatesRepo')) {
     throw new GradleException('DROIDDECK_UPDATES_REPO needs DROIDDECK_APP_UPDATES=1: in-app updates are off in this build')
 }
+// Nexus: the app shows only Battle.net and WoW Forever+ (BuildConfig.WOW_ONLY); first run fetches no Steam client.
+// On by default for the Nexus applicationId; DROIDDECK_WOW_ONLY=0 (-Pdroiddeck.wowOnly=0) brings the rest back.
+def wowOnly = (buildSetting('DROIDDECK_WOW_ONLY', 'droiddeck.wowOnly') ?: (droiddeckApplicationId == nexusApplicationId ? '1' : '0')) == '1'
 def maliUpdatesRepo = !appUpdates ? '' : (buildSetting('DROIDDECK_UPDATES_REPO', 'droiddeck.updatesRepo') ?:
     (droiddeckApplicationId.endsWith('.mali') ? 'ASEbrahim/MaliBridge' : ''))
 if (maliUpdatesRepo && !(maliUpdatesRepo ==~ /[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+/)) {
@@ -278,6 +281,7 @@ android {
         buildConfigField "String", "MALIBRIDGE_VERSION", "\"${maliBridgeVersion}\""
         buildConfigField "String", "UPDATES_REPO", "\"${maliUpdatesRepo}\""
         buildConfigField "boolean", "APP_UPDATES", "${appUpdates}"
+        buildConfigField "boolean", "WOW_ONLY", "${wowOnly}"
         buildConfigField "String", "MALI_RELEASE", "\"${maliRelease}\""
         buildConfigField "int", "PR_NUMBER", "${prNumber}"
         buildConfigField "String", "PR_TITLE", "\"${escapeJava(prTitle)}\""

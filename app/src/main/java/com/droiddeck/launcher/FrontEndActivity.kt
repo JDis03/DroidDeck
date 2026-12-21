@@ -2467,7 +2467,7 @@ class FrontEndActivity : ComponentActivity(), com.droiddeck.launcher.ui.AgentPet
     }
 
     private fun autoStartSteam() {
-        if (isFinishing || isDestroyed || SessionState.running || !inFront) return
+        if (isFinishing || isDestroyed || SessionState.running || !inFront || !com.droiddeck.launcher.session.Onboarding.needsSteam()) return
         if (busy) autoSteamPending = true else playSteam()
     }
 

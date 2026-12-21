@@ -7,13 +7,30 @@ import com.droiddeck.launcher.session.Onboarding.Step
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.After
 import org.junit.Before
 import org.junit.Test
 
 class OnboardingTest {
     private val none = Facts(runtime = false, proton = false, steam = false)
 
-    @Before fun fresh() = Onboarding.resetProgress()
+    @Before fun fresh() {
+        Onboarding.steps = Onboarding.stepsFor(wowOnly = false)
+        Onboarding.resetProgress()
+    }
+
+    @After fun restore() {
+        Onboarding.steps = Onboarding.stepsFor(com.droiddeck.launcher.BuildConfig.WOW_ONLY)
+    }
+
+    @Test fun aWowOnlyBuildHasNoSteamStep() {
+        Onboarding.steps = Onboarding.stepsFor(wowOnly = true)
+        assertFalse(Onboarding.needsSteam())
+        val rows = Onboarding.rows(mapOf(Step.RUNTIME to Progress("x", 50)), emptyMap(), Facts(runtime = false, proton = false, steam = false))
+        assertEquals(listOf(Step.RUNTIME, Step.PROTON), rows.map { it.step })
+        assertEquals(20, Onboarding.overall(rows))
+        assertFalse(Onboarding.pending(Onboarding.rows(emptyMap(), emptyMap(), Facts(steam = false))))
+    }
 
     @Test fun everythingReadyShowsNothing() {
         val rows = Onboarding.rows(emptyMap(), emptyMap(), Facts())
