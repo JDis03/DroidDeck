@@ -140,7 +140,7 @@ internal fun bottomItemWidth(barWidthDp: Float, count: Int): Float {
 /** Upstream's tab bar (NavTabs: order, hidden and More tabs the player arranged) plus MaliBridge's Library right after Games. */
 internal fun navigationKeys(s: FrontEndState): List<String> {
     val keys = NavTabs.bar(s)
-    if (!com.droiddeck.launcher.mblibrary.MbLibrary.ENABLED || s.shortcutPicker || "library" in keys) return keys
+    if (!com.droiddeck.launcher.mblibrary.MbLibrary.ENABLED || com.droiddeck.launcher.core.WowOnly.on || s.shortcutPicker || "library" in keys) return keys
     val at = keys.indexOf("games")
     return if (at < 0) keys else keys.subList(0, at + 1) + "library" + keys.subList(at + 1, keys.size)
 }

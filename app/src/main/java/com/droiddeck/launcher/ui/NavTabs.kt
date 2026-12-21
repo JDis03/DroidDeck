@@ -35,6 +35,8 @@ internal object NavTabs {
     private val OLD_ORDER = listOf("steam", "games", "soundtracks", "stores", "downloads", "desktop", "agent", "components", "android-apps", "storage", "sync", "setup", "updates")
     private val OLD_SHELVED = setOf("soundtracks", "agent", "storage", "sync")
     private const val LAYOUT_VERSION = 2
+    /** Nexus: the tabs a WoW-only build (core/WowOnly) has, in this order and always on the bar, whatever an earlier layout saved. */
+    val WOW_TABS = listOf("games", "downloads", "setup", "updates")
 
     var order by mutableStateOf(ALL)
         private set
@@ -92,7 +94,12 @@ internal object NavTabs {
         return out
     }
 
-    fun available(s: FrontEndState, key: String): Boolean = when (key) {
+    fun available(s: FrontEndState, key: String): Boolean = when {
+        com.droiddeck.launcher.core.WowOnly.on -> key in WOW_TABS
+        else -> availableInFullApp(key)
+    }
+
+    private fun availableInFullApp(key: String): Boolean = when (key) {
         "agent" -> AgentHost.available
         in MB_OFF -> false
         else -> true
@@ -110,16 +117,18 @@ internal object NavTabs {
     fun hideable(key: String) = key != "setup"
 
     fun place(s: FrontEndState, key: String): TabPlace = when {
+        com.droiddeck.launcher.core.WowOnly.on -> if (key in WOW_TABS) TabPlace.BAR else TabPlace.HIDDEN
         key in hidden -> TabPlace.HIDDEN
         key in shelved -> TabPlace.MORE
         else -> TabPlace.BAR
     }
 
-    fun listed(s: FrontEndState) = order.filter { available(s, it) }
+    fun listed(s: FrontEndState) = if (com.droiddeck.launcher.core.WowOnly.on) WOW_TABS else order.filter { available(s, it) }
 
     fun more(s: FrontEndState) = listed(s).filter { place(s, it) == TabPlace.MORE }
 
-    fun bar(s: FrontEndState): List<String> = listed(s).filter { place(s, it) == TabPlace.BAR } + MORE
+    fun bar(s: FrontEndState): List<String> =
+        listed(s).filter { place(s, it) == TabPlace.BAR } + listOfNotNull(MORE.takeUnless { com.droiddeck.launcher.core.WowOnly.on })
 
     fun setHidden(context: Context, key: String, hide: Boolean) {
         hidden = if (hide && hideable(key)) hidden + key else if (key in MB_OFF) hidden else hidden - key
