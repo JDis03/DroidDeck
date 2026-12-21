@@ -38,7 +38,7 @@ object NoSteamLaunch {
      * nothing changes (no such scope, or the setting is already off).
      */
     fun withSteamNeeded(config: GameEnvironment.Config, app: String): GameEnvironment.Config? =
-        app.takeIf { it.isNotEmpty() && GameEnvironment.validScope(it) && GameEnvironment.gameNoSteam(config, it) }
+        if (com.droiddeck.launcher.core.WowOnly.on) null else app.takeIf { it.isNotEmpty() && GameEnvironment.validScope(it) && GameEnvironment.gameNoSteam(config, it) }
             ?.let { GameEnvironment.withGameNoSteam(config, it, false) }
 
     /** [withSteamNeeded] on the stored settings; true when Start without Steam was turned off for [app]. */

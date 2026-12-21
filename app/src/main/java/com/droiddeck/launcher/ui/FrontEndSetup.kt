@@ -1030,7 +1030,7 @@ internal fun GameSettingsMenus(host: MenuHost, game: com.droiddeck.launcher.fron
     }
     var editResolution by remember(scope) { mutableStateOf(false) }
     AnchoredMenu(host.open == key, onDismiss = { if (host.open == key) host.open = null }, title = stringResource(R.string.game_settings_menu_title, game.name)) { first ->
-        MenuItem(stringResource(R.string.game_no_steam_title), checked = noSteam, enabled = ready,
+        if (!com.droiddeck.launcher.core.WowOnly.on) MenuItem(stringResource(R.string.game_no_steam_title), checked = noSteam, enabled = ready,
             detail = stringResource(R.string.game_no_steam_detail), focusRequester = first) {
             val on = !noSteam
             save { com.droiddeck.launcher.session.GameEnvironmentStore.setGameNoSteam(it, scope, on) }
@@ -1039,6 +1039,7 @@ internal fun GameSettingsMenus(host: MenuHost, game: com.droiddeck.launcher.fron
             stringResource(R.string.game_res_title), checked = false, enabled = ready,
             detail = resolutionLabel(resolution),
             trailing = { Text("›", fontSize = 16.sp, color = colors.onSurfaceVariant) },
+            focusRequester = if (com.droiddeck.launcher.core.WowOnly.on) first else null,
         ) { host.open = resKey }
         if (!launcher) {
             val chosen = com.droiddeck.launcher.core.FexPreset.all.firstOrNull { it.id == fex }

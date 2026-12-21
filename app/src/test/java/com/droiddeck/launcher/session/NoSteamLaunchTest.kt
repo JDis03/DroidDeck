@@ -118,6 +118,23 @@ class NoSteamLaunchTest {
         assertNull(NoSteamLaunch.withSteamNeeded(GameEnvironment.Config(), "413150"))
     }
 
+    // Nexus: a WoW-only build has no Steam client; a game installed through Battle.net started through Steam and failed
+    @Test fun aWowOnlyBuildStartsEveryGameWithoutSteamAndNeverSwitchesBack() {
+        val wow = Library.SteamGame((2733369025L).toInt(), "World of Warcraft", null, Library.ADDED, source = "battlenet", storeId = "wow")
+        com.droiddeck.launcher.core.WowOnly.on = true
+        try {
+            assertTrue(NoSteamLaunch.enabled(context, wow))
+            assertTrue(NoSteamLaunch.enabled(context, steamGame))
+            assertTrue(GameEnvironment.gameNoSteam(GameEnvironment.Config(), "2733369025"))
+            assertFalse(GameEnvironment.gameNoSteam(GameEnvironment.Config(), ""))
+            assertFalse(NoSteamLaunch.steamNeeded(context, "2733369025"))
+            assertTrue(NoSteamLaunch.enabled(context, wow))
+        } finally {
+            com.droiddeck.launcher.core.WowOnly.on = false
+        }
+        assertFalse(NoSteamLaunch.enabled(context, wow))
+    }
+
     // GH #50: controller as mouse and keyboard turned on for Penumbra (an added game) was on for every added game:
     // all of them run droiddeck-proton-run, and the key was the program alone
     @Test fun eachGameWithoutSteamKeepsItsOwnInputSettings() {
