@@ -1,0 +1,44 @@
+## Pending (handoff 2026-12-22)
+1. Before the next APK build on the PC that built the last one: run `tools/build_local.sh` once (the merge changed it, `runtime_inputs.py verify` fails until then).
+2. Test in game on the phone that WoW starts without Steam (578f36182, installed 2026-12-21, never checked in game).
+3. N4, trim Settings in WoW-only builds: not started; ask the user how much to hide first. Proposal: hide Smart glasses and the Steam-only rows (Steam account, Steam core choice, xalia, SteamGridDB key), in the settings search too; keep Performance, Controller and Diagnostics.
+---
+## 2026-12-22 15:41 — nexus
+**Summary**: Merged b8fa26ea6 (build_local.sh cached() fix) into nexus-pr1 and pushed the 10 Nexus commits plus the merge (077de296b) to origin/claude/project-thread-650wmk, PR #1, so the user's other agent can continue. No feature work; N4 still open and not decided.
+**Verified**: Remote head equals local HEAD 077de296b; merge clean; bash -n build_local.sh ok; test_proton_run_tool 2 and test_runtime_inputs* 35 pass; Gradle NoSteamLaunch, Onboarding, NavTabs, WowOnlyLibrary, LibraryVisibility, ForeverPlusBundle, DirectTouchHold, ProtonExtras tests BUILD SUCCESSFUL; no private files, keys or IPs found in the pushed commits. runtime_inputs verify fails until build_local.sh is rerun. No APK built or installed.
+**Completed**: none
+---
+## 2026-12-21 09:28 — nexus
+**Summary**: WoW-only Nexus: every game starts without Steam (GameEnvironment.gameNoSteam true under WowOnly, needs_steam no longer flips it, toggle hidden in game menu and session drawer). Commit 578f36182, installed on the phone.
+**Verified**: NoSteamLaunchTest 9 (new aWowOnlyBuildStartsEveryGameWithoutSteamAndNeverSwitchesBack), GameEnvironmentTest 16, SelectedGameProfileTest 8, GameEnvironmentStoreTest, GameProfileManagerTest pass; assembleDebug RC=0; runtime_inputs verified; adb install Success (lastUpdateTime 09:28:06) with no game running. Phone logs 12-20 battle-net and 12-21 proton-run sessions were already MODE_RUN; no in-game test after the fix yet.
+**Completed**: none
+---
+## 2026-12-21 09:23 — nexus
+**Summary**: Installed the WoW-only Nexus APK (N1-N3, HEAD 346c7f0c7) on the phone over Wi-Fi ADB.
+**Verified**: adb install -r Success; dumpsys lastUpdateTime 2026-12-21 09:23:22; checked no wow/wine process was running before install. Look on the phone not yet checked.
+**Completed**: none
+---
+## 2026-12-21 09:08 — nexus
+**Summary**: N3 done: WoW-only side rail = Library, Downloads, Settings, Updates (NavTabs.WOW_TABS fixed order, no More, no MaliBridge library tab); opens on Library. N1-N3 committed on nexus-pr1; not yet on the phone (ADB offline).
+**Verified**: NavTabsTest 20 (incl. new aWowOnlyBuildHasLibraryDownloadsSettingsAndUpdatesAlone), MbLibraryRailTest 3, NavigationSelectionTest 4, UpdatesRailIconTest 2 all pass; assembleDebug RC=0; runtime_inputs apk verified; APK carries ForeverPlus exe sha 5d220acb. adb install not done: device 127.0.0.1:15555 not found.
+**Completed**: none
+---
+## 2026-12-21 09:05 — nexus
+**Summary**: N2 done: WoW-only Library (WowOnlyLibrary in LibraryPage.kt) shows Battle.net + WoW Forever+ entries/tabs only, no All tab or manager; core/WowOnly switch with droiddeck.fullApp for tests.
+**Verified**: Unit tests pass: WowOnlyLibraryTest 4, LibraryVisibilityTest 12 (incl. new Compose test aWowOnlyBuildShowsTheBattleNetAndWowForeverTabsAlone), LibraryEntriesTest 20, GamesClientTagTest 4, OnboardingTest 9; assembleDebug RC=0. Not installed on the phone yet.
+**Completed**: none
+---
+## 2026-12-21 09:02 — nexus
+**Summary**: N1 done: WoW-only build flag BuildConfig.WOW_ONLY; first run skips Steam client step/prefetch and no longer auto-starts Steam. Commit on nexus-pr1.
+**Verified**: OnboardingTest + ProtonMenu*Test pass (31 tests incl. new aWowOnlyBuildHasNoSteamStep); assembleDebug RC=0; runtime_inputs apk verified; generated BuildConfig WOW_ONLY=true. Not installed on the phone and not tested on a fresh install.
+**Completed**: none
+---
+## 2026-12-21 08:55 — nexus
+**Summary**: User dropped the 'launcher APK only for owner devices' rule; recorded decision. Pointed the user to the existing test APK to share.
+**Verified**: sha256sum and size of app/build/outputs/apk/debug/app-debug.apk (3eb09c67…, 252M); unzip -l shows the ForeverPlus exe asset and no personal files. No new build.
+**Completed**: none
+---
+## 2026-12-21 08:53 — nexus
+**Summary**: Read-only check of whether the Nexus test APK can be shared with a tester; no code changes. The APK carries the private ForeverPlus launcher, so the user must decide.
+**Verified**: git status/log on nexus-pr1 (5 local commits unpushed, clean besides untracked images/); unzip -l of app-debug.apk (Dec 19 18:09, 264 MB) shows assets/foreverplus/ForeverPlus-Mali.exe and no WTF/log/account/cache files.
+**Completed**: none
