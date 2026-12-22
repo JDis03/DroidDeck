@@ -1,3 +1,8 @@
+## 2026-12-22 17:42 — nexus
+**Summary**: Fixed the launcher's install question being hidden on a fresh phone: owned dialogs stay on screen without Steam. Installed on the second phone.
+**Verified**: test_nonsteam_focus 20 pass (5 new); the real launcher dialog under Wine/Xvfb is tagged and not hidden; on the Xiaomi 15T Pro the question stays on screen, full size, after tapping INSTALL. Client download and WoW itself not verified there.
+**Completed**: none
+---
 ## 2026-12-22 17:34 — nexus
 **Summary**: Installed Nexus with launcher F12 on a second phone (Xiaomi 15T Pro, Mali-G925) from scratch; found that first run waits for a manual runtime install.
 **Verified**: adb install Success; runtime ubuntu-r1-rc4 and DroidDeck-Proton 11-12.1 installed on the phone; session READY without Steam (mode run) with the Forever Plus launcher on screen, realm online. WoW client not installed yet and the game not tested there.
