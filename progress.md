@@ -1,3 +1,8 @@
+## 2026-12-22 16:59 — nexus
+**Summary**: Reviewed the launcher's F12 change (PLAY button and launch bar) and built a Nexus test APK with it; nothing merged or installed.
+**Verified**: ARM64 and x64 builds with -Werror and 91/91 launcher tests pass; Wine x64 run in Spanish: slide-off starts nothing, a tap starts the game once, a second tap while loading does nothing, the launcher closes when the game exits. APK carries the new launcher and has the same signing key. Not seen on the phone; ARM64 exe not run.
+**Completed**: none
+---
 ## 2026-12-22 16:43 — nexus
 **Summary**: Reviewed PR #2 (do not merge as is) and added tools/nexus.sh so the user can build, install, roll back and pull logs alone; corrected the wrong build_local.sh advice.
 **Verified**: PR #2 in a temporary worktree: compile and 44 selected tests pass. nexus.sh: real compilar, estado, registros and versiones on the PC/phone; install, rollback, rejected install, no phone and open-game refusal only against a fake adb. New APK has the same file set and signing key as the installed one. NOT done: real install with the script, actualizar, captura. WoW Forever+ ran twice on 2026-12-22 per the phone's logs (mode run, Wow-ARM64.exe); a Battle.net tile without Steam is still untested.
