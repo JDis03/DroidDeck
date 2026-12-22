@@ -1,3 +1,8 @@
+## 2026-12-22 17:34 — nexus
+**Summary**: Installed Nexus with launcher F12 on a second phone (Xiaomi 15T Pro, Mali-G925) from scratch; found that first run waits for a manual runtime install.
+**Verified**: adb install Success; runtime ubuntu-r1-rc4 and DroidDeck-Proton 11-12.1 installed on the phone; session READY without Steam (mode run) with the Forever Plus launcher on screen, realm online. WoW client not installed yet and the game not tested there.
+**Completed**: none
+---
 ## 2026-12-22 17:14 — nexus
 **Summary**: Launcher F12 approved by the user and merged; it is now the default launcher of local Nexus builds. Next APK is ready to install with tools/nexus.sh volver 1.
 **Verified**: Launcher ./init.sh OK (ARM64 and x64 with -Werror, 91/91); Wine render of the button labels shows SINCRONIZANDO fitting; user approved the F12 look on the phone (before the label fix). New Nexus APK built with nexus.sh carries exe sha 4699a6a0 and has the same signing key; not installed.
