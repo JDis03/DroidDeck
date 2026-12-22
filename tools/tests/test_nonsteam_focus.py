@@ -69,6 +69,35 @@ class NonSteamFocusTest(unittest.TestCase):
         self.assertEqual([0x2400020], tag)
 
 
+class OwnedDialogTest(unittest.TestCase):
+    """The Forever Plus launcher's install question (317x154 over 1280x720) was hidden and could not be answered."""
+
+    def setUp(self):
+        self.m = load()
+        self.main = win(0x2400001, 1280, 720, comm='ForeverPlus-Mal', cls='steam_app_0', tag=self.m.OUR_ID)
+        self.dialog = dict(win(0x2400004, 317, 154, comm='ForeverPlus-Mal', cls='steam_app_0'), owner=0x2400001)
+
+    def test_a_dialog_the_game_owns_is_tagged_and_not_hidden(self):
+        self.assertEqual(([0x2400004], [], [], []), self.m.plan([self.dialog, self.main], set()))
+
+    def test_a_dialog_that_was_hidden_comes_back(self):
+        self.assertEqual(([0x2400004], [], [], [0x2400004]), self.m.plan([self.dialog, self.main], {0x2400004}))
+
+    def test_a_dialog_of_the_dialog_counts_too(self):
+        second = dict(self.dialog, id=0x2400009, owner=0x2400004)
+        self.assertEqual({0x2400004, 0x2400009}, set(self.m.choose([second, self.dialog, self.main])[0]))
+
+    def test_a_small_window_with_another_owner_or_none_stays_hidden(self):
+        for owner in (0, 0x1c00001):
+            small = dict(self.dialog, owner=owner)
+            self.assertEqual(([], [], [0x2400004], []), self.m.plan([small, self.main], set()))
+
+    def test_owned_tool_windows_tiny_windows_and_consoles_stay_hidden(self):
+        console = dict(self.dialog, comm='conhost.exe', cls='ConsoleWindowClass')
+        for other in (dict(self.dialog, exstyle=0x80), dict(self.dialog, exstyle=0x08000000), dict(self.dialog, w=40, h=20), console):
+            self.assertEqual(([], [], [0x2400004], []), self.m.plan([other, self.main], set()))
+
+
 def focus_after(m, steps):
     """gamescope 3.16.29 in non-Steam mode (steamcompmgr.cpp 5798/6029, 4122-4172, 4557): a mapped window gets its own
     window id as app id (again at every map), STEAM_GAME changes it, opacity 0 takes it out of the candidates; the

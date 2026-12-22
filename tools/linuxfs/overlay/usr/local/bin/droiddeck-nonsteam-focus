@@ -10,7 +10,8 @@ gamescope reads STEAM_GAME on a window when it changes, after the window is mapp
 an app id before every one without. So when NO window on a display has a Steam app id, this tags the game's
 windows (never a Wine console, never the Wine desktop while a game window exists) with a fixed id of its own.
 Every other window is then hidden with opacity 0 (not a focus candidate), since gamescope gives each window an app
-id of its own and the newest mapped one wins. With any other id on any window (Steam's, or a client's) it does nothing, and it removes only its own tag.
+id of its own and the newest mapped one wins. A dialog the game's window owns (WM_TRANSIENT_FOR: a question or an error
+box) is tagged with it whatever its size: gamescope follows it, and hidden it would block the game unseen. With any other id on any window (Steam's, or a client's) it does nothing, and it removes only its own tag.
 """
 import ctypes
 import os
@@ -23,6 +24,8 @@ MIN_SHARE = 4  # a window under 1/MIN_SHARE of the largest candidate's area is n
 CONSOLE_COMMS = ("conhost", "wineconsole")
 CONSOLE_CLASSES = ("consolewindowclass",)
 DESKTOP_COMMS = ("explorer",)
+MIN_DIALOG = (100, 50)
+NOT_A_DIALOG = 0x00000020 | 0x00000080 | 0x08000000  # WS_EX_TRANSPARENT, WS_EX_TOOLWINDOW, WS_EX_NOACTIVATE
 
 
 def is_console(window):
@@ -37,6 +40,17 @@ def is_desktop(window):
     return comm.startswith(DESKTOP_COMMS) or cls.startswith(DESKTOP_COMMS)
 
 
+def owned_dialogs(windows, owners):
+    """The ids of the dialogs that the windows in `owners` own, and of the dialogs those own in turn."""
+    found = set()
+    while True:
+        more = {w["id"] for w in windows if w.get("owner") in owners | found and w["id"] not in owners | found
+                and w["w"] >= MIN_DIALOG[0] and w["h"] >= MIN_DIALOG[1] and not w.get("exstyle", 0) & NOT_A_DIALOG}
+        if not more:
+            return found
+        found |= more
+
+
 def choose(windows):
     """(ids to tag, ids to untag) for one display's top-level windows."""
     if any(w["tag"] and w["tag"] != OUR_ID for w in windows):
@@ -47,6 +61,7 @@ def choose(windows):
     pool = next((tier for tier in tiers if tier), [])
     largest = max((w["w"] * w["h"] for w in pool), default=0)
     want = {w["id"] for w in pool if w["w"] * w["h"] * MIN_SHARE >= largest}
+    want |= owned_dialogs(real, want)
     tag = [w["id"] for w in windows if w["id"] in want and w["tag"] != OUR_ID]
     untag = [w["id"] for w in windows if w["id"] not in want and w["tag"] == OUR_ID]
     return tag, untag
@@ -98,6 +113,7 @@ class Server:
         x.XInternAtom.restype, x.XInternAtom.argtypes = ul, [v, ctypes.c_char_p, i]
         x.XQueryTree.argtypes = [v, ul, ctypes.POINTER(ul), ctypes.POINTER(ul), ctypes.POINTER(ctypes.POINTER(ul)), ctypes.POINTER(ctypes.c_uint)]
         x.XGetWindowAttributes.argtypes = [v, ul, ctypes.POINTER(XWindowAttributes)]
+        x.XGetTransientForHint.argtypes = [v, ul, ctypes.POINTER(ul)]
         x.XGetClassHint.argtypes = [v, ul, ctypes.POINTER(XClassHint)]
         x.XGetWindowProperty.argtypes = [v, ul, ul, ctypes.c_long, ctypes.c_long, i, ul] + [ctypes.c_void_p] * 5
         x.XChangeProperty.argtypes = [v, ul, ul, ul, i, i, ctypes.c_void_p, i]
@@ -114,6 +130,7 @@ class Server:
         self.game = x.XInternAtom(self.display, b"STEAM_GAME", 0)
         self.pid = x.XInternAtom(self.display, b"_NET_WM_PID", 0)
         self.opacity = x.XInternAtom(self.display, b"_NET_WM_WINDOW_OPACITY", 0)
+        self.exstyle = x.XInternAtom(self.display, b"_WINE_HWND_EXSTYLE", 0)
 
     def cardinal(self, window, atom):
         kind, width, count, after = ctypes.c_ulong(), ctypes.c_int(), ctypes.c_ulong(), ctypes.c_ulong()
@@ -146,6 +163,9 @@ class Server:
                 for part in (hint.res_name, hint.res_class):
                     if part:
                         self.x.XFree(part)
+            owner = ctypes.c_ulong()
+            if not self.x.XGetTransientForHint(self.display, wid, ctypes.byref(owner)):
+                owner.value = 0
             pid = self.cardinal(wid, self.pid)
             try:
                 with open("/proc/%d/comm" % pid) as source:
@@ -153,7 +173,8 @@ class Server:
             except OSError:
                 comm = ""
             found.append(dict(id=wid, w=attrs.width, h=attrs.height, comm=comm, cls=cls, tag=self.cardinal(wid, self.game),
-                              viewable=attrs.map_state == 2, override=bool(attrs.override_redirect)))
+                              viewable=attrs.map_state == 2, override=bool(attrs.override_redirect),
+                              owner=owner.value, exstyle=self.cardinal(wid, self.exstyle)))
         return found
 
     def tag(self, window, on):
