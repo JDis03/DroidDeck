@@ -283,6 +283,9 @@ else
         save_step gpuload "${gpuload_key}" "${gpuload_out}"
     fi
 
+    # Called as $(cached ...): bash turns set -e off inside a command substitution (bash 3.2 on macOS has no inherit_errexit),
+    # so every step checks its own status. A failed download or checksum removes the partial file, moves nothing into the
+    # cache and returns 1; the caller's assignment then fails and set -e stops the build.
     cached() {
         local sha=$1 name=$2 out
         shift 2
@@ -292,9 +295,17 @@ else
             return 0
         fi
         rm -f "${out}.part"
-        out="${out}.part" "$@" >&2
-        printf '%s  %s\n' "${sha}" "${out}.part" | shasum -a 256 -c - >&2
-        mv "${out}.part" "${out}"
+        if ! out="${out}.part" "$@" >&2; then
+            echo "download of ${name} failed" >&2
+            rm -f "${out}.part"
+            return 1
+        fi
+        if ! printf '%s  %s\n' "${sha}" "${out}.part" | shasum -a 256 -c - >&2; then
+            echo "${name} does not match its pinned sha256 ${sha}; not used" >&2
+            rm -f "${out}.part"
+            return 1
+        fi
+        mv "${out}.part" "${out}" || { rm -f "${out}.part"; return 1; }
         echo "${out}"
     }
 
