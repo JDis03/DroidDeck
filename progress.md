@@ -1,5 +1,5 @@
 ## Pending (handoff 2026-12-22)
-1. Before the next APK build on the PC that built the last one: run `tools/build_local.sh` once (the merge changed it, `runtime_inputs.py verify` fails until then).
+1. Do NOT run `tools/build_local.sh` yet: it deletes the prepared `assets/linuxfs` and then stops, because the published gamescope-3.16.29-p19 asset (sha256 e733...) does not match the pin in `tools/gamescope/release.env` (835c...). Decide the pin first. Until then build with `tools/nexus.sh`, which reuses the prepared runtime (only `build_local.sh` itself changed since it was prepared).
 2. Test in game on the phone that WoW starts without Steam (578f36182, installed 2026-12-21, never checked in game).
 3. N4, trim Settings in WoW-only builds: not started; ask the user how much to hide first. Proposal: hide Smart glasses and the Steam-only rows (Steam account, Steam core choice, xalia, SteamGridDB key), in the settings search too; keep Performance, Controller and Diagnostics.
 ---
