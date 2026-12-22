@@ -1,6 +1,11 @@
+## 2026-12-22 16:43 — nexus
+**Summary**: Reviewed PR #2 (do not merge as is) and added tools/nexus.sh so the user can build, install, roll back and pull logs alone; corrected the wrong build_local.sh advice.
+**Verified**: PR #2 in a temporary worktree: compile and 44 selected tests pass. nexus.sh: real compilar, estado, registros and versiones on the PC/phone; install, rollback, rejected install, no phone and open-game refusal only against a fake adb. New APK has the same file set and signing key as the installed one. NOT done: real install with the script, actualizar, captura. WoW Forever+ ran twice on 2026-12-22 per the phone's logs (mode run, Wow-ARM64.exe); a Battle.net tile without Steam is still untested.
+**Completed**: none
+---
 ## Pending (handoff 2026-12-22)
 1. Do NOT run `tools/build_local.sh` yet: it deletes the prepared `assets/linuxfs` and then stops, because the published gamescope-3.16.29-p19 asset (sha256 e733...) does not match the pin in `tools/gamescope/release.env` (835c...). Decide the pin first. Until then build with `tools/nexus.sh`, which reuses the prepared runtime (only `build_local.sh` itself changed since it was prepared).
-2. Test in game on the phone that WoW starts without Steam (578f36182, installed 2026-12-21, never checked in game).
+2. Test on the phone that a game installed through Battle.net starts without Steam (578f36182). WoW Forever+ from its own tab already ran on 2026-12-22 (mode run).
 3. N4, trim Settings in WoW-only builds: not started; ask the user how much to hide first. Proposal: hide Smart glasses and the Steam-only rows (Steam account, Steam core choice, xalia, SteamGridDB key), in the settings search too; keep Performance, Controller and Diagnostics.
 ---
 ## 2026-12-22 15:41 — nexus
