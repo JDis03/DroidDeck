@@ -1,3 +1,8 @@
+## 2026-12-22 17:14 — nexus
+**Summary**: Launcher F12 approved by the user and merged; it is now the default launcher of local Nexus builds. Next APK is ready to install with tools/nexus.sh volver 1.
+**Verified**: Launcher ./init.sh OK (ARM64 and x64 with -Werror, 91/91); Wine render of the button labels shows SINCRONIZANDO fitting; user approved the F12 look on the phone (before the label fix). New Nexus APK built with nexus.sh carries exe sha 4699a6a0 and has the same signing key; not installed.
+**Completed**: none
+---
 ## 2026-12-22 16:59 — nexus
 **Summary**: Reviewed the launcher's F12 change (PLAY button and launch bar) and built a Nexus test APK with it; nothing merged or installed.
 **Verified**: ARM64 and x64 builds with -Werror and 91/91 launcher tests pass; Wine x64 run in Spanish: slide-off starts nothing, a tap starts the game once, a second tap while loading does nothing, the launcher closes when the game exits. APK carries the new launcher and has the same signing key. Not seen on the phone; ARM64 exe not run.
