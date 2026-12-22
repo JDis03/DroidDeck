@@ -1,3 +1,8 @@
+## 2026-12-22 17:46 — nexus
+**Summary**: Launcher F13 (install question inside the launcher, not a giant window) bundled and installed on the second phone.
+**Verified**: ./init.sh OK (ARM64+x64 -Werror, 91/91); Wine x64 in Spanish: question, Back, clicks around it ignored, Install here starts the download; on the Xiaomi 15T Pro the panel shows at the right size after tapping INSTALL. Download and WoW not verified on that phone.
+**Completed**: none
+---
 ## 2026-12-22 17:42 — nexus
 **Summary**: Fixed the launcher's install question being hidden on a fresh phone: owned dialogs stay on screen without Steam. Installed on the second phone.
 **Verified**: test_nonsteam_focus 20 pass (5 new); the real launcher dialog under Wine/Xvfb is tagged and not hidden; on the Xiaomi 15T Pro the question stays on screen, full size, after tapping INSTALL. Client download and WoW itself not verified there.
