@@ -1,3 +1,8 @@
+## 2026-12-22 18:05 — nexus
+**Summary**: Reviewed the first WoW session on the second phone: install, login and world work; clean exit; frame pacing in the world is uneven.
+**Verified**: Read the pulled logs of session 2026-12-22-03: client installed, key patch active, Child exited (0), no crash; one character folder in WTF; fps lines from vkbridge-server.log. No code changed.
+**Completed**: none
+---
 ## 2026-12-22 17:46 — nexus
 **Summary**: Launcher F13 (install question inside the launcher, not a giant window) bundled and installed on the second phone.
 **Verified**: ./init.sh OK (ARM64+x64 -Werror, 91/91); Wine x64 in Spanish: question, Back, clicks around it ignored, Install here starts the download; on the Xiaomi 15T Pro the panel shows at the right size after tapping INSTALL. Download and WoW not verified on that phone.
