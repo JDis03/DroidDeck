@@ -1,3 +1,8 @@
+## 2026-12-22 22:42 — nexus
+**Summary**: The Battle.net Stop fix works on the main phone: WoW closed by itself and ForeverTouch's settings were saved. MaliBridge issue draft completed, not posted.
+**Verified**: Session 2026-12-22-11-battle-net: game_close closed in 25199 ms (no-window in 160 ms before), taskkill ended with 0; ForeverTouch.lua written 22:38:35, between Stop (22:38:21) and close (22:38:46), with new positions. Not checked: the button position on reopening WoW.
+**Completed**: none
+---
 ## 2026-12-22 22:26 — nexus
 **Summary**: Installed the APK with the Battle.net Stop fix on the main phone through the tunnel; waiting for the user's test.
 **Verified**: adb install Success, lastUpdateTime 22:26:03, app IDLE; SessionFiles.stage read: scripts are copied at session start. The Stop itself is not tested on the phone yet.
