@@ -1,3 +1,8 @@
+## 2026-12-23 07:19 — nexus
+**Summary**: Reviewed Nexus PRs #4 and #5 and ForeverTouch PRs #13, #14, #15. Nothing merged or changed.
+**Verified**: In a scratch worktree with #4+#5 merged: ForeverTouchUpdaterTest 10, WowAddonsTest 31, WowAddonsArchiveTest 4 pass under Gradle, plus the real 25-file zip through the updater; test_nexus_phone 27 pass; nexus.sh estado with the real adb 37.0.1 and phone: connected, disconnected without a saved tunnel, reconnected through the saved tunnel, closed port. ForeverTouch init.sh passes with the three merged (342 Lua). Not tested: wifi route with a real phone, the updater on a phone, the addon in game.
+**Completed**: none
+---
 ## 2026-12-23 06:21 — nexus
 **Summary**: Closed PR #3 of JDis03/DroidDeck (its fixed change is 7abb92152 on nexus-pr1). The MaliBridge issue stays on hold by the user's choice.
 **Verified**: gh pr list shows #3 CLOSED, #1 and #2 OPEN. No code changed.
