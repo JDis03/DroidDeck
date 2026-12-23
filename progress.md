@@ -1,3 +1,8 @@
+## 2026-12-23 07:32 — nexus
+**Summary**: PRs #5 and #4 brought into nexus-pr1, launcher F14 bundled, APK installed on the main phone, ForeverTouch test copy (PRs #13+#14) deployed there.
+**Verified**: APK 20261223-0729 installed (Success) and holds the F14 exe (sha256 match); nexus.sh found the phone through the saved tunnel by itself; the phone's Core.lua and Locale.lua match PR #14's. Not tested in game.
+**Completed**: none
+---
 ## 2026-12-23 07:19 — nexus
 **Summary**: Reviewed Nexus PRs #4 and #5 and ForeverTouch PRs #13, #14, #15. Nothing merged or changed.
 **Verified**: In a scratch worktree with #4+#5 merged: ForeverTouchUpdaterTest 10, WowAddonsTest 31, WowAddonsArchiveTest 4 pass under Gradle, plus the real 25-file zip through the updater; test_nexus_phone 27 pass; nexus.sh estado with the real adb 37.0.1 and phone: connected, disconnected without a saved tunnel, reconnected through the saved tunnel, closed port. ForeverTouch init.sh passes with the three merged (342 Lua). Not tested: wifi route with a real phone, the updater on a phone, the addon in game.
