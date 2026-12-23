@@ -1,3 +1,8 @@
+## 2026-12-23 09:11 — nexus
+**Summary**: Todo 1718: WoW from Battle.net now gets DXVK for Mali through the launch component table (commit 9fc8c3470, pushed, installed on the main phone). Todo 1718 stays open: next, start WoW from Battle.net and check Wow-arm64_dxgi.log says v3.1.1-mali-arm64x.
+**Verified**: DxvkPinTest (4 new tests) and Components/HeapClamp/FEX/ProtonExtras/BattleNet unit tests pass; test_battlenet 150, test_game_environment 285, components_launch_line, store_launch, proton_pin, log_audit pass; APK built and adb install Success; state shows apkCommit 9fc8c3470. NOT verified in game: phone was locked and no session started.
+**Completed**: none
+---
 ## 2026-12-23 07:32 — nexus
 **Summary**: PRs #5 and #4 brought into nexus-pr1, launcher F14 bundled, APK installed on the main phone, ForeverTouch test copy (PRs #13+#14) deployed there.
 **Verified**: APK 20261223-0729 installed (Success) and holds the F14 exe (sha256 match); nexus.sh found the phone through the saved tunnel by itself; the phone's Core.lua and Locale.lua match PR #14's. Not tested in game.
