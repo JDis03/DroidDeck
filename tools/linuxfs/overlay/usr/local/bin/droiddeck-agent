@@ -1368,8 +1368,130 @@ def ping_windows(pairs, seconds, clock=time.monotonic):
     return False
 
 
+# Wine's virtual desktop (Battle.net runs in explorer.exe /desktop=droiddeck,WxH): the only X window is explorer.exe's
+# desktop, and the programs in it have no X window of their own, so WM_DELETE_WINDOW cannot reach them (Nexus, a
+# MT6899 phone: the Stop found no window and WoW was killed after 0.2 s, its addon settings lost). There WoW is asked
+# through Wine's own taskkill without /F, which posts WM_CLOSE to each of the process's windows (Wine's
+# programs/taskkill/taskkill.c, send_close_messages), as Alt+F4 does. Only WoW: other programs keep the stop as before.
+DESKTOP_CLOSE_PROGRAMS = re.compile(r"wow[\w.-]*\.exe", re.I)
+DESKTOP_COMM = "explorer.exe"
+
+
+def proc_environ(pid, proc=Path("/proc")):
+    try:
+        raw = (proc / str(pid) / "environ").read_bytes()
+    except OSError:
+        return None
+    env = {}
+    for item in raw.split(b"\0"):
+        key, sep, value = item.partition(b"=")
+        if sep and key:
+            env[key.decode("utf-8", "replace")] = value.decode("utf-8", "replace")
+    return env
+
+
+def wine_program(pid, proc=Path("/proc")):
+    """The Windows program a Wine process runs: the file name of its argv[0] (a Windows or Unix path), '' if none."""
+    try:
+        argv0 = (proc / str(pid) / "cmdline").read_bytes().split(b"\0")[0].decode("utf-8", "replace")
+    except OSError:
+        return ""
+    return re.split(r"[\\/]", argv0)[-1]
+
+
+def shown_desktop(wins, proc=Path("/proc")):
+    """The pid of explorer.exe when it shows a Wine virtual desktop (a viewable window of its own), else None."""
+    for w in wins:
+        if w.get("map") == "viewable" and not w.get("inputOnly") and w.get("pid") and \
+                proc_comm(w["pid"], proc).lower() == DESKTOP_COMM:
+            return w["pid"]
+    return None
+
+
+def desktop_programs(desktop, proc=Path("/proc")):
+    """[(pid, program)] of the programs to close in the Wine prefix [desktop] (explorer.exe's pid) runs."""
+    prefix = (proc_environ(desktop, proc) or {}).get("WINEPREFIX")
+    found = []
+    try:
+        entries = [e for e in os.listdir(proc) if e.isdigit()]
+    except OSError:
+        return found
+    for entry in sorted(entries, key=int):
+        pid = int(entry)
+        if pid == desktop or proc_state(pid, proc) in (None, "Z"):
+            continue
+        program = wine_program(pid, proc)
+        if not DESKTOP_CLOSE_PROGRAMS.fullmatch(program):
+            program = proc_comm(pid, proc)  # comm: at most 15 characters, enough for Wow-ARM64.exe
+            if not DESKTOP_CLOSE_PROGRAMS.fullmatch(program):
+                continue
+        if prefix is not None and (proc_environ(pid, proc) or {}).get("WINEPREFIX") != prefix:
+            continue
+        found.append((pid, program))
+    return found
+
+
+def wine_loader(pid, env, proc=Path("/proc")):
+    """The wine loader of the Wine that runs [pid], so taskkill talks to the same wineserver: Proton's WINELOADER, the
+    wine next to its WINESERVER or to the process's own binary, its tool's files/bin, then PATH. None if none found."""
+    def runnable(path):
+        return path if path and os.path.isfile(path) and os.access(path, os.X_OK) else None
+
+    folders = []
+    if runnable(env.get("WINELOADER")):
+        return env["WINELOADER"]
+    if env.get("WINESERVER"):
+        folders.append(os.path.dirname(env["WINESERVER"]))
+    try:
+        exe = os.readlink(str(proc / str(pid) / "exe"))
+        if os.path.basename(exe).startswith("wine"):
+            folders.append(os.path.dirname(exe))
+    except OSError:
+        pass
+    for tool in (env.get("STEAM_COMPAT_TOOL_PATHS") or "").split(":"):
+        if tool:
+            folders += [os.path.join(tool, "files", "bin-arm64"), os.path.join(tool, "files", "bin")]
+    folders += [f for f in (env.get("PATH") or "").split(":") if f]
+    for folder in folders:
+        for name in ("wine", "wine64"):
+            found = runnable(os.path.join(folder, name))
+            if found:
+                return found
+    return None
+
+
+def ask_desktop_close(programs, proc=Path("/proc"), popen=subprocess.Popen):
+    """Starts Wine's taskkill (no /F: WM_CLOSE, as Alt+F4) for [programs] in their own prefix and wineserver, with
+    the first one's environment. Does not wait for it (the app's answer time is short); its lines and its exit
+    status go to the session log. True when it started."""
+    pid = programs[0][0]
+    env = proc_environ(pid, proc) or {}
+    loader = wine_loader(pid, env, proc)
+    if not env or not loader:
+        log("game close: no wine loader or environment for %s in Wine's desktop" % programs[0][1])
+        return False
+    env["WINEDEBUG"] = "-all"
+    argv = [loader, "taskkill.exe"]
+    for name in sorted({program for _, program in programs}):
+        argv += ["/IM", name]
+    try:
+        child = popen(argv, env=env, stdin=subprocess.DEVNULL, start_new_session=True)
+    except OSError as e:
+        log("game close: taskkill did not start: %s" % e)
+        return False
+    def reap():
+        try:
+            log("game close: taskkill ended with %s" % child.wait())
+        except Exception as e:  # only a note for the log
+            log("game close: taskkill: %s" % e)
+
+    threading.Thread(target=reap, name="taskkill-reaper", daemon=True).start()
+    log("game close: asked %s in Wine's desktop through %s taskkill" % (", ".join(sorted({p for _, p in programs})), loader))
+    return True
+
+
 def close_game(app_id=None, wait=None, ping=CLOSE_PING_S, proc=Path("/proc"), shown=None, connect=None,
-               list_windows=None, clock=time.monotonic, sleep=time.sleep, detach=False):
+               list_windows=None, clock=time.monotonic, sleep=time.sleep, detach=False, popen=subprocess.Popen):
     """Asks the running game to close the way the window manager's close button does (WM_DELETE_WINDOW: Wine
     posts WM_SYSCOMMAND SC_CLOSE, the game gets WM_CLOSE, as with Alt+F4) and waits up to [wait] s for its
     processes to exit, so a game that saves settings or progress on its own exit gets to (Overwatch 2 keeps
@@ -1379,6 +1501,9 @@ def close_game(app_id=None, wait=None, ping=CLOSE_PING_S, proc=Path("/proc"), sh
     While it closes, its windows are pinged again every CLOSE_REPING_S; when none answered for CLOSE_HANG_S
     it has stopped pumping (hung while closing) and the wait ends. With [detach] it answers right after the
     close request ("asked", with the pids and windows) and the app follows it with close-status requests.
+
+    In Wine's virtual desktop (no game window of its own, explorer.exe's desktop shown) WoW is asked through Wine's
+    taskkill instead (ask_desktop_close); it has no window to ping, so only its processes and [wait] end the wait.
 
     result: closed (its processes exited), timeout, hung, no-window (no game window shown), no-close (its
     windows take no WM_DELETE_WINDOW), off (wait 0), asked (detach)."""
@@ -1395,7 +1520,7 @@ def close_game(app_id=None, wait=None, ping=CLOSE_PING_S, proc=Path("/proc"), sh
 
     if wait <= 0:
         return done("off")
-    servers, targets = [], []
+    servers, targets, desktop = [], [], None
     try:
         for d in (displays() if shown is None else shown):
             try:
@@ -1404,12 +1529,28 @@ def close_game(app_id=None, wait=None, ping=CLOSE_PING_S, proc=Path("/proc"), sh
                 continue
             servers.append(x)
             try:
-                found = close_candidates(list_windows(x), app_id, proc)
+                wins = list_windows(x)
+                found = close_candidates(wins, app_id, proc)
             except OSError:
                 continue
             targets += [(x, w) for w in found]
+            if desktop is None and app_id is None:
+                desktop = shown_desktop(wins, proc)
         if not targets:
-            return done("no-window")
+            programs = desktop_programs(desktop, proc) if desktop is not None else []
+            if not programs:
+                return done("no-window")
+            pids = [pid for pid, _ in programs]
+            out["pids"] = pids
+            if any(proc_state(pid, proc) == "T" for pid in pids):
+                return done("hung")
+            if not ask_desktop_close(programs, proc, popen):
+                return done("no-close")
+            out["asked"] = len(programs)
+            out["desktop"] = True
+            if detach:
+                return done("asked")
+            return wait_for_close(done, pids, [], servers, app_id, proc, wait, started, list_windows, clock, sleep)
         pids = sorted({w["pid"] for _, w in targets if w.get("pid")})
         out["pids"] = pids
         out["windows"] = [w["window"] for _, w in targets]
@@ -1437,41 +1578,47 @@ def close_game(app_id=None, wait=None, ping=CLOSE_PING_S, proc=Path("/proc"), sh
             return done("no-close")
         if detach:
             return done("asked")
-        deadline = started + wait
-        last_pump = next_ping = clock()
-        next_ping += CLOSE_REPING_S
-
-        def running():
-            if pids:
-                return any(proc_state(pid, proc) not in (None, "Z") for pid in pids)
-            return any(close_candidates(list_windows(x), app_id, proc) for x in servers)
-
-        while clock() < deadline:
-            try:
-                if not running():
-                    return done("closed")
-            except OSError:
-                pass
-            if clock() >= next_ping:
-                shown_now = []
-                for x in servers:
-                    try:
-                        ids = {w["window"] for w in list_windows(x)}
-                    except OSError:
-                        continue
-                    shown_now += [(x, w["window"]) for sx, w in targets if sx is x and w["window"] in ids]
-                pumping = ping_windows(shown_now, CLOSE_STATUS_PING_S, clock)
-                if pumping is not False:  # answered, or no window left to ask (it is saving): not a hang
-                    last_pump = clock()
-                next_ping = clock() + CLOSE_REPING_S
-                if clock() - last_pump >= CLOSE_HANG_S:
-                    return done("hung")
-                continue
-            sleep(0.2)
-        return done("closed" if not running() else "timeout")
+        return wait_for_close(done, pids, targets, servers, app_id, proc, wait, started, list_windows, clock, sleep)
     finally:
         for x in servers:
             x.close()
+
+
+def wait_for_close(done, pids, targets, servers, app_id, proc, wait, started, list_windows, clock, sleep):
+    """close_game's wait after the close request: until its processes exited (closed), it stopped pumping for
+    CLOSE_HANG_S (hung; only with windows to ping) or [wait] ended (timeout)."""
+    deadline = started + wait
+    last_pump = next_ping = clock()
+    next_ping += CLOSE_REPING_S
+
+    def running():
+        if pids:
+            return any(proc_state(pid, proc) not in (None, "Z") for pid in pids)
+        return any(close_candidates(list_windows(x), app_id, proc) for x in servers)
+
+    while clock() < deadline:
+        try:
+            if not running():
+                return done("closed")
+        except OSError:
+            pass
+        if clock() >= next_ping:
+            shown_now = []
+            for x in servers:
+                try:
+                    ids = {w["window"] for w in list_windows(x)}
+                except OSError:
+                    continue
+                shown_now += [(x, w["window"]) for sx, w in targets if sx is x and w["window"] in ids]
+            pumping = ping_windows(shown_now, CLOSE_STATUS_PING_S, clock)
+            if pumping is not False:  # answered, or no window left to ask (it is saving): not a hang
+                last_pump = clock()
+            next_ping = clock() + CLOSE_REPING_S
+            if clock() - last_pump >= CLOSE_HANG_S:
+                return done("hung")
+            continue
+        sleep(0.2)
+    return done("closed" if not running() else "timeout")
 
 
 def close_status(pids, wins, ping=CLOSE_STATUS_PING_S, proc=Path("/proc"), shown=None, connect=None,
