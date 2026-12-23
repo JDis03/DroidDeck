@@ -6,6 +6,7 @@ repo_root=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 package=${DROIDDECK_PACKAGE:-io.github.jdis03.nexus}
 home_dir=${NEXUS_HOME:-"${HOME}/Nexus"}
 apks_dir=${home_dir}/apks
+tunnel_file=${home_dir}/tunel
 keep_apks=3
 built_apk=${repo_root}/app/build/outputs/apk/debug/app-debug.apk
 
@@ -28,17 +29,25 @@ Uso: tools/nexus.sh [orden]
   abrir         abre Nexus en el teléfono
   registros     baja los registros de la última partida
   captura       guarda una captura de la pantalla
-  estado        teléfono, versión instalada y rama
+  estado        teléfono, vía (cable, wifi o túnel), versión instalada y rama
+  tunel [DIR]   guarda la dirección del túnel, por ejemplo 127.0.0.1:15555
+
+Busca el teléfono solo: primero lo que adb ya tiene conectado, después el wifi
+de esta red y por último el túnel. El túnel tiene que estar abierto.
+ANDROID_SERIAL elige un teléfono concreto; NEXUS_TUNNEL, otro túnel esta vez.
 
 Los APK, registros y capturas quedan en ${home_dir}
 Instalar no borra datos: la sesión, el juego y los ajustes se conservan.
 EOF
 }
 
+saved_tunnel() { cat "${tunnel_file}" 2>/dev/null; }
+
 find_phone() {
-    serial=$(python3 "${repo_root}/tools/adb_device.py" --adb "${adb}" 2>/dev/null) && [[ -n "${serial}" ]] && return 0
-    "${adb}" devices -l >&2
-    fail "No encuentro un único teléfono autorizado. Activa la depuración inalámbrica (o conecta el cable), acepta el aviso en el teléfono y repite. Si hay varios, indica cuál: ANDROID_SERIAL=<serie> tools/nexus.sh ..."
+    local found model route
+    found=$(python3 "${repo_root}/tools/nexus_phone.py" --adb "${adb}" --tunnel "${NEXUS_TUNNEL:-$(saved_tunnel)}" </dev/null) || return 1
+    IFS=$'\t' read -r serial model route <<<"${found}"
+    echo "Teléfono:   ${model}, por ${route} (${serial})"
 }
 
 on_phone() { "${adb}" -s "${serial}" "$@"; }
@@ -174,15 +183,26 @@ cmd_estado() {
     echo "Rama:       $(git -C "${repo_root}" log -1 --format='%h %s')"
     git -C "${repo_root}" status -sb | head -1
     find_phone || return 1
-    echo "Teléfono:   $(on_phone shell getprop ro.product.model | tr -d '\r') (${serial})"
     echo "Instalada:  $(on_phone shell dumpsys package "${package}" | tr -d '\r' | sed -n 's/^ *lastUpdateTime=//p' | head -1)"
     echo "Último APK: $(cat "${apks_dir}/.instalado" 2>/dev/null || echo 'ninguno instalado con esta herramienta')"
+}
+
+cmd_tunel() {
+    local address=${1:-}
+    if [[ -z "${address}" ]]; then
+        echo "Túnel guardado: $(saved_tunnel || echo ninguno)"
+        read -rp "Dirección nueva (Enter para dejarlo igual): " address || return 0
+        [[ -n "${address}" ]] || return 0
+    fi
+    [[ "${address}" =~ ^[A-Za-z0-9._-]+:[1-9][0-9]{0,4}$ && ${address##*:} -le 65535 ]] ||
+        { fail "Escribe la dirección con su puerto, por ejemplo 127.0.0.1:15555"; return 1; }
+    mkdir -p "${home_dir}" && printf '%s\n' "${address}" >"${tunnel_file}" && say "Túnel guardado: ${address}"
 }
 
 menu() {
     local choice
     PS3=$'\nElige un número: '
-    select choice in instalar actualizar volver abrir registros captura estado salir; do
+    select choice in instalar actualizar volver abrir registros captura estado tunel salir; do
         case "${choice}" in
             '') echo "Número no válido." ;;
             salir) return 0 ;;
@@ -193,7 +213,7 @@ menu() {
 
 main() {
     case "${1:-menu}" in
-        instalar|actualizar|compilar|versiones|volver|abrir|registros|captura|estado) local order=$1; shift; "cmd_${order}" "$@" ;;
+        instalar|actualizar|compilar|versiones|volver|abrir|registros|captura|estado|tunel) local order=$1; shift; "cmd_${order}" "$@" ;;
         menu) menu ;;
         -h|--help|ayuda) usage ;;
         *) usage >&2; return 2 ;;
