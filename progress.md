@@ -1,3 +1,8 @@
+## 2026-12-23 09:44 — nexus
+**Summary**: Todo 1718 confirmed in game: WoW started from Battle.net runs on DXVK v3.1.1-mali-arm64x with Nexus 9fc8c3470.
+**Verified**: Main phone, session 2026-12-23-04-battle-net (09:21-09:28): Wow-arm64_dxgi.log says DXVK v3.1.1-mali-arm64x; sha256 of d3d11, dxgi, d3d9, d3d10core in Battle.net's system32 match our DLLs; Proton returned 0.
+**Completed**: none
+---
 ## 2026-12-23 09:11 — nexus
 **Summary**: Todo 1718: WoW from Battle.net now gets DXVK for Mali through the launch component table (commit 9fc8c3470, pushed, installed on the main phone). Todo 1718 stays open: next, start WoW from Battle.net and check Wow-arm64_dxgi.log says v3.1.1-mali-arm64x.
 **Verified**: DxvkPinTest (4 new tests) and Components/HeapClamp/FEX/ProtonExtras/BattleNet unit tests pass; test_battlenet 150, test_game_environment 285, components_launch_line, store_launch, proton_pin, log_audit pass; APK built and adb install Success; state shows apkCommit 9fc8c3470. NOT verified in game: phone was locked and no session started.
