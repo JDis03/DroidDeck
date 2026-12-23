@@ -43,6 +43,8 @@
     <string name="session_notification">Steam se está ejecutando</string>
     <string name="session_notification_downloads">Descarga de Steam en curso</string>
     <string name="session_notification_paused">Sesión en pausa - toca Reanudar cuando quieras</string>
+    <string name="session_notification_closing_game">Cerrando el juego para que guarde…</string>
+    <string name="session_closing_game">Cerrando el juego para que guarde sus ajustes. Detener sesión en la notificación lo termina ya.</string>
     <string name="resume_session">Reanudar</string>
     <string name="suspend_now">Suspender ahora</string>
     <string name="stop_session">Detener sesión</string>

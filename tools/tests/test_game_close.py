@@ -260,6 +260,196 @@ class CloseV2Test(CloseBase):
         self.assertEqual((True, None), (answer["running"], answer["pumping"]))
 
 
+def wine_process(proc, pid, program, prefix="/pfx", windows_path=None, comm=None, env=None, state="S"):
+    """A Wine process with no X window of its own: comm, stat, environ (WINEPREFIX...) and cmdline (Windows argv[0])."""
+    root = proc / str(pid)
+    root.mkdir(parents=True)
+    comm = comm or program[:15]
+    (root / "comm").write_text(comm + "\n")
+    (root / "stat").write_text("%d (%s) %s 1 0 0" % (pid, comm, state))
+    values = {"WINEPREFIX": prefix, "WINEDEBUG": "+timestamp,+pid"}
+    values.update(env or {})
+    (root / "environ").write_bytes(b"\0".join(b"%s=%s" % (k.encode(), v.encode()) for k, v in values.items()) + b"\0")
+    (root / "cmdline").write_bytes((windows_path or "C:\\Program Files (x86)\\World of Warcraft\\_retail_\\" + program)
+                                   .encode() + b"\0")
+    return root
+
+
+class Popen:
+    def __init__(self):
+        self.calls = []
+
+    def __call__(self, argv, **kw):
+        self.calls.append((argv, kw))
+        return self
+
+    def wait(self):
+        return 0
+
+
+class DesktopCloseTest(CloseBase):
+    """Nexus (a MT6899 phone): Battle.net runs in Wine's virtual desktop (explorer.exe /desktop=droiddeck,1558x720).
+    The only X window is explorer.exe's desktop and WoW in it has none of its own: the Stop found no window and
+    killed WoW after 0.2 s (events.jsonl: game_close no-window, 160 ms), its addon settings lost. Through the Forever
+    Plus launcher (no virtual desktop) WoW had its own window, closed itself in 24 s and kept them. Now WoW in the
+    desktop is asked through Wine's taskkill without /F (WM_CLOSE, as Alt+F4); the window path is unchanged."""
+
+    def setUp(self):
+        super().setUp()
+        self.loader = Path(self.proc.parent) / "proton" / "files" / "bin" / "wine"
+        self.loader.parent.mkdir(parents=True)
+        self.loader.write_text("#!/bin/sh\n")
+        self.loader.chmod(0o755)
+        self.popen = Popen()
+
+    def desktop(self, prefix="/pfx"):
+        desk = FakeGame(self.proc, 500, 0x2400007, comm="explorer.exe", app_id=None)
+        (self.proc / "500" / "environ").write_bytes(b"WINEPREFIX=%s\0" % prefix.encode())
+        (self.proc / "500" / "cmdline").write_bytes(
+            b"C:\\windows\\system32\\explorer.exe\0/desktop=droiddeck,1558x720\0C:\\Battle.net\\Battle.net.exe\0")
+        return desk
+
+    def wow(self, pid=600, **kw):
+        env = kw.pop("env", {"WINELOADER": str(self.loader)})
+        return wine_process(self.proc, pid, kw.pop("program", "Wow-ARM64.exe"), env=env, **kw)
+
+    def close(self, games, **kw):
+        kw.setdefault("popen", self.popen)
+        return super().close(games, **kw)
+
+    def test_wow_in_wines_desktop_is_asked_through_taskkill_without_force(self):
+        desk = self.desktop()
+        self.wow()
+        answer, x = self.close([desk], wait=60, detach=True)
+        self.assertEqual("asked", answer["result"])
+        self.assertEqual([600], answer["pids"])
+        self.assertEqual([], answer["windows"])
+        self.assertTrue(answer["desktop"])
+        self.assertEqual([], x.sent, "explorer.exe's desktop itself is never closed")
+        (argv, kw), = self.popen.calls
+        self.assertEqual([str(self.loader), "explorer.exe", "/desktop=droiddeck,1558x720", "taskkill.exe", "/IM",
+                          "Wow-ARM64.exe"], argv, "inside WoW's desktop: from another one taskkill finds no window")
+        self.assertNotIn("/F", [a.upper() for a in argv], "no /F: WM_CLOSE, the game's own close")
+        self.assertEqual("/pfx", kw["env"]["WINEPREFIX"], "the game's own prefix and wineserver")
+        self.assertEqual("-all", kw["env"]["WINEDEBUG"])
+        self.assertTrue(kw["start_new_session"])
+
+    def test_wines_own_child_variables_are_not_passed_on(self):
+        desk = self.desktop()
+        self.wow(env={"WINELOADER": str(self.loader), "WINESERVERSOCKET": "73", "WINELOADERNOEXEC": "1", "LANG": "C"})
+        self.close([desk], wait=60, detach=True)
+        env = self.popen.calls[0][1]["env"]
+        self.assertNotIn("WINESERVERSOCKET", env, "wine: Bad server socket 73")
+        self.assertNotIn("WINELOADERNOEXEC", env)
+        self.assertEqual("C", env["LANG"])
+
+    def test_an_explorer_without_a_named_desktop_stops_as_before(self):
+        desk = self.desktop()
+        (self.proc / "500" / "cmdline").write_bytes(b"explorer.exe\0")
+        self.wow()
+        answer, _ = self.close([desk], wait=60, detach=True)
+        self.assertEqual("no-close", answer["result"])
+        self.assertEqual([], self.popen.calls)
+
+    def test_the_wait_ends_when_wow_exits(self):
+        desk = self.desktop()
+        root = self.wow()
+        clock = self.clock
+
+        class Exiting(FakeGame):
+            def tick(self, now):
+                if now >= 24.0 and root.exists():
+                    for f in root.iterdir():
+                        f.unlink()
+                    root.rmdir()
+        desk.__class__ = Exiting
+        answer, _ = self.close([desk], wait=60)
+        self.assertEqual("closed", answer["result"])
+        self.assertGreaterEqual(answer["seconds"], 24.0)
+        self.assertLess(answer["seconds"], 25.0)
+
+    def test_wow_that_does_not_exit_is_left_to_the_hard_stop_after_the_wait(self):
+        desk = self.desktop()
+        self.wow()
+        answer, _ = self.close([desk], wait=60)
+        self.assertEqual("timeout", answer["result"], "no window to ping: not taken for hung, only the wait ends it")
+        self.assertLessEqual(answer["seconds"], 60.5)
+
+    def test_only_wow_is_asked_battle_net_and_its_agent_are_not(self):
+        desk = self.desktop()
+        self.wow(pid=601, program="Battle.net.exe")
+        self.wow(pid=602, program="Agent.exe")
+        answer, _ = self.close([desk], wait=60, detach=True)
+        self.assertEqual("no-window", answer["result"])
+        self.assertEqual([], self.popen.calls)
+
+    def test_wow_in_another_prefix_is_not_asked(self):
+        desk = self.desktop("/pfx")
+        self.wow(prefix="/other")
+        answer, _ = self.close([desk], wait=60, detach=True)
+        self.assertEqual("no-window", answer["result"])
+        self.assertEqual([], self.popen.calls)
+
+    def test_without_a_shown_desktop_nothing_is_asked(self):
+        self.wow()
+        answer, _ = self.close([], wait=60, detach=True)
+        self.assertEqual("no-window", answer["result"])
+        self.assertEqual([], self.popen.calls)
+
+    def test_a_steam_apps_close_never_takes_this_path(self):
+        desk = self.desktop()
+        self.wow()
+        answer, _ = self.close([desk], wait=60, detach=True, app_id=2357570)
+        self.assertEqual("no-window", answer["result"])
+        self.assertEqual([], self.popen.calls)
+
+    def test_no_wine_loader_stops_as_before(self):
+        desk = self.desktop()
+        self.wow(env={"PATH": "/nowhere"})
+        with patch.object(agent.os, "readlink", side_effect=OSError):
+            answer, _ = self.close([desk], wait=60, detach=True)
+        self.assertEqual("no-close", answer["result"])
+        self.assertEqual([], self.popen.calls)
+
+    def test_the_loader_is_found_in_the_tools_files_bin(self):
+        desk = self.desktop()
+        self.wow(env={"STEAM_COMPAT_TOOL_PATHS": str(self.loader.parents[2])})
+        with patch.object(agent.os, "readlink", side_effect=OSError):
+            answer, _ = self.close([desk], wait=60, detach=True)
+        self.assertEqual("asked", answer["result"])
+        self.assertEqual(str(self.loader), self.popen.calls[0][0][0])
+
+    def test_a_stopped_wow_is_hung_and_not_asked(self):
+        desk = self.desktop()
+        self.wow(state="T")
+        answer, _ = self.close([desk], wait=60, detach=True)
+        self.assertEqual("hung", answer["result"])
+        self.assertEqual([], self.popen.calls)
+
+    def test_the_program_name_falls_back_to_comm(self):
+        desk = self.desktop()
+        self.wow(windows_path="", comm="Wow.exe", program="Wow.exe")
+        answer, _ = self.close([desk], wait=60, detach=True)
+        self.assertEqual("asked", answer["result"])
+        self.assertEqual(["/IM", "Wow.exe"], self.popen.calls[0][0][4:])
+
+    def test_wow_with_its_own_window_keeps_the_window_close(self):
+        # Forever Plus: no virtual desktop, WoW's own X window takes WM_DELETE_WINDOW as before.
+        game = FakeGame(self.proc, 4242, 0x2800001, comm="Wow-ARM64.exe", app_id=None, exit_after=24.0)
+        answer, x = self.close([game], wait=60)
+        self.assertEqual("closed", answer["result"])
+        self.assertIn((0x2800001, "WM_PROTOCOLS", ATOMS["WM_DELETE_WINDOW"]), x.sent)
+        self.assertEqual([], self.popen.calls)
+        self.assertNotIn("desktop", answer)
+
+    def test_status_with_no_windows_follows_the_pids(self):
+        self.wow()
+        x = FakeX([], self.clock)
+        answer = agent.close_status([600], [], shown=[":1"], connect=lambda d: x,
+                                    list_windows=lambda server: server.windows(), proc=self.proc, clock=self.clock)
+        self.assertEqual((True, None), (answer["running"], answer["pumping"]))
+
+
 class RequestsTest(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
