@@ -2511,6 +2511,9 @@ class FrontEndActivity : ComponentActivity(), com.droiddeck.launcher.ui.AgentPet
         drivers.checkOnOpen()
         resumeInterruptedPackages()
         protons.checkUpdates()
+        com.droiddeck.launcher.runtime.ForeverTouchUpdater.checkOnOpen(this) { version ->
+            ui.post { android.widget.Toast.makeText(applicationContext, getString(R.string.main_applied, "ForeverTouch $version"), android.widget.Toast.LENGTH_LONG).show() }
+        }
         catalogFresh = false
         if (!SessionState.running && !componentsQueueBusy && !LinuxRuntimeInstaller.isBusy()) {
             componentsQueueBusy = true
