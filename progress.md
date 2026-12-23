@@ -1,3 +1,8 @@
+## 2026-12-22 22:21 — nexus
+**Summary**: Stop closes WoW from Battle.net (PR #3 fixed and moved to nexus-pr1), APK built; upstream patches and issue draft for MaliBridge prepared, not posted.
+**Verified**: test_game_close 43 pass, test_droiddeck_agent* 76 pass; the real close_game against a test Wow-ARM64.exe in a Wine 11.23 virtual desktop: closed after its 3 s of saving; APK 20261222-2220 built and holds the new agent; both patches apply to the v0.5.7 import. Not tested on a phone or with Proton.
+**Completed**: none
+---
 ## 2026-12-22 22:15 — nexus
 **Summary**: Reviewed DroidDeck PR #3: the taskkill close does not reach WoW as written; two causes found and a minimal fix proven in a scratch copy. Nothing changed in the PR or the branch.
 **Verified**: PR's test_game_close.py 41 pass; its real close_game run against a test Wow.exe in a Wine 11.23 virtual desktop: timeout as written and with either fix alone, closed with both; git merge-tree: its commit alone merges clean into nexus-pr1, the whole branch conflicts in 5 files. Not tested on a phone or with Proton.
