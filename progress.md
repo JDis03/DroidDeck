@@ -1,3 +1,8 @@
+## 2026-12-23 06:21 — nexus
+**Summary**: Closed PR #3 of JDis03/DroidDeck (its fixed change is 7abb92152 on nexus-pr1). The MaliBridge issue stays on hold by the user's choice.
+**Verified**: gh pr list shows #3 CLOSED, #1 and #2 OPEN. No code changed.
+**Completed**: none
+---
 ## 2026-12-22 22:42 — nexus
 **Summary**: The Battle.net Stop fix works on the main phone: WoW closed by itself and ForeverTouch's settings were saved. MaliBridge issue draft completed, not posted.
 **Verified**: Session 2026-12-22-11-battle-net: game_close closed in 25199 ms (no-window in 160 ms before), taskkill ended with 0; ForeverTouch.lua written 22:38:35, between Stop (22:38:21) and close (22:38:46), with new positions. Not checked: the button position on reopening WoW.
