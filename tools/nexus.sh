@@ -8,6 +8,7 @@ home_dir=${NEXUS_HOME:-"${HOME}/Nexus"}
 apks_dir=${home_dir}/apks
 tunnel_file=${home_dir}/tunel
 keep_apks=3
+dxvk_dir=${repo_root}/app/build/dxvk-mali
 built_apk=${repo_root}/app/build/outputs/apk/debug/app-debug.apk
 
 export ANDROID_HOME=${ANDROID_HOME:-"${HOME}/Android/Sdk"}
@@ -61,6 +62,23 @@ no_game_running() {
     fi
 }
 
+# Unpacks the DXVK for Mali that dxvk-mali.env pins into dxvk_dir. Only a file with the pinned sha256 is used.
+unpack_dxvk() {
+    local archive candidate
+    . "${repo_root}/tools/linuxfs/dxvk-mali.env" || return 1
+    for candidate in "${home_dir}/${DXVK_MALI_ASSET}" \
+            "${DROIDDECK_BUILD_CACHE:-"${HOME}/.cache/droiddeck-build"}/${DXVK_MALI_SHA256}-${DXVK_MALI_ASSET}"; do
+        [[ ! -f "${candidate}" ]] || { archive=${candidate}; break; }
+    done
+    [[ -n "${archive:-}" ]] || { fail "Falta DXVK ${DXVK_MALI_VERSION}. Guarda ${DXVK_MALI_ASSET} en ${home_dir} y repite."; return 1; }
+    sha256sum --check --status <<<"${DXVK_MALI_SHA256}  ${archive}" ||
+        { fail "${archive} no es el DXVK esperado (su sha256 no coincide). Vuelve a bajarlo."; return 1; }
+    rm -rf -- "${dxvk_dir}" && mkdir -p "${dxvk_dir}" &&
+        tar -xzf "${archive}" -C "${dxvk_dir}" --strip-components=1 arm64x/{d3d8,d3d9,d3d10core,d3d11,dxgi}.dll ||
+        { fail "No pude extraer ${archive}."; return 1; }
+    echo "DXVK:       ${DXVK_MALI_VERSION}"
+}
+
 compile() {
     local launcher=${NEXUS_FOREVERPLUS_EXE:-${repo_root}/private/foreverplus/ForeverPlus-Mali.exe}
     local asset=${repo_root}/app/src/main/assets/foreverplus/ForeverPlus-Mali.exe
@@ -71,9 +89,10 @@ compile() {
     fi
     [[ -f "${asset}" ]] || echo "Aviso: este APK no llevará el launcher de WoW Forever+."
     mkdir -p "${home_dir}" || return 1
+    unpack_dxvk || return 1
     say "Compilando (no muestra avance; detalle en ${home_dir}/compilacion.log)"
     # The runtime prepared on this PC is reused: build_local.sh deletes it and stops at the gamescope pin mismatch.
-    if (cd "${repo_root}" && ./gradlew --console=plain -PskipRust=true -PallowStaleRuntime=true :app:assembleDebug) >"${home_dir}/compilacion.log" 2>&1; then
+    if (cd "${repo_root}" && ./gradlew --console=plain -PskipRust=true -PallowStaleRuntime=true -PdxvkMaliDir="${dxvk_dir}" :app:assembleDebug) >"${home_dir}/compilacion.log" 2>&1; then
         return 0
     fi
     grep -E '^e: |What went wrong|^> |error:|FAILED' "${home_dir}/compilacion.log" | tail -20 >&2
