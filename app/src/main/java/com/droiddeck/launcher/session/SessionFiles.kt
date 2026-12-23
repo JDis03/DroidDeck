@@ -285,7 +285,7 @@ object SessionFiles {
             "usr/local/lib/droiddeck-pipewire.tzst" to "usr/local/lib/droiddeck-pipewire.tzst",
             "usr/local/share/licenses/dwarfs/LICENSE" to "usr/local/share/licenses/dwarfs/LICENSE",
             "usr/local/share/licenses/uruntime/LICENSE" to "usr/local/share/licenses/uruntime/LICENSE",
-            // Nexus: DXVK for Mali (ARM64X, JDis03/dxvk) that droiddeck-battlenet copies into Battle.net's system32
+            // Nexus: DXVK for Mali (ARM64X, JDis03/dxvk) for Battle.net's launches (BattleNetDxvk)
             "usr/local/lib/droiddeck/dxvk-mali-arm64x/d3d8.dll" to "usr/local/lib/droiddeck/dxvk-mali-arm64x/d3d8.dll",
             "usr/local/lib/droiddeck/dxvk-mali-arm64x/d3d9.dll" to "usr/local/lib/droiddeck/dxvk-mali-arm64x/d3d9.dll",
             "usr/local/lib/droiddeck/dxvk-mali-arm64x/d3d10core.dll" to "usr/local/lib/droiddeck/dxvk-mali-arm64x/d3d10core.dll",

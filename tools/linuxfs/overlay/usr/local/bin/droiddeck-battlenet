@@ -869,38 +869,6 @@ def prefer_ipv4(gai="/etc/gai.conf"):
     return False
 
 
-DXVK_MALI = "/usr/local/lib/droiddeck/dxvk-mali-arm64x"
-DXVK_MALI_DLLS = ("d3d8.dll", "d3d9.dll", "d3d10core.dll", "d3d11.dll", "dxgi.dll")
-
-
-def fit_dxvk(system32, source=DXVK_MALI):
-    """Nexus: copy DXVK for Mali (ARM64X, JDis03/dxvk) into Battle.net's system32 where it differs, so games started
-    from Battle.net (WoW) run on it (from JDis03/droiddeck-mali acb4d0d). Returns the DLLs copied."""
-    copied = []
-    for name in DXVK_MALI_DLLS:
-        origin, target = os.path.join(source, name), os.path.join(system32, name)
-        try:
-            if not os.path.isfile(origin):
-                continue
-            with open(origin, "rb") as f:
-                wanted = f.read()
-            if os.path.isfile(target):
-                with open(target, "rb") as f:
-                    if f.read() == wanted:
-                        continue
-            temporary = target + ".tmp"
-            with open(temporary, "wb") as f:
-                f.write(wanted)
-            os.replace(temporary, target)
-        except OSError as error:
-            say("%s not copied: %s" % (name, error))
-            continue
-        copied.append(name)
-    if copied:
-        say("DXVK for Mali (ARM64X) copied to Battle.net: %s" % ", ".join(copied))
-    return copied
-
-
 def proton_env():
     env = dict(os.environ)
     env = GAME_DEBUG["apply_game_debug_logs"](env)
@@ -943,9 +911,6 @@ def configure(root, library=None):
             say("Battle.net's desktop: Windows animations off, so its pages do not play videos the CPU has to draw")
     except OSError as error:
         say("Battle.net's desktop animations not set: %s" % error)
-    system32 = os.path.join(drive_c(root), "windows", "system32")
-    if os.path.isdir(system32) and os.path.isdir(DXVK_MALI):
-        fit_dxvk(system32)
     wow_settings(root)
     if change == "first":
         say("wrote Battle.net's first config: hardware acceleration off, streaming off, closing itself as it launches a game, "

@@ -260,6 +260,7 @@ dd_components() {
     if [ "$src" != "-" ] && { [ -z "${cm_lock[$comp]:-}" ] || [ "$cm_mb" = 1 ]; }; then
       case "$src" in
         */droiddeck-components/store/*) cm_key=${src#*/droiddeck-components/store/}; cm_key=${cm_key%%/*} ;;
+        /usr/local/lib/droiddeck/*) cm_key=${src#/usr/local/lib/droiddeck/}; cm_key=${cm_key%%/*} ;;
         *) cm_key="a saved copy" ;;
       esac
       [ "$cm_mb" = 1 ] && cm_mbuild[$comp]=1
