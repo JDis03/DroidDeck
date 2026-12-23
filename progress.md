@@ -1,3 +1,8 @@
+## 2026-12-22 22:15 — nexus
+**Summary**: Reviewed DroidDeck PR #3: the taskkill close does not reach WoW as written; two causes found and a minimal fix proven in a scratch copy. Nothing changed in the PR or the branch.
+**Verified**: PR's test_game_close.py 41 pass; its real close_game run against a test Wow.exe in a Wine 11.23 virtual desktop: timeout as written and with either fix alone, closed with both; git merge-tree: its commit alone merges clean into nexus-pr1, the whole branch conflicts in 5 files. Not tested on a phone or with Proton.
+**Completed**: none
+---
 ## 2026-12-22 18:05 — nexus
 **Summary**: Reviewed the first WoW session on the second phone: install, login and world work; clean exit; frame pacing in the world is uneven.
 **Verified**: Read the pulled logs of session 2026-12-22-03: client installed, key patch active, Child exited (0), no crash; one character folder in WTF; fps lines from vkbridge-server.log. No code changed.
