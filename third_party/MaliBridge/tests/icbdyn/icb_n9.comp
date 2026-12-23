@@ -1,0 +1,5 @@
+#version 450
+layout(local_size_x = 64) in;
+layout(set=0, binding=0) buffer O { vec4 o[]; };
+layout(set=0,binding=1) uniform I { vec4 m[9]; };
+void main() { uint i = gl_GlobalInvocationID.x; int idx = int(float(i % 12u) * 0.5); o[i] = m[idx]; }

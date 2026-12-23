@@ -1,0 +1,52 @@
+; descmerge_check's reader: out.o[i] = bufs[i].v for i in 0..63 (one invocation, a dynamically uniform index)
+               OpCapability Shader
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint GLCompute %main "main"
+               OpExecutionMode %main LocalSize 1 1 1
+               OpDecorate %B Block
+               OpMemberDecorate %B 0 Offset 0
+               OpDecorate %bufs DescriptorSet 0
+               OpDecorate %bufs Binding 0
+               OpDecorate %arr ArrayStride 4
+               OpDecorate %O Block
+               OpMemberDecorate %O 0 Offset 0
+               OpDecorate %outb DescriptorSet 1
+               OpDecorate %outb Binding 0
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+       %uint = OpTypeInt 32 0
+       %bool = OpTypeBool
+         %c0 = OpConstant %uint 0
+         %c1 = OpConstant %uint 1
+        %c64 = OpConstant %uint 64
+          %B = OpTypeStruct %uint
+       %arrB = OpTypeArray %B %c64
+     %p_arrB = OpTypePointer StorageBuffer %arrB
+       %bufs = OpVariable %p_arrB StorageBuffer
+        %arr = OpTypeArray %uint %c64
+          %O = OpTypeStruct %arr
+        %p_O = OpTypePointer StorageBuffer %O
+       %outb = OpVariable %p_O StorageBuffer
+     %p_uint = OpTypePointer StorageBuffer %uint
+       %main = OpFunction %void None %fn
+      %entry = OpLabel
+               OpBranch %head
+       %head = OpLabel
+          %i = OpPhi %uint %c0 %entry %inext %cont
+               OpLoopMerge %done %cont None
+               OpBranch %test
+       %test = OpLabel
+         %lt = OpULessThan %bool %i %c64
+               OpBranchConditional %lt %body %done
+       %body = OpLabel
+         %pv = OpAccessChain %p_uint %bufs %i %c0
+          %v = OpLoad %uint %pv
+         %po = OpAccessChain %p_uint %outb %c0 %i
+               OpStore %po %v
+               OpBranch %cont
+       %cont = OpLabel
+      %inext = OpIAdd %uint %i %c1
+               OpBranch %head
+       %done = OpLabel
+               OpReturn
+               OpFunctionEnd

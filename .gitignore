@@ -39,6 +39,9 @@ app/src/main/assets/hybris/
 app/src/main/assets/linuxfs/usr/local/lib/droiddeck-rockstar/
 app/src/main/assets/linuxfs/usr/local/lib/droiddeck-epic/
 
+# The MaliBridge submodule of older branches stays on disk when switching here (now third_party/MaliBridge)
+/external/
+
 # Nexus: the private ForeverPlus launcher, local builds only (tools/build_local.sh)
 /private/
 app/src/main/assets/foreverplus/

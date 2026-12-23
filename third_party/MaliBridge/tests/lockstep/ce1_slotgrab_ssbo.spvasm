@@ -1,0 +1,93 @@
+; CE1 (ssbo n): slot = atomicAdd(g, 1) every iteration (scratch: its result used only under i < n), atomicUMax(out[264], slot + 1) under i < n.
+; Well defined (atomics). Original: at most sum(K_t + 1) increments, so the max slot + 1 <= 65 at n = 33. Rewritten adds W*(K_0+1) - sum(K_t+1).
+               OpCapability Shader
+
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint GLCompute %main "main" %lid
+               OpExecutionMode %main LocalSize 32 1 1
+               OpDecorate %lid BuiltIn LocalInvocationId
+               OpMemberDecorate %U 0 Offset 0
+               OpDecorate %U Block
+               OpDecorate %u DescriptorSet 0
+               OpDecorate %u Binding 1
+               OpDecorate %rta ArrayStride 4
+               OpMemberDecorate %B 0 Offset 0
+               OpMemberDecorate %B 1 Offset 4
+               OpDecorate %B Block
+               OpDecorate %b DescriptorSet 0
+               OpDecorate %b Binding 0
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+       %uint = OpTypeInt 32 0
+     %v3uint = OpTypeVector %uint 3
+      %pv3in = OpTypePointer Input %v3uint
+        %lid = OpVariable %pv3in Input
+     %uint_0 = OpConstant %uint 0
+     %uint_1 = OpConstant %uint 1
+     %uint_2 = OpConstant %uint 2
+     %uint_3 = OpConstant %uint 3
+    %uint_32 = OpConstant %uint 32
+   %uint_128 = OpConstant %uint 128
+   %uint_264 = OpConstant %uint 264
+       %puin = OpTypePointer Input %uint
+          %U = OpTypeStruct %uint
+        %pUu = OpTypePointer Uniform %U
+          %u = OpVariable %pUu Uniform
+     %pUuint = OpTypePointer Uniform %uint
+       %bool = OpTypeBool
+       %true = OpConstantTrue %bool
+        %pwg = OpTypePointer Workgroup %uint
+        %arr = OpTypeArray %uint %uint_32
+       %pwga = OpTypePointer Workgroup %arr
+          %s = OpVariable %pwga Workgroup
+          %g = OpVariable %pwg Workgroup
+        %rta = OpTypeRuntimeArray %uint
+          %B = OpTypeStruct %uint %rta
+        %pSB = OpTypePointer StorageBuffer %B
+          %b = OpVariable %pSB StorageBuffer
+       %pSBu = OpTypePointer StorageBuffer %uint
+        %pfu = OpTypePointer Function %uint
+
+       %main = OpFunction %void None %fn
+      %entry = OpLabel
+       %tidp = OpAccessChain %puin %lid %uint_0
+        %tid = OpLoad %uint %tidp
+         %np = OpAccessChain %pSBu %b %uint_0
+          %n = OpLoad %uint %np
+         %t0 = OpIEqual %bool %tid %uint_0
+               OpSelectionMerge %ini None
+               OpBranchConditional %t0 %zi %ini
+         %zi = OpLabel
+               OpStore %g %uint_0
+               OpBranch %ini
+        %ini = OpLabel
+               OpControlBarrier %uint_2 %uint_2 %uint_264
+               OpBranch %head
+       %head = OpLabel
+          %i = OpPhi %uint %tid %ini %i2 %cont
+               OpLoopMerge %done %cont None
+               OpBranch %body
+       %body = OpLabel
+       %slot = OpAtomicIAdd %uint %g %uint_2 %uint_0 %uint_1
+         %in = OpULessThan %bool %i %n
+               OpSelectionMerge %m1 None
+               OpBranchConditional %in %rd %m1
+         %rd = OpLabel
+         %s1 = OpIAdd %uint %slot %uint_1
+         %mp = OpAccessChain %pSBu %b %uint_1 %uint_264
+         %mx = OpAtomicUMax %uint %mp %uint_1 %uint_0 %s1
+               OpBranch %m1
+         %m1 = OpLabel
+       %last = OpULessThanEqual %bool %n %i
+               OpSelectionMerge %m3 None
+               OpBranchConditional %last %out %m3
+        %out = OpLabel
+               OpBranch %done
+         %m3 = OpLabel
+         %i2 = OpIAdd %uint %i %uint_32
+               OpBranch %cont
+       %cont = OpLabel
+               OpBranch %head
+       %done = OpLabel
+               OpReturn
+               OpFunctionEnd

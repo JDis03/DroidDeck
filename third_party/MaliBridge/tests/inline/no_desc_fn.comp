@@ -1,0 +1,11 @@
+#version 450
+// a function that takes no descriptor: left as it is
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform sampler2D s_samplers[4];
+layout(set = 0, binding = 1) buffer Out { vec4 px[]; } o;
+vec4 g(vec4 a, float k) { return a * k; }
+void main()
+{
+    vec2 uv = (vec2(gl_LocalInvocationID.xy) + 0.5) / 8.0;
+    o.px[gl_LocalInvocationIndex] = g(textureLod(s_samplers[gl_LocalInvocationIndex & 3u], uv, 0.0), 0.5);
+}

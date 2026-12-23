@@ -1,0 +1,100 @@
+; CE2: cnt += subgroupBallotBitCount(subgroupBallot(true)) each iteration, cnt stored by tid == 0 after the loop (the l0 rule).
+; Lane 0's trip count is unchanged, but in its last iteration the lanes that had left are now active in its subgroup: the count changes.
+               OpCapability Shader
+               OpCapability GroupNonUniform
+               OpCapability GroupNonUniformBallot
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint GLCompute %main "main" %lid
+               OpExecutionMode %main LocalSize 32 1 1
+               OpDecorate %lid BuiltIn LocalInvocationId
+               OpMemberDecorate %U 0 Offset 0
+               OpDecorate %U Block
+               OpDecorate %u DescriptorSet 0
+               OpDecorate %u Binding 1
+               OpDecorate %rta ArrayStride 4
+               OpMemberDecorate %B 0 Offset 0
+               OpMemberDecorate %B 1 Offset 4
+               OpDecorate %B Block
+               OpDecorate %b DescriptorSet 0
+               OpDecorate %b Binding 0
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+       %uint = OpTypeInt 32 0
+     %v3uint = OpTypeVector %uint 3
+      %pv3in = OpTypePointer Input %v3uint
+        %lid = OpVariable %pv3in Input
+     %uint_0 = OpConstant %uint 0
+     %uint_1 = OpConstant %uint 1
+     %uint_2 = OpConstant %uint 2
+     %uint_3 = OpConstant %uint 3
+    %uint_32 = OpConstant %uint 32
+   %uint_128 = OpConstant %uint 128
+   %uint_264 = OpConstant %uint 264
+       %puin = OpTypePointer Input %uint
+          %U = OpTypeStruct %uint
+        %pUu = OpTypePointer Uniform %U
+          %u = OpVariable %pUu Uniform
+     %pUuint = OpTypePointer Uniform %uint
+       %bool = OpTypeBool
+       %true = OpConstantTrue %bool
+        %pwg = OpTypePointer Workgroup %uint
+        %arr = OpTypeArray %uint %uint_32
+       %pwga = OpTypePointer Workgroup %arr
+          %s = OpVariable %pwga Workgroup
+          %g = OpVariable %pwg Workgroup
+        %rta = OpTypeRuntimeArray %uint
+          %B = OpTypeStruct %uint %rta
+        %pSB = OpTypePointer StorageBuffer %B
+          %b = OpVariable %pSB StorageBuffer
+       %pSBu = OpTypePointer StorageBuffer %uint
+        %pfu = OpTypePointer Function %uint
+     %v4uint = OpTypeVector %uint 4
+       %main = OpFunction %void None %fn
+      %entry = OpLabel
+       %tidp = OpAccessChain %puin %lid %uint_0
+        %tid = OpLoad %uint %tidp
+         %np = OpAccessChain %pUuint %u %uint_0
+          %n = OpLoad %uint %np
+               OpBranch %head
+       %head = OpLabel
+          %i = OpPhi %uint %tid %entry %i2 %cont
+          %c = OpPhi %uint %uint_0 %entry %c2 %cont
+               OpLoopMerge %done %cont None
+               OpBranch %body
+       %body = OpLabel
+        %bal = OpGroupNonUniformBallot %v4uint %uint_3 %true
+         %ac = OpGroupNonUniformBallotBitCount %uint %uint_3 Reduce %bal
+         %c2 = OpIAdd %uint %c %ac
+         %sp = OpAccessChain %pwg %s %tid
+               OpStore %sp %i
+         %in = OpULessThan %bool %i %n
+               OpSelectionMerge %m1 None
+               OpBranchConditional %in %rd %m1
+         %rd = OpLabel
+          %x = OpLoad %uint %sp
+        %i1p = OpIAdd %uint %i %uint_1
+         %op = OpAccessChain %pSBu %b %uint_1 %i1p
+               OpStore %op %x
+               OpBranch %m1
+         %m1 = OpLabel
+       %last = OpULessThanEqual %bool %n %i
+               OpSelectionMerge %m3 None
+               OpBranchConditional %last %out %m3
+        %out = OpLabel
+               OpBranch %done
+         %m3 = OpLabel
+         %i2 = OpIAdd %uint %i %uint_32
+               OpBranch %cont
+       %cont = OpLabel
+               OpBranch %head
+       %done = OpLabel
+         %t0 = OpIEqual %bool %tid %uint_0
+               OpSelectionMerge %end None
+               OpBranchConditional %t0 %wt %end
+         %wt = OpLabel
+         %tp = OpAccessChain %pSBu %b %uint_1 %uint_128
+               OpStore %tp %c2
+               OpBranch %end
+        %end = OpLabel
+               OpReturn
+               OpFunctionEnd

@@ -1,0 +1,163 @@
+; SPIR-V
+; Version: 1.6
+; Generator: Unknown(30017); 21022
+; Bound: 1016
+; Schema: 0
+               OpCapability Shader
+               OpCapability SampledBuffer
+               OpCapability ImageBuffer
+               OpCapability GroupNonUniformBallot
+               OpCapability SignedZeroInfNanPreserve
+               OpCapability RuntimeDescriptorArray
+               OpCapability VulkanMemoryModel
+               OpCapability PhysicalStorageBufferAddresses
+               OpExtension "SPV_EXT_descriptor_indexing"
+               OpExtension "SPV_KHR_float_controls"
+               OpExtension "SPV_KHR_physical_storage_buffer"
+         %50 = OpExtInstImport "GLSL.std.450"
+               OpMemoryModel PhysicalStorageBuffer64 Vulkan
+               OpEntryPoint GLCompute %4 "main" %38
+               OpExecutionMode %4 LocalSize 32 1 1
+               OpExecutionMode %4 SignedZeroInfNanPreserve 32
+               OpDecorate %38 DescriptorSet 0
+               OpDecorate %38 Binding 0
+       %void = OpTypeVoid
+          %3 = OpTypeFunction %void
+       %uint = OpTypeInt 32 0
+     %v2uint = OpTypeVector %uint 2
+      %float = OpTypeFloat 32
+         %12 = OpTypeImage %float 3D 0 0 0 1 Unknown
+         %16 = OpTypeImage %uint 3D 0 0 0 1 Unknown
+         %24 = OpTypeImage %uint Buffer 0 0 0 1 Unknown
+         %31 = OpTypeImage %uint Buffer 0 0 0 2 R32ui
+         %35 = OpTypeSampler
+%_runtimearr_35 = OpTypeRuntimeArray %35
+%_ptr_UniformConstant__runtimearr_35 = OpTypePointer UniformConstant %_runtimearr_35
+         %38 = OpVariable %_ptr_UniformConstant__runtimearr_35 UniformConstant
+    %v3float = OpTypeVector %float 3
+     %uint_1 = OpConstant %uint 1
+     %uint_3 = OpConstant %uint 3
+     %uint_2 = OpConstant %uint 2
+     %uint_0 = OpConstant %uint 0
+   %uint_137 = OpConstant %uint 137
+ %uint_16384 = OpConstant %uint 16384
+       %bool = OpTypeBool
+%uint_4294967295 = OpConstant %uint 4294967295
+     %v4uint = OpTypeVector %uint 4
+   %uint_136 = OpConstant %uint 136
+   %uint_138 = OpConstant %uint 138
+     %uint_8 = OpConstant %uint 8
+%uint_1073741820 = OpConstant %uint 1073741820
+    %v4float = OpTypeVector %float 4
+     %uint_4 = OpConstant %uint 4
+     %v3uint = OpTypeVector %uint 3
+   %uint_118 = OpConstant %uint 118
+    %float_0 = OpConstant %float 0
+    %uint_16 = OpConstant %uint 16
+     %uint_5 = OpConstant %uint 5
+  %uint_4096 = OpConstant %uint 4096
+    %uint_80 = OpConstant %uint 80
+    %uint_12 = OpConstant %uint 12
+   %uint_128 = OpConstant %uint 128
+    %float_8 = OpConstant %float 8
+    %uint_11 = OpConstant %uint 11
+   %uint_176 = OpConstant %uint 176
+%uint_16777215 = OpConstant %uint 16777215
+   %uint_127 = OpConstant %uint 127
+     %uint_7 = OpConstant %uint 7
+    %uint_14 = OpConstant %uint 14
+    %uint_10 = OpConstant %uint 10
+    %float_7 = OpConstant %float 7
+  %float_0_5 = OpConstant %float 0.5
+    %uint_30 = OpConstant %uint 30
+%_ptr_UniformConstant_35 = OpTypePointer UniformConstant %35
+        %361 = OpTypeSampledImage %12
+    %float_1 = OpConstant %float 1
+    %float_2 = OpConstant %float 2
+   %float_n1 = OpConstant %float -1
+       %true = OpConstantTrue %bool
+      %false = OpConstantFalse %bool
+   %uint_139 = OpConstant %uint 139
+  %float_128 = OpConstant %float 128
+ %float_n0_5 = OpConstant %float -0.5
+%float_0_899999976 = OpConstant %float 0.899999976
+   %float_16 = OpConstant %float 16
+%float_0_00100000005 = OpConstant %float 0.00100000005
+       %1002 = OpUndef %float
+       %1003 = OpUndef %uint
+       %1004 = OpUndef %bool
+       %1005 = OpUndef %v2uint
+       %1006 = OpUndef %24
+       %1007 = OpUndef %v4uint
+       %1008 = OpUndef %v4float
+       %1009 = OpUndef %v3uint
+       %1010 = OpUndef %16
+       %1011 = OpUndef %12
+       %1012 = OpUndef %35
+       %1013 = OpUndef %361
+       %1014 = OpUndef %v3float
+       %1015 = OpUndef %31
+          %4 = OpFunction %void None %3
+          %5 = OpLabel
+               OpSelectionMerge %927 None
+               OpBranchConditional %false %976 %927
+        %927 = OpLabel
+               OpSelectionMerge %975 None
+               OpBranchConditional %true %950 %975
+        %950 = OpLabel
+               OpBranch %951
+        %951 = OpLabel
+        %408 = OpPhi %uint %409 %959 %uint_0 %950
+               OpLoopMerge %974 %959 None
+               OpBranch %952
+        %952 = OpLabel
+        %410 = OpUGreaterThanEqual %bool %408 %uint_4
+               OpSelectionMerge %953 None
+               OpBranchConditional %410 %973 %953
+        %953 = OpLabel
+               OpSelectionMerge %958 None
+               OpBranchConditional %true %954 %958
+        %954 = OpLabel
+               OpSelectionMerge %957 None
+               OpBranchConditional %true %955 %957
+        %955 = OpLabel
+        %543 = OpAccessChain %_ptr_UniformConstant_35 %38 %uint_1
+        %546 = OpLoad %35 %543
+               OpSelectionMerge %956 None
+               OpBranchConditional %1004 %960 %956
+        %956 = OpLabel
+               OpBranch %957
+        %957 = OpLabel
+               OpBranch %958
+        %958 = OpLabel
+        %409 = OpIAdd %uint %408 %uint_1
+               OpBranch %959
+        %959 = OpLabel
+               OpBranch %951
+        %960 = OpLabel
+               OpSelectionMerge %962 None
+               OpBranchConditional %true %961 %962
+        %961 = OpLabel
+        %603 = OpSampledImage %361 %1011 %546
+        %604 = OpImageSampleExplicitLod %v4float %603 %1014 Lod %float_0
+        %606 = OpCompositeExtract %float %604 0
+               OpBranch %962
+        %962 = OpLabel
+        %611 = OpPhi %float %606 %961 %float_1 %960
+        %855 = OpFDiv %float %611 %float_0
+               OpBranch %974
+        %973 = OpLabel
+               OpBranch %974
+        %974 = OpLabel
+        %860 = OpPhi %float %float_0 %973 %855 %962
+        %870 = OpSelect %float %false %float_0 %860
+               OpBranch %975
+        %975 = OpLabel
+        %876 = OpPhi %float %870 %974 %float_0 %927
+        %915 = OpBitcast %uint %876
+        %919 = OpCompositeConstruct %v4uint %uint_1 %915 %uint_1 %uint_1
+               OpImageWrite %1015 %uint_1 %919 NonPrivateTexel
+               OpReturn
+        %976 = OpLabel
+               OpReturn
+               OpFunctionEnd

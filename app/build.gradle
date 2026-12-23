@@ -137,7 +137,8 @@ def variantSuffixes = rootProject.file('tools/release/variants.txt').readLines()
     .collect { def f = it.trim().split(/\s+/); "${f[1]}=${f[2] == '-' ? '' : f[2]}" }
     .join(';')
 
-def maliBridgeVersion = (gitValue(['-C', 'external/MaliBridge', 'describe', '--tags', '--match', 'v[0-9]*']) ?: '').replace('"', '')
+def maliBridgeVersion = rootProject.file('tools/malibridge/release.env').readLines()
+    .find { it.startsWith('MALIBRIDGE_VERSION=') }.split('=', 2)[1].trim()
 // Side-by-side builds, such as the MaliBridge test build: another applicationId, so the APK installs
 // next to the standard app, and its own launcher name. DROIDDECK_APP_ID_SUFFIX (-Pdroiddeck.appIdSuffix,
 // e.g. ".mali") is appended to com.droiddeck.launcher; DROIDDECK_APPLICATION_ID (-Pdroiddeck.applicationId)
@@ -445,9 +446,17 @@ def stageSessionScripts = tasks.register('stageSessionScripts', Exec) {
 tasks.named('preBuild').configure { dependsOn(stageSessionScripts) }
 
 def runtimeAssetsDir = layout.buildDirectory.dir('runtimeAssets')
+// Nexus: tools/nexus.sh reuses a prepared runtime, whose bridge client may be another version than the server built here.
+// It passes the client it built from the same source. The prepared files stay as build_local.sh left them.
+def vkbridgeClientDir = project.findProperty('vkbridgeClientDir')
+def vkbridgeClientFiles = ['usr/local/lib/vkbridge/**', 'usr/local/share/vkbridge/**', 'usr/local/bin/droiddeck-vkbridge-smoke']
 def stageRuntimeAssets = tasks.register('stageRuntimeAssets', Sync) {
     dependsOn(stageSessionScripts)
-    from(layout.projectDirectory.dir('src/main/assets')) { exclude 'pulseaudio.tzst' }
+    from(layout.projectDirectory.dir('src/main/assets')) {
+        exclude 'pulseaudio.tzst'
+        if (vkbridgeClientDir) exclude vkbridgeClientFiles.collect { 'linuxfs/' + it }
+    }
+    if (vkbridgeClientDir) from(rootProject.file(vkbridgeClientDir)) { include vkbridgeClientFiles; into('linuxfs') }
     from(rootProject.file('tools/linuxfs/innoextract'))
     from(rootProject.file('tools')) { include 'droiddeckctl', 'droiddeck-scenario', 'adb_device.py', 'proot_profile.py'; into('agent/ctl') }
     from(rootProject.file('tools/agent/AGENTS.md')) { into('agent/ctl') }
@@ -518,8 +527,20 @@ def verifyRuntimeInputs = tasks.register('verifyRuntimeInputs', Exec) {
         ?: localBuildOptions.getProperty('droiddeck.allowStaleRuntime', 'false')).toString().toBoolean()
     commandLine([pythonExecutable, 'tools/release/runtime_inputs.py', 'verify'] + (allowStale ? ['--allow-stale-sources'] : []))
 }
+def verifyVkBridgeClient = tasks.register('verifyVkBridgeClient') {
+    dependsOn(stageRuntimeAssets)
+    def stamp = runtimeAssetsDir.map { it.file('linuxfs/usr/local/share/vkbridge/version') }
+    doLast {
+        def file = stamp.get().asFile
+        def version = file.isFile() ? file.text.trim() : 'an older version'
+        if (version != maliBridgeVersion) {
+            throw new GradleException("The runtime holds the MaliBridge client of ${version} and the server is ${maliBridgeVersion}. " +
+                'Build with tools/nexus.sh, or run tools/build_local.sh.')
+        }
+    }
+}
 tasks.configureEach { task ->
-    if (task.name in ['packageDebug', 'packageRelease']) task.dependsOn(verifyRuntimeInputs)
+    if (task.name in ['packageDebug', 'packageRelease']) task.dependsOn(verifyRuntimeInputs, verifyVkBridgeClient)
 }
 
 def rustCrateDir = layout.projectDirectory.dir('src/main/rust/stores')
@@ -554,7 +575,8 @@ def buildRustStores = tasks.register('buildRustStores', Exec) {
 if (!skipRust) android.sourceSets.main.jniLibs.srcDir(rustJniLibsDir)
 tasks.named('preBuild').configure { dependsOn(buildRustStores) }
 
-def maliBridgeDir = rootProject.file('external/MaliBridge')
+def maliBridgeDir = rootProject.file('third_party/MaliBridge')
+def maliBridgeServerScript = rootProject.file('tools/malibridge/build-server.sh')
 def vkbridgeJniLibsDir = layout.buildDirectory.dir('vkbridgeJniLibs')
 def buildVkBridgeServer = tasks.register('buildVkBridgeServer', Exec) {
     description = 'Builds the Vulkan bridge server (libvkbridge_server.so) with the NDK.'
@@ -562,10 +584,11 @@ def buildVkBridgeServer = tasks.register('buildVkBridgeServer', Exec) {
     inputs.dir(new File(maliBridgeDir, 'server'))
     inputs.dir(new File(maliBridgeDir, 'third_party'))
     inputs.file(new File(maliBridgeDir, 'scripts/build-server-android.sh'))
-    // The libraries carry the bridge's git describe (VKB_GIT): a new tag on the same commit rebuilds them.
+    inputs.file(maliBridgeServerScript)
+    // The libraries carry the version (VKB_GIT).
     inputs.property('maliBridgeVersion', maliBridgeVersion)
     outputs.dir(vkbridgeJniLibsDir)
-    commandLine 'bash', new File(maliBridgeDir, 'scripts/build-server-android.sh').absolutePath,
+    commandLine 'bash', maliBridgeServerScript.absolutePath,
         android.ndkDirectory.absolutePath, vkbridgeJniLibsDir.get().asFile.absolutePath
 }
 android.sourceSets.main.jniLibs.srcDir(vkbridgeJniLibsDir)

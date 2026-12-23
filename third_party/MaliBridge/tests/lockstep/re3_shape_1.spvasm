@@ -1,0 +1,105 @@
+; auto lockstep, look-alike of RE3's cs.889d027a (hand written, our own text): the Vulkan memory model (NonPrivatePointer accesses), a 32-wide group,
+; a ballot word zeroed at the top of every iteration, ORed with 0 by the lanes past the end, its popcount added to a running count that every
+; invocation stores after the loop. Must be rewritten with no preset, with control barriers 24840 (the model's MakeAvailable|MakeVisible) inside.
+               OpCapability Shader
+               OpCapability VulkanMemoryModel
+               OpMemoryModel Logical Vulkan
+               OpEntryPoint GLCompute %main "main" %lid
+               OpExecutionMode %main LocalSize 32 1 1
+               OpDecorate %lid BuiltIn LocalInvocationId
+               OpMemberDecorate %U 0 Offset 0
+               OpDecorate %U Block
+               OpDecorate %u DescriptorSet 0
+               OpDecorate %u Binding 1
+               OpDecorate %rta ArrayStride 4
+               OpMemberDecorate %B 0 Offset 0
+               OpMemberDecorate %B 1 Offset 4
+               OpDecorate %B Block
+               OpDecorate %b DescriptorSet 0
+               OpDecorate %b Binding 0
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+       %uint = OpTypeInt 32 0
+     %v3uint = OpTypeVector %uint 3
+     %pv3in = OpTypePointer Input %v3uint
+        %lid = OpVariable %pv3in Input
+     %uint_0 = OpConstant %uint 0
+     %uint_1 = OpConstant %uint 1
+    %uint_31 = OpConstant %uint 31
+    %uint_32 = OpConstant %uint 32
+       %puin = OpTypePointer Input %uint
+          %U = OpTypeStruct %uint
+        %pUu = OpTypePointer Uniform %U
+          %u = OpVariable %pUu Uniform
+      %pUuint = OpTypePointer Uniform %uint
+       %bool = OpTypeBool
+       %pwg = OpTypePointer Workgroup %uint
+          %g = OpVariable %pwg Workgroup
+        %rta = OpTypeRuntimeArray %uint
+          %B = OpTypeStruct %uint %rta
+        %pSB = OpTypePointer StorageBuffer %B
+          %b = OpVariable %pSB StorageBuffer
+      %pSBu = OpTypePointer StorageBuffer %uint
+       %main = OpFunction %void None %fn
+      %entry = OpLabel
+       %tidp = OpAccessChain %puin %lid %uint_0
+        %tid = OpLoad %uint %tidp
+         %np = OpAccessChain %pUuint %u %uint_0
+          %n = OpLoad %uint %np
+               OpBranch %head
+       %head = OpLabel
+        %cnt = OpPhi %uint %uint_0 %entry %cnt2 %cont
+          %i = OpPhi %uint %tid %entry %i2 %cont
+               OpLoopMerge %done %cont None
+               OpBranch %body
+       %body = OpLabel
+               OpStore %g %uint_0 NonPrivatePointer
+         %in = OpULessThan %bool %i %n
+               OpSelectionMerge %m1 None
+               OpBranchConditional %in %rd %m1
+         %rd = OpLabel
+        %ip = OpAccessChain %pSBu %b %uint_1 %i
+         %vv = OpLoad %uint %ip
+               OpBranch %m1
+         %m1 = OpLabel
+          %v = OpPhi %uint %vv %rd %uint_0 %body
+       %keep = OpINotEqual %bool %v %uint_0
+        %lane = OpBitwiseAnd %uint %tid %uint_31
+        %bit = OpShiftLeftLogical %uint %uint_1 %lane
+       %bit2 = OpSelect %uint %keep %bit %uint_0
+          %o = OpAtomicOr %uint %g %uint_1 %uint_0 %bit2
+          %m = OpLoad %uint %g NonPrivatePointer
+               OpSelectionMerge %m2 None
+               OpBranchConditional %keep %wr %m2
+         %wr = OpLabel
+         %lt = OpISub %uint %bit %uint_1
+         %pm = OpBitwiseAnd %uint %m %lt
+         %pc = OpBitCount %uint %pm
+         %at = OpIAdd %uint %cnt %pc
+         %op = OpAccessChain %pSBu %b %uint_1 %at
+               OpStore %op %v
+               OpBranch %m2
+         %m2 = OpLabel
+         %mc = OpBitCount %uint %m
+       %cnt2 = OpIAdd %uint %cnt %mc
+       %last = OpULessThanEqual %bool %n %i
+               OpSelectionMerge %m3 None
+               OpBranchConditional %last %out %m3
+        %out = OpLabel
+               OpBranch %done
+         %m3 = OpLabel
+         %i2 = OpIAdd %uint %i %uint_32
+               OpBranch %cont
+       %cont = OpLabel
+               OpBranch %head
+       %done = OpLabel
+         %t0 = OpIEqual %bool %tid %uint_0
+         %tp = OpAccessChain %pSBu %b %uint_1 %tid
+               OpStore %tp %cnt2
+               OpSelectionMerge %end None
+               OpBranchConditional %t0 %wt %end
+         %wt = OpLabel
+               OpBranch %end
+        %end = OpLabel
+               OpReturn
+               OpFunctionEnd
