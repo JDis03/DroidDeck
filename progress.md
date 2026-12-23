@@ -1,3 +1,8 @@
+## 2026-12-22 22:26 — nexus
+**Summary**: Installed the APK with the Battle.net Stop fix on the main phone through the tunnel; waiting for the user's test.
+**Verified**: adb install Success, lastUpdateTime 22:26:03, app IDLE; SessionFiles.stage read: scripts are copied at session start. The Stop itself is not tested on the phone yet.
+**Completed**: none
+---
 ## 2026-12-22 22:21 — nexus
 **Summary**: Stop closes WoW from Battle.net (PR #3 fixed and moved to nexus-pr1), APK built; upstream patches and issue draft for MaliBridge prepared, not posted.
 **Verified**: test_game_close 43 pass, test_droiddeck_agent* 76 pass; the real close_game against a test Wow-ARM64.exe in a Wine 11.23 virtual desktop: closed after its 3 s of saving; APK 20261222-2220 built and holds the new agent; both patches apply to the v0.5.7 import. Not tested on a phone or with Proton.
