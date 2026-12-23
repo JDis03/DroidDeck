@@ -445,9 +445,17 @@ def stageSessionScripts = tasks.register('stageSessionScripts', Exec) {
 tasks.named('preBuild').configure { dependsOn(stageSessionScripts) }
 
 def runtimeAssetsDir = layout.buildDirectory.dir('runtimeAssets')
+// Nexus: tools/nexus.sh passes the DXVK for Mali that tools/linuxfs/dxvk-mali.env pins, because it reuses a prepared runtime
+// that may hold another version. The prepared files stay as build_local.sh left them.
+def dxvkMaliDir = project.findProperty('dxvkMaliDir')
+def dxvkMaliAssets = 'linuxfs/usr/local/lib/droiddeck/dxvk-mali-arm64x'
 def stageRuntimeAssets = tasks.register('stageRuntimeAssets', Sync) {
     dependsOn(stageSessionScripts)
-    from(layout.projectDirectory.dir('src/main/assets')) { exclude 'pulseaudio.tzst' }
+    from(layout.projectDirectory.dir('src/main/assets')) {
+        exclude 'pulseaudio.tzst'
+        if (dxvkMaliDir) exclude "${dxvkMaliAssets}/**"
+    }
+    if (dxvkMaliDir) from(rootProject.file(dxvkMaliDir)) { include '*.dll'; into(dxvkMaliAssets) }
     from(rootProject.file('tools/linuxfs/innoextract'))
     from(rootProject.file('tools')) { include 'droiddeckctl', 'droiddeck-scenario', 'adb_device.py', 'proot_profile.py'; into('agent/ctl') }
     from(rootProject.file('tools/agent/AGENTS.md')) { into('agent/ctl') }
