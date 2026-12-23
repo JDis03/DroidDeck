@@ -1,3 +1,8 @@
+## 2026-12-23 11:28 — nexus
+**Summary**: Reviewed DroidDeck PR #6 and built a test APK with DXVK 3.2.1 compiled on this PC; waiting for the user's in-game A/B. nexus-pr1 unchanged.
+**Verified**: nexus.sh compilar OK; the 5 DLLs inside the APK are identical to the local build; test_nexus* 30 tests pass; not installed (phone not connected), not run in game.
+**Completed**: none
+---
 ## 2026-12-23 09:44 — nexus
 **Summary**: Todo 1718 confirmed in game: WoW started from Battle.net runs on DXVK v3.1.1-mali-arm64x with Nexus 9fc8c3470.
 **Verified**: Main phone, session 2026-12-23-04-battle-net (09:21-09:28): Wow-arm64_dxgi.log says DXVK v3.1.1-mali-arm64x; sha256 of d3d11, dxgi, d3d9, d3d10core in Battle.net's system32 match our DLLs; Proton returned 0.
