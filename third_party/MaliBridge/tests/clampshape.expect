@@ -1,0 +1,9 @@
+# clampshape_test.sh: expected lines of "shmbarrier_corpus -3 -L" (level 3 + lockstep, the =all preset) for the original AND its
+# heap-clamped twin: <module name>: <the line up to the first ';'>. Modules not listed are only compared original = twin.
+# Source: 11-26 (the 11-23 proof's counts for RE Village's dxil-spirv loops).
+dxilloop.spv: 0 control, 3 inside, 0 entry, 0 memory
+dxilclamp.spv: 0 control, 3 inside, 0 entry, 0 memory
+re8_99d62dbb.spv: 0 control, 3 inside, 0 entry, 0 memory
+re8_b287b539.spv: 0 control, 9 inside, 2 entry, 3 memory
+re8_bdafe995.spv: 0 control, 3 inside, 0 entry, 0 memory
+re8_3478d487.spv: 0 control, 9 inside, 2 entry, 3 memory

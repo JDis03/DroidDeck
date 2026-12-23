@@ -1,0 +1,118 @@
+; shm_barrier + lockstep: vkd3d-proton's (dxil-spirv's) shape of a 32-lane ballot loop (RE Village's draw-list compaction, c265/bb9c
+; on a Mali-G925 tablet 11-22; RE2/RE3/DMC5's DXVK shape is lockstep.spvasm). A do-while: the header clears a shared word and tests
+; c = (i < n); the work is guarded by c; after the guard every lane ORs its bit in and reads the word back (a ballot by shared memory);
+; the continue block steps i by 32 and branches on c back to the header or to the merge. n comes from a uniform texel buffer at an
+; index from a push constant (BroadcastFirst'ed, as vkd3d does) and a NonWritable storage buffer of offsets.
+; Expected: lockstep 1 loop (shape B); level 3 then puts control barriers inside the loop; level 2 alone: memory barriers only.
+               OpCapability Shader
+               OpCapability SampledBuffer
+               OpCapability GroupNonUniform
+               OpCapability GroupNonUniformBallot
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint GLCompute %main "main" %lid %wgid
+               OpExecutionMode %main LocalSize 32 1 1
+               OpDecorate %lid BuiltIn LocalInvocationId
+               OpDecorate %wgid BuiltIn WorkgroupId
+               OpDecorate %Off Block
+               OpMemberDecorate %Off 0 Offset 0
+               OpDecorate %offarr ArrayStride 8
+               OpDecorate %offs DescriptorSet 1
+               OpDecorate %offs Binding 1
+               OpDecorate %offs NonWritable
+               OpDecorate %Out Block
+               OpMemberDecorate %Out 0 Offset 0
+               OpDecorate %outarr ArrayStride 4
+               OpDecorate %out DescriptorSet 0
+               OpDecorate %out Binding 0
+               OpDecorate %tex DescriptorSet 2
+               OpDecorate %tex Binding 0
+               OpDecorate %P Block
+               OpMemberDecorate %P 0 Offset 0
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+       %bool = OpTypeBool
+       %uint = OpTypeInt 32 0
+      %v2uint = OpTypeVector %uint 2
+      %v3uint = OpTypeVector %uint 3
+      %v4uint = OpTypeVector %uint 4
+     %uint_0 = OpConstant %uint 0
+     %uint_1 = OpConstant %uint 1
+     %uint_2 = OpConstant %uint 2
+     %uint_3 = OpConstant %uint 3
+    %uint_31 = OpConstant %uint 31
+    %uint_32 = OpConstant %uint 32
+     %offarr = OpTypeRuntimeArray %v2uint
+        %Off = OpTypeStruct %offarr
+       %pOff = OpTypePointer StorageBuffer %Off
+       %pOv2 = OpTypePointer StorageBuffer %v2uint
+       %offs = OpVariable %pOff StorageBuffer
+     %outarr = OpTypeRuntimeArray %uint
+        %Out = OpTypeStruct %outarr
+       %pOut = OpTypePointer StorageBuffer %Out
+        %pOu = OpTypePointer StorageBuffer %uint
+        %out = OpVariable %pOut StorageBuffer
+        %img = OpTypeImage %uint Buffer 0 0 0 1 Unknown
+       %pImg = OpTypePointer UniformConstant %img
+        %tex = OpVariable %pImg UniformConstant
+          %P = OpTypeStruct %uint
+         %pP = OpTypePointer PushConstant %P
+        %pPu = OpTypePointer PushConstant %uint
+         %pc = OpVariable %pP PushConstant
+       %pIn3 = OpTypePointer Input %v3uint
+       %pInu = OpTypePointer Input %uint
+        %lid = OpVariable %pIn3 Input
+       %wgid = OpVariable %pIn3 Input
+        %pWG = OpTypePointer Workgroup %uint
+          %g = OpVariable %pWG Workgroup
+       %main = OpFunction %void None %fn
+      %entry = OpLabel
+         %lx = OpAccessChain %pInu %lid %uint_0
+        %tid = OpLoad %uint %lx
+         %wx = OpAccessChain %pInu %wgid %uint_0
+         %wg = OpLoad %uint %wx
+         %pa = OpAccessChain %pPu %pc %uint_0
+         %p0 = OpLoad %uint %pa
+         %pb = OpGroupNonUniformBroadcastFirst %uint %uint_3 %p0
+         %op = OpAccessChain %pOv2 %offs %uint_0 %pb
+         %ov = OpLoad %v2uint %op
+         %o0 = OpCompositeExtract %uint %ov 0
+         %ti = OpLoad %img %tex
+         %ix = OpIAdd %uint %wg %o0
+         %hf = OpImageFetch %v4uint %ti %ix
+          %n = OpCompositeExtract %uint %hf 0
+        %bit = OpShiftLeftLogical %uint %uint_1 %tid
+               OpBranch %hdr
+        %hdr = OpLabel
+          %i = OpPhi %uint %tid %entry %i2 %cont
+        %acc = OpPhi %uint %uint_0 %entry %acc2 %cont
+               OpStore %g %uint_0
+          %c = OpULessThan %bool %i %n
+               OpLoopMerge %mrg %cont None
+               OpBranch %body
+       %body = OpLabel
+               OpSelectionMerge %join None
+               OpBranchConditional %c %work %skip
+       %skip = OpLabel
+               OpBranch %join
+       %work = OpLabel
+         %wv = OpIAdd %uint %ix %i
+         %wf = OpImageFetch %v4uint %ti %wv
+         %w0 = OpCompositeExtract %uint %wf 0
+               OpBranch %join
+       %join = OpLabel
+          %v = OpPhi %uint %w0 %work %uint_0 %skip
+         %nz = OpINotEqual %bool %v %uint_0
+         %b1 = OpSelect %uint %nz %bit %uint_0
+         %ao = OpAtomicOr %uint %g %uint_2 %uint_0 %b1
+         %gv = OpLoad %uint %g
+         %bc = OpBitCount %uint %gv
+               OpBranch %cont
+       %cont = OpLabel
+       %acc2 = OpIAdd %uint %acc %bc
+         %i2 = OpIAdd %uint %i %uint_32
+               OpBranchConditional %c %hdr %mrg
+        %mrg = OpLabel
+         %o1 = OpAccessChain %pOu %out %uint_0 %tid
+               OpStore %o1 %acc
+               OpReturn
+               OpFunctionEnd

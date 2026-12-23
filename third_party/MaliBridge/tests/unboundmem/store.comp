@@ -1,0 +1,5 @@
+#version 450
+// unboundmem_check: every texel of an 8x8 R32UI storage image gets 1000 + its index
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0, r32ui) uniform writeonly uimage2D dst;
+void main() { imageStore(dst, ivec2(gl_GlobalInvocationID.xy), uvec4(1000u + gl_GlobalInvocationID.y * 8u + gl_GlobalInvocationID.x)); }

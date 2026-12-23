@@ -1,0 +1,16 @@
+#version 450
+// lowva corpus: raw-address writes in loops, branches and an atomic exchange/compare-exchange whose results are used.
+#extension GL_EXT_buffer_reference : require
+layout(local_size_x = 64) in;
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U { uint v[]; };
+layout(push_constant) uniform P { U a; U b; uint n; } pc;
+void main()
+{
+    uint i = gl_LocalInvocationIndex, acc = 0u;
+    for (uint k = 0u; k < pc.n; k++) {
+        pc.a.v[i * 4u + k] = k;
+        if ((k & 1u) != 0u) acc += atomicExchange(pc.b.v[k], i);
+        else acc += atomicCompSwap(pc.b.v[k + 64u], 0u, i);
+    }
+    if (acc > 3u) pc.b.v[i] = acc;
+}

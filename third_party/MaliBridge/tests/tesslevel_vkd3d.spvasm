@@ -1,0 +1,104 @@
+; tesslevel_corpus: a TCS in vkd3d-proton's shape (SPIR-V 1.6, Vulkan memory model): hull_main per control point, a
+; barrier, then patch_main in invocation 0, which writes the tess levels and then clamps them (load, NClamp 0..64, store)
+               OpCapability Shader
+               OpCapability Tessellation
+               OpCapability VulkanMemoryModel
+          %e = OpExtInstImport "GLSL.std.450"
+               OpMemoryModel Logical Vulkan
+               OpEntryPoint TessellationControl %main "main" %in_pos %out_pos %iid %outer %inner
+               OpExecutionMode %main Triangles
+               OpExecutionMode %main SpacingFractionalOdd
+               OpExecutionMode %main VertexOrderCw
+               OpExecutionMode %main OutputVertices 3
+               OpDecorate %in_pos Location 0
+               OpDecorate %out_pos Location 0
+               OpDecorate %iid BuiltIn InvocationId
+               OpDecorate %outer BuiltIn TessLevelOuter
+               OpDecorate %outer Patch
+               OpDecorate %inner BuiltIn TessLevelInner
+               OpDecorate %inner Patch
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+       %bool = OpTypeBool
+      %float = OpTypeFloat 32
+       %uint = OpTypeInt 32 0
+     %uint_0 = OpConstant %uint 0
+     %uint_1 = OpConstant %uint 1
+     %uint_2 = OpConstant %uint 2
+     %uint_3 = OpConstant %uint 3
+     %uint_4 = OpConstant %uint 4
+    %uint_32 = OpConstant %uint 32
+  %uint_4104 = OpConstant %uint 4104
+    %v4float = OpTypeVector %float 4
+   %arr_in = OpTypeArray %v4float %uint_32
+   %arr_out = OpTypeArray %v4float %uint_3
+     %arr_f4 = OpTypeArray %float %uint_4
+     %arr_f2 = OpTypeArray %float %uint_2
+    %pin_arr = OpTypePointer Input %arr_in
+   %pout_arr = OpTypePointer Output %arr_out
+     %pin_v4 = OpTypePointer Input %v4float
+    %pout_v4 = OpTypePointer Output %v4float
+   %pin_uint = OpTypePointer Input %uint
+    %pout_f4 = OpTypePointer Output %arr_f4
+    %pout_f2 = OpTypePointer Output %arr_f2
+     %pout_f = OpTypePointer Output %float
+     %in_pos = OpVariable %pin_arr Input
+    %out_pos = OpVariable %pout_arr Output
+        %iid = OpVariable %pin_uint Input
+      %outer = OpVariable %pout_f4 Output
+      %inner = OpVariable %pout_f2 Output
+    %float_0 = OpConstant %float 0
+    %float_7 = OpConstant %float 7
+   %float_64 = OpConstant %float 64
+       %main = OpFunction %void None %fn
+         %l0 = OpLabel
+         %c0 = OpFunctionCall %void %hull_main
+         %i0 = OpLoad %uint %iid
+         %eq = OpIEqual %bool %i0 %uint_0
+               OpControlBarrier %uint_2 %uint_2 %uint_4104
+               OpSelectionMerge %lm None
+               OpBranchConditional %eq %lp %lm
+         %lp = OpLabel
+         %c1 = OpFunctionCall %void %patch_main
+               OpBranch %lm
+         %lm = OpLabel
+               OpReturn
+               OpFunctionEnd
+  %hull_main = OpFunction %void None %fn
+         %h0 = OpLabel
+         %hi = OpLoad %uint %iid
+         %ip = OpAccessChain %pin_v4 %in_pos %hi
+          %v = OpLoad %v4float %ip
+         %op = OpAccessChain %pout_v4 %out_pos %hi
+               OpStore %op %v
+               OpReturn
+               OpFunctionEnd
+ %patch_main = OpFunction %void None %fn
+         %p0 = OpLabel
+         %o0 = OpAccessChain %pout_f %outer %uint_0
+               OpStore %o0 %float_7
+         %o1 = OpAccessChain %pout_f %outer %uint_1
+               OpStore %o1 %float_7
+         %o2 = OpAccessChain %pout_f %outer %uint_2
+               OpStore %o2 %float_7
+         %n0 = OpAccessChain %pout_f %inner %uint_0
+               OpStore %n0 %float_7
+         %r0 = OpAccessChain %pout_f %outer %uint_0
+         %x0 = OpLoad %float %r0
+         %y0 = OpExtInst %float %e NClamp %x0 %float_0 %float_64
+         %w0 = OpAccessChain %pout_f %outer %uint_0
+               OpStore %w0 %y0
+         %r1 = OpAccessChain %pout_f %outer %uint_1
+         %x1 = OpLoad %float %r1
+         %y1 = OpExtInst %float %e NClamp %x1 %float_0 %float_64
+               OpStore %r1 %y1
+         %r2 = OpAccessChain %pout_f %outer %uint_2
+         %x2 = OpLoad %float %r2
+         %y2 = OpExtInst %float %e NClamp %x2 %float_0 %float_64
+               OpStore %r2 %y2
+         %r3 = OpAccessChain %pout_f %inner %uint_0
+         %x3 = OpLoad %float %r3
+         %y3 = OpExtInst %float %e NClamp %x3 %float_0 %float_64
+               OpStore %r3 %y3
+               OpReturn
+               OpFunctionEnd

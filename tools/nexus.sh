@@ -8,6 +8,7 @@ home_dir=${NEXUS_HOME:-"${HOME}/Nexus"}
 apks_dir=${home_dir}/apks
 tunnel_file=${home_dir}/tunel
 keep_apks=3
+bridge_client=${repo_root}/app/build/vkbridge-client
 built_apk=${repo_root}/app/build/outputs/apk/debug/app-debug.apk
 
 export ANDROID_HOME=${ANDROID_HOME:-"${HOME}/Android/Sdk"}
@@ -61,6 +62,20 @@ no_game_running() {
     fi
 }
 
+# The Linux half of MaliBridge, from the same source as the server Gradle builds: the prepared runtime may hold an older one.
+# Same image as build_local.sh; NEXUS_ARM_CC names a local cross compiler instead.
+build_bridge_client() {
+    rm -rf -- "${bridge_client}"
+    if [[ -n "${NEXUS_ARM_CC:-}" ]]; then
+        "${repo_root}/tools/malibridge/build-client.sh" "${bridge_client}" "${NEXUS_ARM_CC}"
+        return
+    fi
+    . "${repo_root}/tools/docker_platform.sh"
+    mkdir -p "${bridge_client}" && python3 "${repo_root}/tools/docker_preflight.py" "${DROIDDECK_BUILD_IMAGE}" &&
+        docker run --rm --platform "${docker_platform}" --user "$(id -u):$(id -g)" -v "${repo_root}:/src" -w /src \
+            "${DROIDDECK_BUILD_IMAGE}" tools/malibridge/build-client.sh app/build/vkbridge-client
+}
+
 compile() {
     local launcher=${NEXUS_FOREVERPLUS_EXE:-${repo_root}/private/foreverplus/ForeverPlus-Mali.exe}
     local asset=${repo_root}/app/src/main/assets/foreverplus/ForeverPlus-Mali.exe
@@ -72,8 +87,15 @@ compile() {
     [[ -f "${asset}" ]] || echo "Aviso: este APK no llevará el launcher de WoW Forever+."
     mkdir -p "${home_dir}" || return 1
     say "Compilando (no muestra avance; detalle en ${home_dir}/compilacion.log)"
+    . "${repo_root}/tools/malibridge/release.env" || return 1
+    echo "Puente:     MaliBridge ${MALIBRIDGE_VERSION}"
+    if ! build_bridge_client >"${home_dir}/compilacion.log" 2>&1; then
+        tail -20 "${home_dir}/compilacion.log" >&2
+        fail "No pude compilar la parte de Linux de MaliBridge. Necesita Docker abierto, igual que tools/build_local.sh."
+        return 1
+    fi
     # The runtime prepared on this PC is reused: build_local.sh deletes it and stops at the gamescope pin mismatch.
-    if (cd "${repo_root}" && ./gradlew --console=plain -PskipRust=true -PallowStaleRuntime=true :app:assembleDebug) >"${home_dir}/compilacion.log" 2>&1; then
+    if (cd "${repo_root}" && ./gradlew --console=plain -PskipRust=true -PallowStaleRuntime=true -PvkbridgeClientDir="${bridge_client}" :app:assembleDebug) >>"${home_dir}/compilacion.log" 2>&1; then
         return 0
     fi
     grep -E '^e: |What went wrong|^> |error:|FAILED' "${home_dir}/compilacion.log" | tail -20 >&2

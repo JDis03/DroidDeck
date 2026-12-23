@@ -1,0 +1,27 @@
+; tesslevel_corpus: a TCS whose tess level pointer is copied (OpCopyObject) before its load: left as it is (-1)
+               OpCapability Shader
+               OpCapability Tessellation
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint TessellationControl %main "main" %outer
+               OpExecutionMode %main OutputVertices 3
+               OpDecorate %outer BuiltIn TessLevelOuter
+               OpDecorate %outer Patch
+       %void = OpTypeVoid
+      %float = OpTypeFloat 32
+       %uint = OpTypeInt 32 0
+     %uint_0 = OpConstant %uint 0
+     %uint_4 = OpConstant %uint 4
+     %arr_f4 = OpTypeArray %float %uint_4
+    %pout_f4 = OpTypePointer Output %arr_f4
+     %pout_f = OpTypePointer Output %float
+         %fn = OpTypeFunction %void
+      %outer = OpVariable %pout_f4 Output
+    %float_3 = OpConstant %float 3
+       %main = OpFunction %void None %fn
+         %l0 = OpLabel
+         %r0 = OpAccessChain %pout_f %outer %uint_0
+               OpStore %r0 %float_3
+         %cp = OpCopyObject %pout_f %r0
+         %x = OpLoad %float %cp
+               OpReturn
+               OpFunctionEnd

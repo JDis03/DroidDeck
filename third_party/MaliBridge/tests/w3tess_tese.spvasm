@@ -1,0 +1,50 @@
+; w3tess_check: tessellation evaluation shader in dxil-spirv's shape: loose arrayed gl_in Position, loose gl_Position out
+               OpCapability Shader
+               OpCapability Tessellation
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint TessellationEvaluation %main "main" %in_pos %pos %tc
+               OpExecutionMode %main Triangles
+               OpExecutionMode %main SpacingEqual
+               OpExecutionMode %main VertexOrderCcw
+               OpDecorate %in_pos BuiltIn Position
+               OpDecorate %pos BuiltIn Position
+               OpDecorate %tc BuiltIn TessCoord
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+      %float = OpTypeFloat 32
+        %int = OpTypeInt 32 1
+       %uint = OpTypeInt 32 0
+    %uint_32 = OpConstant %uint 32
+    %v3float = OpTypeVector %float 3
+    %v4float = OpTypeVector %float 4
+     %arr_v4 = OpTypeArray %v4float %uint_32
+    %pin_arr = OpTypePointer Input %arr_v4
+     %pin_v4 = OpTypePointer Input %v4float
+     %pin_v3 = OpTypePointer Input %v3float
+    %pout_v4 = OpTypePointer Output %v4float
+     %in_pos = OpVariable %pin_arr Input
+        %pos = OpVariable %pout_v4 Output
+         %tc = OpVariable %pin_v3 Input
+      %int_0 = OpConstant %int 0
+      %int_1 = OpConstant %int 1
+      %int_2 = OpConstant %int 2
+       %main = OpFunction %void None %fn
+          %l = OpLabel
+          %t = OpLoad %v3float %tc
+         %t0 = OpCompositeExtract %float %t 0
+         %t1 = OpCompositeExtract %float %t 1
+         %t2 = OpCompositeExtract %float %t 2
+        %a0 = OpAccessChain %pin_v4 %in_pos %int_0
+        %a1 = OpAccessChain %pin_v4 %in_pos %int_1
+        %a2 = OpAccessChain %pin_v4 %in_pos %int_2
+        %p0 = OpLoad %v4float %a0
+        %p1 = OpLoad %v4float %a1
+        %p2 = OpLoad %v4float %a2
+        %w0 = OpVectorTimesScalar %v4float %p0 %t0
+        %w1 = OpVectorTimesScalar %v4float %p1 %t1
+        %w2 = OpVectorTimesScalar %v4float %p2 %t2
+       %s01 = OpFAdd %v4float %w0 %w1
+         %p = OpFAdd %v4float %s01 %w2
+               OpStore %pos %p
+               OpReturn
+               OpFunctionEnd

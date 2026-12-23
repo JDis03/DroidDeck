@@ -15,7 +15,7 @@
 
 # Worktrees and shared machines
 
-- After `git worktree add`, run `git submodule update --init --recursive`. Without it, `buildVkBridgeServer` fails on missing `external/MaliBridge`. Do not commit the `tools/syncthing/syncthing-android` pointer the build dirties.
+- After `git worktree add`, run `git submodule update --init --recursive`. MaliBridge is not a submodule: `third_party/MaliBridge` is upstream's source archive, unmodified, pinned in `tools/malibridge/release.env`. Do not commit the `tools/syncthing/syncthing-android` pointer the build dirties.
 - Other agents may be building on the same machine. Never run `./gradlew --stop` or kill Gradle/Kotlin daemons you did not start. If you need isolation, use `GRADLE_USER_HOME=<own dir> GRADLE_RO_DEP_CACHE=$HOME/.gradle/caches`.
 
 # Driving the app and device

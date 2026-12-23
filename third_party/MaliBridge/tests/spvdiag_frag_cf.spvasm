@@ -1,0 +1,59 @@
+; spvdiag_unit: a fragment shader with control flow, a local variable, a helper function, a discard and decorated / named
+; intermediate values (dxil-spirv's RelaxedPrecision / NoContraction on results), two outputs (float4 and uint)
+               OpCapability Shader
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint Fragment %main "main" %uv %col %ids
+               OpExecutionMode %main OriginUpperLeft
+               OpName %mixed "mixed"
+               OpDecorate %uv Location 0
+               OpDecorate %col Location 0
+               OpDecorate %ids Location 1
+               OpDecorate %mixed RelaxedPrecision
+               OpDecorate %prod NoContraction
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+      %float = OpTypeFloat 32
+       %uint = OpTypeInt 32 0
+       %bool = OpTypeBool
+    %v2float = OpTypeVector %float 2
+    %v4float = OpTypeVector %float 4
+     %pin_v2 = OpTypePointer Input %v2float
+    %pout_v4 = OpTypePointer Output %v4float
+     %pout_u = OpTypePointer Output %uint
+     %pfn_v4 = OpTypePointer Function %v4float
+      %fnf_f = OpTypeFunction %float %float
+         %uv = OpVariable %pin_v2 Input
+        %col = OpVariable %pout_v4 Output
+        %ids = OpVariable %pout_u Output
+    %float_0 = OpConstant %float 0
+  %float_0_5 = OpConstant %float 0.5
+    %float_2 = OpConstant %float 2
+     %uint_7 = OpConstant %uint 7
+       %zero = OpConstantComposite %v4float %float_0 %float_0 %float_0 %float_0
+     %helper = OpFunction %float None %fnf_f
+          %x = OpFunctionParameter %float
+         %hl = OpLabel
+       %prod = OpFMul %float %x %float_2
+               OpReturnValue %prod
+               OpFunctionEnd
+       %main = OpFunction %void None %fn
+          %l = OpLabel
+        %acc = OpVariable %pfn_v4 Function %zero
+          %u = OpLoad %v2float %uv
+         %ux = OpCompositeExtract %float %u 0
+         %lt = OpFOrdLessThan %bool %ux %float_0_5
+               OpSelectionMerge %m None
+               OpBranchConditional %lt %a %b
+          %a = OpLabel
+         %hx = OpFunctionCall %float %helper %ux
+      %mixed = OpCompositeConstruct %v4float %hx %ux %ux %float_2
+               OpStore %acc %mixed
+               OpBranch %m
+          %b = OpLabel
+               OpKill
+          %m = OpLabel
+         %av = OpLoad %v4float %acc
+               OpStore %col %av
+               OpStore %ids %uint_7
+               OpReturn
+               OpFunctionEnd

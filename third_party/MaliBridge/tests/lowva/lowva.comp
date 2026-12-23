@@ -1,0 +1,15 @@
+#version 450
+// re8va_check's shader (lowva_comp.inc: glslc -O0 --target-env=vulkan1.2 -mfmt=num): writes through raw device
+// addresses from push constants, as vkd3d-proton's root UAVs are; "bad" is the one a test makes near zero.
+#extension GL_EXT_buffer_reference : require
+layout(local_size_x = 1) in;
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U { uint v[]; };
+layout(std430, set = 0, binding = 0) buffer Out { uint w[]; } o;
+layout(push_constant) uniform P { U good; U bad; uint value; } pc;
+void main()
+{
+    pc.good.v[0] = pc.value;                 // a store
+    uint r = atomicAdd(pc.good.v[1], 5u);    // an atomic whose result is used
+    o.w[32] = r;                             // not a raw address: never tested
+    pc.bad.v[0] = pc.value + 1u;             // the near-zero one when bad = 0x4280
+}

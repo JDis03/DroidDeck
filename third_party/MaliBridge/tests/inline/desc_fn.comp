@@ -1,0 +1,42 @@
+#version 450
+// gamescope composite.h's shape (MaliBridge issue #95): a descriptor out of an array, picked by a runtime index, passed into a function.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform sampler2D s_samplers[4];
+layout(set = 0, binding = 1) buffer Out { vec4 px[]; } o;
+
+vec4 f(sampler2D t, vec2 uv) { return textureLod(t, uv, 0.0) * 0.5 + 0.25; }
+
+// a local variable, a loop and a branch in the callee; one return
+vec4 sampleLayer(sampler2D t, uint idx, vec2 uv, bool flip)
+{
+    vec2 c = flip ? vec2(uv.x, 1.0 - uv.y) : uv;
+    vec4 r = vec4(0.0);
+    for (int i = 0; i < 2; i++) r += textureLod(t, c + vec2(float(i) * 0.25, 0.0), 0.0) * 0.5;
+    if (idx == 2u) r.a = 1.0;
+    return r;
+}
+
+// a function that takes a descriptor calling another one
+vec4 outerFn(sampler2D t, uint idx, vec2 uv) { return sampleLayer(t, idx, uv, false) + sampleLayer(t, idx, uv.yx, true); }
+
+// several returns
+vec4 early(sampler2D t, vec2 uv)
+{
+    if (uv.x > 0.7) return vec4(1.0, 0.0, 0.0, 1.0);
+    vec4 a = textureLod(t, uv, 0.0);
+    if (a.g > 0.9) return a.bgra;
+    return a;
+}
+
+void main()
+{
+    uint i = gl_LocalInvocationIndex & 3u;
+    vec2 uv = (vec2(gl_LocalInvocationID.xy) + 0.5) / 8.0;
+    vec4 col = f(s_samplers[i], uv);
+    // the call before a selection merge: the block that holds it is the selection's header
+    if (f(s_samplers[(i + 1u) & 3u], uv).r > 0.5) col += vec4(0.0, 0.125, 0.0, 0.0);
+    if ((gl_LocalInvocationID.x & 1u) == 0u) col += outerFn(s_samplers[i], i, uv);
+    else col += early(s_samplers[i], uv);
+    for (int k = 0; k < 2; k++) col += early(s_samplers[(i + uint(k)) & 3u], uv * 0.5) * 0.25;
+    o.px[gl_LocalInvocationIndex] = col;
+}

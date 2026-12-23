@@ -1,0 +1,82 @@
+; remat_corpus: a sampler loaded from a descriptor array inside a loop, used where the loop is left (Mali's compiler crashes:
+; Silent Hill 2 on the S10+/Mali-G925 tablet, reduced by spirv-reduce). Written for the test, not taken from a game.
+               OpCapability Shader
+               OpCapability RuntimeDescriptorArray
+               OpCapability StorageImageWriteWithoutFormat
+               OpCapability ImageBuffer
+               OpExtension "SPV_EXT_descriptor_indexing"
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint GLCompute %main "main" %samplers %textures %out
+               OpExecutionMode %main LocalSize 32 1 1
+               OpDecorate %samplers DescriptorSet 0
+               OpDecorate %samplers Binding 0
+               OpDecorate %textures DescriptorSet 1
+               OpDecorate %textures Binding 0
+               OpDecorate %out DescriptorSet 2
+               OpDecorate %out Binding 0
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+       %uint = OpTypeInt 32 0
+      %float = OpTypeFloat 32
+     %v3float = OpTypeVector %float 3
+     %v4float = OpTypeVector %float 4
+       %bool = OpTypeBool
+        %img = OpTypeImage %float 3D 0 0 0 1 Unknown
+        %oimg = OpTypeImage %float Buffer 0 0 0 2 Unknown
+        %smp = OpTypeSampler
+       %simg = OpTypeSampledImage %img
+     %rt_smp = OpTypeRuntimeArray %smp
+     %rt_img = OpTypeRuntimeArray %img
+   %p_rt_smp = OpTypePointer UniformConstant %rt_smp
+   %p_rt_img = OpTypePointer UniformConstant %rt_img
+      %p_smp = OpTypePointer UniformConstant %smp
+      %p_img = OpTypePointer UniformConstant %img
+     %p_oimg = OpTypePointer UniformConstant %oimg
+   %samplers = OpVariable %p_rt_smp UniformConstant
+   %textures = OpVariable %p_rt_img UniformConstant
+        %out = OpVariable %p_oimg UniformConstant
+     %uint_0 = OpConstant %uint 0
+     %uint_1 = OpConstant %uint 1
+     %uint_4 = OpConstant %uint 4
+    %float_0 = OpConstant %float 0
+    %float_1 = OpConstant %float 1
+      %coord = OpConstantComposite %v3float %float_0 %float_0 %float_0
+      %black = OpConstantComposite %v4float %float_0 %float_0 %float_0 %float_0
+       %main = OpFunction %void None %fn
+      %entry = OpLabel
+               OpBranch %header
+     %header = OpLabel
+          %i = OpPhi %uint %uint_0 %entry %inext %cont
+               OpLoopMerge %merge %cont None
+               OpBranch %body
+       %body = OpLabel
+        %end = OpUGreaterThanEqual %bool %i %uint_4
+               OpSelectionMerge %bodym None
+               OpBranchConditional %end %leave %work
+       %work = OpLabel
+       %sptr = OpAccessChain %p_smp %samplers %i
+          %s = OpLoad %smp %sptr
+       %tptr = OpAccessChain %p_img %textures %i
+          %t = OpLoad %img %tptr
+        %hit = OpULessThan %bool %i %uint_1
+               OpSelectionMerge %workm None
+               OpBranchConditional %hit %brk %workm
+      %workm = OpLabel
+               OpBranch %bodym
+      %bodym = OpLabel
+               OpBranch %cont
+       %cont = OpLabel
+      %inext = OpIAdd %uint %i %uint_1
+               OpBranch %header
+        %brk = OpLabel
+         %si = OpSampledImage %simg %t %s
+          %c = OpImageSampleExplicitLod %v4float %si %coord Lod %float_0
+               OpBranch %merge
+      %leave = OpLabel
+               OpBranch %merge
+      %merge = OpLabel
+          %v = OpPhi %v4float %c %brk %black %leave
+          %o = OpLoad %oimg %out
+               OpImageWrite %o %uint_0 %v
+               OpReturn
+               OpFunctionEnd

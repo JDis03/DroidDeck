@@ -1,0 +1,24 @@
+; spvdiag_unit: a fragment shader writing depth: TRIVIAL_FS leaves it alone (-2)
+               OpCapability Shader
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint Fragment %main "main" %col %dep
+               OpExecutionMode %main OriginUpperLeft
+               OpExecutionMode %main DepthReplacing
+               OpDecorate %col Location 0
+               OpDecorate %dep BuiltIn FragDepth
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+      %float = OpTypeFloat 32
+    %v4float = OpTypeVector %float 4
+    %pout_v4 = OpTypePointer Output %v4float
+     %pout_f = OpTypePointer Output %float
+        %col = OpVariable %pout_v4 Output
+        %dep = OpVariable %pout_f Output
+    %float_1 = OpConstant %float 1
+          %c = OpConstantComposite %v4float %float_1 %float_1 %float_1 %float_1
+       %main = OpFunction %void None %fn
+          %l = OpLabel
+               OpStore %col %c
+               OpStore %dep %float_1
+               OpReturn
+               OpFunctionEnd

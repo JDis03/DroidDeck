@@ -1,0 +1,33 @@
+; w3tess_check: vertex shader, loose gl_Position (dxil-spirv's shape): a triangle over the whole target from gl_VertexIndex
+               OpCapability Shader
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint Vertex %main "main" %vid %pos
+               OpDecorate %vid BuiltIn VertexIndex
+               OpDecorate %pos BuiltIn Position
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+      %float = OpTypeFloat 32
+        %int = OpTypeInt 32 1
+       %bool = OpTypeBool
+    %v4float = OpTypeVector %float 4
+     %pin_i = OpTypePointer Input %int
+    %pout_v4 = OpTypePointer Output %v4float
+        %vid = OpVariable %pin_i Input
+        %pos = OpVariable %pout_v4 Output
+      %int_1 = OpConstant %int 1
+      %int_2 = OpConstant %int 2
+     %f_m1 = OpConstant %float -1
+     %f_3 = OpConstant %float 3
+     %f_0 = OpConstant %float 0
+     %f_1 = OpConstant %float 1
+       %main = OpFunction %void None %fn
+          %l = OpLabel
+          %i = OpLoad %int %vid
+         %i1 = OpIEqual %bool %i %int_1
+         %i2 = OpIEqual %bool %i %int_2
+          %x = OpSelect %float %i1 %f_3 %f_m1
+          %y = OpSelect %float %i2 %f_3 %f_m1
+          %p = OpCompositeConstruct %v4float %x %y %f_0 %f_1
+               OpStore %pos %p
+               OpReturn
+               OpFunctionEnd

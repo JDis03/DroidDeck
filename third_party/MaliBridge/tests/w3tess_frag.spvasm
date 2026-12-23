@@ -1,0 +1,21 @@
+; w3tess_check: fragment shader, a flat colour (255, 64, 191, 255)
+               OpCapability Shader
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint Fragment %main "main" %col
+               OpExecutionMode %main OriginUpperLeft
+               OpDecorate %col Location 0
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+      %float = OpTypeFloat 32
+    %v4float = OpTypeVector %float 4
+    %pout_v4 = OpTypePointer Output %v4float
+        %col = OpVariable %pout_v4 Output
+       %f_1 = OpConstant %float 1
+       %f_q = OpConstant %float 0.25
+       %f_t = OpConstant %float 0.75
+         %c = OpConstantComposite %v4float %f_1 %f_q %f_t %f_1
+       %main = OpFunction %void None %fn
+          %l = OpLabel
+               OpStore %col %c
+               OpReturn
+               OpFunctionEnd

@@ -3,9 +3,11 @@
 MaliBridge by ASEbrahim: https://github.com/ASEbrahim/MaliBridge
 (GPL-3.0-or-later with the additional terms in NOTICE here, copied unchanged from the project).
 
-DroidDeck builds MaliBridge from the `external/MaliBridge` submodule, pinned at 64a3f22
-(v0.5.5.4) and not modified. Its Vulkan ICD runs inside the Linux runtime and forwards each call
-over a Unix socket to its server, which runs in the app on the phone's own Vulkan driver.
+This app builds MaliBridge v0.5.7 from `third_party/MaliBridge`, the source archive its author
+publishes, not modified (`tools/malibridge/release.env` has its address and sha256). The archive
+carries no NOTICE; the one here applies to it. Its Vulkan ICD runs inside the Linux runtime and
+forwards each call over a Unix socket to its server, which runs in the app on the phone's own
+Vulkan driver.
 DroidDeck uses it only on a GPU without Adreno's KGSL; an Adreno keeps Turnip.
 
 The DroidDeck side of the bridge (the Setup switches, the server's start and session wiring, the
@@ -43,5 +45,5 @@ MaliBridge's own credits, in its README, include:
 - GameNative (GPL-3.0), wallentx's placed-memory layer for DroidDeck (MIT), Arm's published errata,
   ANGLE's Mali workarounds, and design notes from Winlator's Vortek
 
-Each keeps its own licence and notice in the submodule (`third_party/` and the files that name
+Each keeps its own licence and notice in the source (`third_party/` and the files that name
 them).

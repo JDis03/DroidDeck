@@ -1,0 +1,76 @@
+; tesslevel_corpus: a TCS in DXVK's shape, as SPIR-V 1.0 with the GLSL450 memory model (no interface for Private globals):
+; patch_const writes the tess levels whole, then clamps each to the max tess factor (load, NMax 0, NMin 64, store)
+               OpCapability Shader
+               OpCapability Tessellation
+          %e = OpExtInstImport "GLSL.std.450"
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint TessellationControl %main "main" %iid %outer %inner
+               OpExecutionMode %main Triangles
+               OpExecutionMode %main OutputVertices 3
+               OpDecorate %iid BuiltIn InvocationId
+               OpDecorate %outer BuiltIn TessLevelOuter
+               OpDecorate %outer Patch
+               OpDecorate %inner BuiltIn TessLevelInner
+               OpDecorate %inner Patch
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+       %bool = OpTypeBool
+      %float = OpTypeFloat 32
+       %uint = OpTypeInt 32 0
+     %uint_0 = OpConstant %uint 0
+     %uint_1 = OpConstant %uint 1
+     %uint_2 = OpConstant %uint 2
+     %uint_4 = OpConstant %uint 4
+     %arr_f4 = OpTypeArray %float %uint_4
+     %arr_f2 = OpTypeArray %float %uint_2
+   %pin_uint = OpTypePointer Input %uint
+    %pout_f4 = OpTypePointer Output %arr_f4
+    %pout_f2 = OpTypePointer Output %arr_f2
+     %pout_f = OpTypePointer Output %float
+        %iid = OpVariable %pin_uint Input
+      %outer = OpVariable %pout_f4 Output
+      %inner = OpVariable %pout_f2 Output
+    %float_0 = OpConstant %float 0
+    %float_9 = OpConstant %float 9
+   %float_64 = OpConstant %float 64
+   %outer_c = OpConstantComposite %arr_f4 %float_9 %float_9 %float_9 %float_9
+   %inner_c = OpConstantComposite %arr_f2 %float_9 %float_9
+       %main = OpFunction %void None %fn
+         %l0 = OpLabel
+         %i0 = OpLoad %uint %iid
+         %eq = OpIEqual %bool %i0 %uint_0
+               OpSelectionMerge %lm None
+               OpBranchConditional %eq %lp %lm
+         %lp = OpLabel
+         %c1 = OpFunctionCall %void %patch_const
+               OpBranch %lm
+         %lm = OpLabel
+               OpReturn
+               OpFunctionEnd
+%patch_const = OpFunction %void None %fn
+         %p0 = OpLabel
+               OpStore %outer %outer_c
+               OpStore %inner %inner_c
+         %r0 = OpAccessChain %pout_f %outer %uint_0
+         %x0 = OpLoad %float %r0
+         %a0 = OpExtInst %float %e NMax %x0 %float_0
+         %y0 = OpExtInst %float %e NMin %a0 %float_64
+               OpStore %r0 %y0
+         %r1 = OpAccessChain %pout_f %outer %uint_1
+         %x1 = OpLoad %float %r1
+         %a1 = OpExtInst %float %e NMax %x1 %float_0
+         %y1 = OpExtInst %float %e NMin %a1 %float_64
+               OpStore %r1 %y1
+         %r2 = OpAccessChain %pout_f %outer %uint_2
+         %x2 = OpLoad %float %r2
+         %a2 = OpExtInst %float %e NMax %x2 %float_0
+         %y2 = OpExtInst %float %e NMin %a2 %float_64
+               OpStore %r2 %y2
+         %r3 = OpAccessChain %pout_f %inner %uint_0
+         %x3 = OpLoad %float %r3
+         %a3 = OpExtInst %float %e NMax %x3 %float_0
+         %y3 = OpExtInst %float %e NMin %a3 %float_64
+               OpStore %r3 %y3
+         %wl = OpLoad %arr_f2 %inner
+               OpReturn
+               OpFunctionEnd
