@@ -5,6 +5,7 @@ add_library(droiddeckwayland SHARED
         src/vk_present.c
         src/bridge_pages.c
         src/firstframe.c
+        src/framecorner.c
         src/content_sample.c
         src/effects_chain.c
         src/cardboard.c
