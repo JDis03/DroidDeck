@@ -29,6 +29,7 @@ class ProtonPickerTest {
     private val tools get() = File(LinuxRuntime.rootDir(context), "root/.local/share/Steam/compatibilitytools.d")
 
     @Before fun clean() {
+        com.droiddeck.launcher.runtime.ForeverPlusBundle.installsProton = false
         tools.deleteRecursively()
         File(context.filesDir, "proton-latest.json").delete()
         File(context.filesDir, "proton-extras.json").delete()
@@ -38,7 +39,7 @@ class ProtonPickerTest {
         File(LinuxRuntime.rootDir(context), "root/.local/share/Steam/config").deleteRecursively()
     }
 
-    @After fun pinned() { ProtonExtras.validatedOwn = ProtonExtras.VALIDATED_OWN }
+    @After fun pinned() { ProtonExtras.validatedOwn = ProtonExtras.VALIDATED_OWN; com.droiddeck.launcher.runtime.ForeverPlusBundle.installsProton = null }
 
     private fun tool(id: String) = ProtonExtras.tools.single { it.id == id }
 
@@ -104,7 +105,8 @@ class ProtonPickerTest {
         // 11-11.10 is back within reach for a player who has 11-11.11 (Resident Evil 5)
         assertEquals(listOf("DroidDeck-Proton-11-12.2", "DroidDeck-Proton-11-12.1", "DroidDeck-Proton-11-11.10", "DroidDeck-Proton-11-7.5"),
             choices.map { it.tag })
-        assertEquals(listOf(false, false, true, false), choices.map { it.tested })
+        // Nexus: 11-12.1 is validated too (the shipped default, acb4d0d)
+        assertEquals(listOf(false, true, true, false), choices.map { it.tested })
         // GE-Proton and proton-cachyos carry no MaliBridge test claim either way
         val ge = ProtonExtras.choicesFrom(tool("ge"), listOf(ProtonExtras.Asset("GE-Proton11-5", "x", "https://x", null, 1L, "ab".repeat(32))),
             emptyList(), ProtonExtras.VALIDATED_OWN)
@@ -114,22 +116,24 @@ class ProtonPickerTest {
     @Test
     fun anExactInstallTakesOnlyTheTagAskedForAndAnyDroidDeckProtonBuild() {
         val own = tool("droiddeck")
-        val untested = release("DroidDeck-Proton-11-12.1", asset("DroidDeck-Proton-11-12.1-aarch64.tar.gz", sum))
+        val untested = release("DroidDeck-Proton-11-14.8", asset("DroidDeck-Proton-11-14.8-aarch64.tar.gz", sum))
         // the player tapped it: it is installed although it is not validated (no fallback to another build)
-        assertEquals("DroidDeck-Proton-11-12.1", ProtonExtras.exactPick(own, untested, "DroidDeck-Proton-11-12.1")?.tag)
+        assertEquals("DroidDeck-Proton-11-14.8", ProtonExtras.exactPick(own, untested, "DroidDeck-Proton-11-14.8")?.tag)
         assertNull(ProtonExtras.exactPick(own, untested, "DroidDeck-Proton-11-11.10"))
         // a release with no checksum is refused here as install() would refuse it
         assertNull(ProtonExtras.exactPick(tool("ge"), release("GE-Proton11-5", asset("GE-Proton11-5-aarch64.tar.gz")), "GE-Proton11-5"))
         assertNull(ProtonExtras.exactPick(tool("ge"), release("GE-Proton11-5", asset("GE-Proton11-5-aarch64.tar.gz", sum), prerelease = true), "GE-Proton11-5"))
         // every automatic path keeps the pin: the asked tag only when validated, then the list
         val pin = ProtonExtras.VALIDATED_OWN
-        assertEquals(listOf("DroidDeck-Proton-11-11.11", "DroidDeck-Proton-11-11.10"), ProtonExtras.pinnedTries("DroidDeck-Proton-11-11.11", pin))
-        assertEquals(pin, ProtonExtras.pinnedTries("DroidDeck-Proton-11-12.1", pin))
+        assertEquals(listOf("DroidDeck-Proton-11-11.11", "DroidDeck-Proton-11-12.1", "DroidDeck-Proton-11-11.10"), ProtonExtras.pinnedTries("DroidDeck-Proton-11-11.11", pin))
+        assertEquals(pin, ProtonExtras.pinnedTries("DroidDeck-Proton-11-14.8", pin))
         assertNull(ProtonExtras.pickAsset(own, JSONArray().put(untested)))
     }
 
     @Test
     fun anUntestedDroidDeckProtonBuildIsAlwaysThePlayersPickAndIsNeverTidiedAway() {
+        // Nexus ships 11-12.1 first (acb4d0d); this mechanism is tested with MaliBridge 0.5.7's list, where 11-11.11 is the newest.
+        ProtonExtras.validatedOwn = listOf("DroidDeck-Proton-11-11.10", "DroidDeck-Proton-11-11.11")
         val own = tool("droiddeck")
         installTool("DroidDeck-Proton-11-11.10")
         installTool("DroidDeck-Proton-11-11.11")

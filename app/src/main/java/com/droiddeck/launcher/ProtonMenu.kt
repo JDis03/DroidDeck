@@ -283,6 +283,7 @@ internal class ProtonMenu(
 
     /** Fetches Steam's client in the background once the runtime exists, so the first Play does not wait for it. */
     fun ensureSteamClient() {
+        if (!Onboarding.needsSteam()) return
         if (activity.isFinishing || activity.isDestroyed || !idle() || SessionState.running || LinuxRuntimeInstaller.isBusy() ||
             SessionState.phase !in setOf(SessionPhase.IDLE, SessionPhase.FAILED) || !LinuxRuntime.isInstalled(activity) ||
             !AutoComponents.online(activity) || AutoComponents.firstRunHeldBack(activity) || SteamClientPrefetch.running()) return

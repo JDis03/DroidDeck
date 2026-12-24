@@ -148,11 +148,17 @@ def buildSetting = { String env, String property ->
     (providers.environmentVariable(env).getOrNull() ?: project.findProperty(property))?.toString()?.trim() ?: ''
 }
 def standardApplicationId = 'com.droiddeck.launcher'
+// Nexus: this branch builds the WoW Forever app "Nexus" by default, under its own applicationId so it installs
+// next to DroidDeck and DroidDeck-Mali (com.droiddeck.launcher, com.droiddeck.launcher.mali) and keeps its own data.
+// DROIDDECK_APPLICATION_ID or DROIDDECK_APP_ID_SUFFIX still build another id; the label "Nexus" goes with this id only.
+def nexusApplicationId = 'io.github.jdis03.nexus'
+def nexusAppLabel = 'Nexus'
 def appIdSuffix = buildSetting('DROIDDECK_APP_ID_SUFFIX', 'droiddeck.appIdSuffix')
-def appIdOverride = buildSetting('DROIDDECK_APPLICATION_ID', 'droiddeck.applicationId')
-if (appIdSuffix && appIdOverride) {
+def appIdOverrideSetting = buildSetting('DROIDDECK_APPLICATION_ID', 'droiddeck.applicationId')
+if (appIdSuffix && appIdOverrideSetting) {
     throw new GradleException('Set DROIDDECK_APP_ID_SUFFIX or DROIDDECK_APPLICATION_ID, not both')
 }
+def appIdOverride = appIdOverrideSetting ?: (appIdSuffix ? '' : nexusApplicationId)
 if (appIdSuffix && !(appIdSuffix ==~ /(\.[a-z][a-z0-9_]*)+/)) {
     throw new GradleException("DROIDDECK_APP_ID_SUFFIX must look like .mali, not '${appIdSuffix}'")
 }
@@ -163,6 +169,9 @@ if (!(droiddeckApplicationId ==~ /[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z][a-zA-Z0-9_]*)
 def appLabel = buildSetting('DROIDDECK_APP_LABEL', 'droiddeck.appLabel')
 if (!appLabel && appIdSuffix) {
     appLabel = 'DroidDeck ' + appIdSuffix.tokenize('.').collect { it.capitalize() }.join(' ')
+}
+if (!appLabel && droiddeckApplicationId == nexusApplicationId) {
+    appLabel = nexusAppLabel
 }
 if (appLabel) {
     // app_name, overridden for every language main/res translates it into: the build types' source
@@ -184,8 +193,18 @@ if (appLabel) {
 // In-app updates for the MaliBridge build (applicationId ending in .mali): the app follows the
 // releases of this GitHub repository instead of DroidDeck's catalog. DROIDDECK_UPDATES_REPO
 // (-Pdroiddeck.updatesRepo) names another owner/repo; empty for every other build.
-def maliUpdatesRepo = buildSetting('DROIDDECK_UPDATES_REPO', 'droiddeck.updatesRepo') ?:
-    (droiddeckApplicationId.endsWith('.mali') ? 'ASEbrahim/MaliBridge' : '')
+// Nexus: in-app updates are off. The app neither reads DroidDeck's update catalog nor MaliBridge's releases, and
+// offers nothing to install; a new version is installed by hand. DROIDDECK_APP_UPDATES=1 (-Pdroiddeck.appUpdates=1)
+// turns both updaters back on, as they were before.
+def appUpdates = (buildSetting('DROIDDECK_APP_UPDATES', 'droiddeck.appUpdates') ?: '0') == '1'
+if (!appUpdates && buildSetting('DROIDDECK_UPDATES_REPO', 'droiddeck.updatesRepo')) {
+    throw new GradleException('DROIDDECK_UPDATES_REPO needs DROIDDECK_APP_UPDATES=1: in-app updates are off in this build')
+}
+// Nexus: the app shows only Battle.net and WoW Forever+ (BuildConfig.WOW_ONLY); first run fetches no Steam client.
+// On by default for the Nexus applicationId; DROIDDECK_WOW_ONLY=0 (-Pdroiddeck.wowOnly=0) brings the rest back.
+def wowOnly = (buildSetting('DROIDDECK_WOW_ONLY', 'droiddeck.wowOnly') ?: (droiddeckApplicationId == nexusApplicationId ? '1' : '0')) == '1'
+def maliUpdatesRepo = !appUpdates ? '' : (buildSetting('DROIDDECK_UPDATES_REPO', 'droiddeck.updatesRepo') ?:
+    (droiddeckApplicationId.endsWith('.mali') ? 'ASEbrahim/MaliBridge' : ''))
 if (maliUpdatesRepo && !(maliUpdatesRepo ==~ /[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+/)) {
     throw new GradleException("DROIDDECK_UPDATES_REPO must look like owner/repo, not '${maliUpdatesRepo}'")
 }
@@ -261,6 +280,8 @@ android {
         buildConfigField "String", "SOURCE_COMMIT", "\"${sourceCommit}\""
         buildConfigField "String", "MALIBRIDGE_VERSION", "\"${maliBridgeVersion}\""
         buildConfigField "String", "UPDATES_REPO", "\"${maliUpdatesRepo}\""
+        buildConfigField "boolean", "APP_UPDATES", "${appUpdates}"
+        buildConfigField "boolean", "WOW_ONLY", "${wowOnly}"
         buildConfigField "String", "MALI_RELEASE", "\"${maliRelease}\""
         buildConfigField "int", "PR_NUMBER", "${prNumber}"
         buildConfigField "String", "PR_TITLE", "\"${escapeJava(prTitle)}\""
@@ -381,6 +402,8 @@ android {
             }
             maxHeapSize = '2g'
             maxParallelForks = 2
+            // core/WowOnly: unit tests cover the whole app, not just a WoW-only build's two tabs.
+            systemProperty 'droiddeck.fullApp', '1'
             def jvmTemp = new File(temporaryDir, 'jvm')
             systemProperty 'java.io.tmpdir', jvmTemp.absolutePath
             doFirst { jvmTemp.mkdirs() }

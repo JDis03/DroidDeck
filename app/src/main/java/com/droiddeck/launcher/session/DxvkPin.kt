@@ -57,7 +57,7 @@ object DxvkPin {
     @Volatile internal var inputs: ((Context) -> Inputs)? = null
     @Volatile internal var openAsset: (Context, String) -> InputStream = { c, path -> c.assets.open(path) }
 
-    private fun read(context: Context): Inputs = inputs?.invoke(context) ?: Inputs(
+    internal fun read(context: Context): Inputs = inputs?.invoke(context) ?: Inputs(
         com.droiddeck.launcher.core.DeviceSupport.vkBridge(context),
         runCatching { !ComponentsManager.hardwareDxvk(context) && !ComponentsManager.autoUpdatesLeaveDxvk(context) }.getOrDefault(false),
         runCatching { SessionService.envSwitchFile(context)?.takeIf { it.isFile }?.readText() }.getOrNull(),

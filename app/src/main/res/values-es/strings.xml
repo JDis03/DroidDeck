@@ -43,6 +43,8 @@
     <string name="session_notification">Steam se está ejecutando</string>
     <string name="session_notification_downloads">Descarga de Steam en curso</string>
     <string name="session_notification_paused">Sesión en pausa - toca Reanudar cuando quieras</string>
+    <string name="session_notification_closing_game">Cerrando el juego para que guarde…</string>
+    <string name="session_closing_game">Cerrando el juego para que guarde sus ajustes. Detener sesión en la notificación lo termina ya.</string>
     <string name="resume_session">Reanudar</string>
     <string name="suspend_now">Suspender ahora</string>
     <string name="stop_session">Detener sesión</string>
@@ -4222,4 +4224,8 @@
     <string name="steam_store_linux_build">Este juego instala su versión para Linux. Instálalo desde Steam.</string>
     <string name="game_zoom_title">Zoom del juego</string>
     <string name="game_zoom_hint">Ajusta la ampliación del juego del 100 % al 300 %</string>
+    <string name="upd_off_headline">Las actualizaciones automáticas están desactivadas</string>
+    <string name="upd_off_detail">Esta app no busca ni instala actualizaciones. Para actualizarla, instala a mano una versión más nueva de esta app.</string>
+    <string name="about_modified_version">Esta app es una versión modificada de DroidDeck y MaliBridge. No es MaliBridge ni la hizo su autor.</string>
+    <string name="about_open">Abrir</string>
 </resources>

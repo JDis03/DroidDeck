@@ -4252,6 +4252,10 @@
     <string name="settings_copy_title">내 설정</string>
     <string name="settings_copy_hint">기기, 버전, 주요 설정을 일반 텍스트로 복사해 포럼 글에 붙여 넣을 수 있습니다. 계정이나 키는 들어 있지 않습니다.</string>
     <string name="setup_about">정보</string>
+    <string name="upd_off_headline">자동 업데이트가 꺼져 있습니다</string>
+    <string name="upd_off_detail">이 앱은 업데이트를 확인하거나 설치하지 않습니다. 업데이트하려면 이 앱의 새 버전을 직접 설치하세요.</string>
+    <string name="about_modified_version">이 앱은 DroidDeck과 MaliBridge를 수정한 버전입니다. MaliBridge가 아니며 그 제작자가 만든 앱도 아닙니다.</string>
+    <string name="about_open">열기</string>
     <string name="setup_version">버전</string>
     <string name="lowspec_title">저사양 프리셋</string>
     <string name="lowspec_hint">사양이 낮은 기기를 위해 540p로 설정하고 텍스처 필터링 추가 옵션을 끕니다. 되돌리면 이전 값이 복원됩니다.</string>

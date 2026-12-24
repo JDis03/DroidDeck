@@ -19,6 +19,13 @@ object Onboarding {
 
     data class Row(val step: Step, val state: State, val label: String?, val percent: Int)
 
+    /** Nexus: a WoW-only build (core/WowOnly) needs no Steam client: Battle.net and WoW Forever+ start without it. */
+    @Volatile internal var steps: List<Step> = stepsFor(com.droiddeck.launcher.core.WowOnly.on)
+
+    internal fun stepsFor(wowOnly: Boolean): List<Step> = if (wowOnly) Step.entries - Step.STEAM else Step.entries
+
+    fun needsSteam(): Boolean = Step.STEAM in steps
+
     val active = MutableStateFlow<Map<Step, Progress>>(emptyMap())
     val failed = MutableStateFlow<Map<Step, String>>(emptyMap())
     val facts = MutableStateFlow(Facts())
@@ -47,7 +54,7 @@ object Onboarding {
     /** Everything first run installs is in place, with the same Proton rule as [recheck]. */
     private fun installedAndReady(context: Context): Boolean {
         val own = ProtonExtras.tools.first { it.id == ProtonExtras.OWN }
-        return LinuxRuntime.isInstalled(context) && !SteamClientPrefetch.pending(context) &&
+        return LinuxRuntime.isInstalled(context) && (!needsSteam() || !SteamClientPrefetch.pending(context)) &&
             (ProtonExtras.declined(context) || ProtonExtras.installedAll(context, own).isNotEmpty())
     }
 
@@ -82,7 +89,7 @@ object Onboarding {
         facts.value = Facts(
             runtime = runtime,
             proton = ProtonExtras.declined(context) || ProtonExtras.installedAll(context, own).isNotEmpty(),
-            steam = runtime && !SteamClientPrefetch.pending(context),
+            steam = runtime && (!needsSteam() || !SteamClientPrefetch.pending(context)),
         )
         settle()
     }
@@ -114,7 +121,7 @@ object Onboarding {
         keepAlive()
     }
 
-    fun rows(active: Map<Step, Progress>, failed: Map<Step, String>, facts: Facts): List<Row> = Step.entries.map { step ->
+    fun rows(active: Map<Step, Progress>, failed: Map<Step, String>, facts: Facts): List<Row> = steps.map { step ->
         val ready = when (step) { Step.RUNTIME -> facts.runtime; Step.PROTON -> facts.proton; Step.STEAM -> facts.steam }
         val progress = active[step]
         when {
@@ -150,7 +157,7 @@ object Onboarding {
 
     internal fun measure(rows: List<Row>): Int {
         val weights = mapOf(Step.RUNTIME to 20, Step.PROTON to 30, Step.STEAM to 50)
-        val total = weights.values.sum()
+        val total = rows.sumOf { weights.getValue(it.step) }.coerceAtLeast(1)
         val got = rows.sumOf { row ->
             val w = weights.getValue(row.step)
             when (row.state) {

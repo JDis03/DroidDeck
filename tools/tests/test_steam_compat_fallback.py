@@ -532,8 +532,8 @@ class GuardTest(Base):
         (newer / C["EXTRA_WRAPPER"]).write_text("#!/bin/sh\n")
 
     def test_the_target_is_the_validated_droiddeck_proton_not_a_newer_upstream_build(self):
-        # 11-04: DroidDeck-Proton 11-12.1 appeared upstream; a title that cannot start goes to the validated build.
-        self.add_own_build("11-12.1")
+        # 11-04: DroidDeck-Proton 11-14.8 appeared upstream; a title that cannot start goes to the validated build.
+        self.add_own_build("11-14.8")
         self.seed()
         with mock.patch.dict(os.environ, {"DD_PROTON_VALIDATED_FILE": str(self.steam / "no-such-file")}):
             self.end(start=0)
@@ -552,12 +552,12 @@ class GuardTest(Base):
         self.assertEqual(self.read_state()["fallbacks"][MAD_MAX]["to"], "DroidDeck-Proton-11-11.12")
 
     def test_with_the_pin_off_the_newest_droiddeck_proton_is_the_target(self):
-        self.add_own_build("11-12.1")
+        self.add_own_build("11-14.8")
         self.seed()
         with mock.patch.dict(os.environ, {"DD_PROTON_PIN": "off"}):
             self.end(start=0)
             self.end(pid=1100, start=20)
-        self.assertEqual(self.read_state()["fallbacks"][MAD_MAX]["to"], "DroidDeck-Proton-11-12.1")
+        self.assertEqual(self.read_state()["fallbacks"][MAD_MAX]["to"], "DroidDeck-Proton-11-14.8")
 
     def test_failures_on_another_tool_are_counted_but_do_not_switch(self):
         self.seed()

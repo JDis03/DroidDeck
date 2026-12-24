@@ -42,8 +42,9 @@ object GameEnvironment {
 
     const val NO_STEAM = "DROIDDECK_NO_STEAM"
 
+    /** Nexus: a WoW-only build (core/WowOnly) has no Steam client, so every game starts without Steam. */
     fun gameNoSteam(config: Config, scope: String): Boolean =
-        scope.isNotEmpty() && config.games[scope]?.get(NO_STEAM)?.lowercase() in setOf("1", "on", "true", "yes")
+        scope.isNotEmpty() && (WowOnly.on || config.games[scope]?.get(NO_STEAM)?.lowercase() in setOf("1", "on", "true", "yes"))
 
     fun withGameNoSteam(config: Config, scope: String, on: Boolean): Config {
         require(scope.isNotEmpty() && validScope(scope))

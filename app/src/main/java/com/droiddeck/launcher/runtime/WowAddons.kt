@@ -6,6 +6,7 @@ import android.content.Context
 import androidx.compose.runtime.setValue
 import com.droiddeck.launcher.R
 import com.droiddeck.launcher.frontend.Library
+import com.droiddeck.launcher.session.SessionState
 import com.droiddeck.launcher.stores.Store
 import com.droiddeck.launcher.stores.StoreArchiveUnpacker
 import com.droiddeck.launcher.stores.StoreInstalls
@@ -20,6 +21,7 @@ import java.nio.file.LinkOption
 import java.nio.file.Path
 import java.nio.file.SimpleFileVisitor
 import java.nio.file.attribute.BasicFileAttributes
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 
 object WowAddons {
@@ -45,6 +47,7 @@ object WowAddons {
     class Origin(val id: String, val version: String)
 
     private const val ORIGINS = ".droiddeck-sources"
+    private const val STAGE = ".addon-import-"
     private const val TOC_VERSION = "Version"
     private const val TOC_WOWI_ID = "X-WoWI-ID"
     private const val TOC_CURSE_ID = "X-Curse-Project-ID"
@@ -121,6 +124,9 @@ object WowAddons {
         return out
     }
 
+    /** The version in the addon's own .toc, whatever source was recorded for it. */
+    fun tocVersion(target: Target, name: String): String? = folder(target.addOns, name)?.let(::toc)?.get(TOC_VERSION)
+
     internal fun parseOrigins(text: String): Map<String, Origin> = text.lineSequence().mapNotNull { line ->
         val parts = line.split('\t')
         if (parts.size != 3 || parts.any { it.isBlank() }) null else parts[0] to Origin(parts[1], parts[2])
@@ -161,8 +167,9 @@ object WowAddons {
         imports++
     }
 
-    fun import(archive: File, target: Target, origin: Origin? = null, context: Context? = null): List<String> {
-        if (context == null || ItchArchives.kind(archive, archive.name) == "zip") return importZip(archive, target, origin)
+    /** With [onlyIdle], a session that started meanwhile leaves the installed addons as they are and the result is empty. */
+    fun import(archive: File, target: Target, origin: Origin? = null, context: Context? = null, onlyIdle: Boolean = false): List<String> {
+        if (context == null || ItchArchives.kind(archive, archive.name) == "zip") return importZip(archive, target, origin, onlyIdle)
         val work = File(File(context.cacheDir, "wowaddons"), "unpack-${System.nanoTime()}")
         try {
             if (!work.mkdirs()) throw IOException("Cannot create ${work.path}")
@@ -182,11 +189,11 @@ object WowAddons {
 
     private class Entry(val path: String, val open: () -> InputStream)
 
-    private fun importZip(zipFile: File, target: Target, origin: Origin?): List<String> =
+    private fun importZip(zipFile: File, target: Target, origin: Origin?, onlyIdle: Boolean): List<String> =
         ZipFile.builder().setFile(zipFile).get().use { zip ->
             val all = zip.entries.toList()
             if (all.any { it.isUnixSymlink }) return emptyList()
-            importEntries(all.filter { !it.isDirectory }.mapNotNull { entry -> clean(entry.name)?.let { Entry(it) { zip.getInputStream(entry) } } }, target, origin)
+            importEntries(all.filter { !it.isDirectory }.mapNotNull { entry -> clean(entry.name)?.let { Entry(it) { zip.getInputStream(entry) } } }, target, origin, onlyIdle)
         }
 
     internal fun importFolder(folder: File, target: Target, origin: Origin?): List<String> {
@@ -202,12 +209,13 @@ object WowAddons {
         return if (links) emptyList() else importEntries(entries, target, origin)
     }
 
-    private fun importEntries(entries: List<Entry>, target: Target, origin: Origin?): List<String> {
+    private fun importEntries(entries: List<Entry>, target: Target, origin: Origin?, onlyIdle: Boolean = false): List<String> {
         val addons = addons(entries.map { it.path })
         if (addons.isEmpty()) return emptyList()
         val addOns = target.addOns
         if (!addOns.isDirectory && !addOns.mkdirs()) throw IOException("Cannot create ${addOns.path}")
-        val stage = File(addOns.parentFile, ".addon-import-${System.nanoTime()}")
+        val stage = File(addOns.parentFile, "$STAGE${System.nanoTime()}")
+        liveStages.add(stage.name)
         try {
             val fresh = File(stage, "new")
             val buffer = ByteArray(64 * 1024)
@@ -228,13 +236,34 @@ object WowAddons {
                     }
                 }
             }
-            swap(addons.map { File(fresh, it.name) to it.name }, addOns, File(stage, "old").apply { mkdirs() })
+            val old = File(stage, "old").apply { mkdirs() }
+            val swapAll = { swap(addons.map { File(fresh, it.name) to it.name }, addOns, old) }
+            if (!onlyIdle) swapAll()
+            else synchronized(SessionState.startLock) {
+                if (SessionState.running) return emptyList()
+                swapAll()
+            }
         } finally {
             StoreInstalls.deleteTree(stage)
+            liveStages.remove(stage.name)
         }
         runCatching { keepOrigins(target, addons.map { it.name }, origin) }
         imports++
         return addons.map { it.name }
+    }
+
+    private val liveStages: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
+    /** Puts [name] back when the app died while an import was replacing it: its old copy is then only in the import's folder. */
+    fun recover(target: Target, name: String) {
+        val stages = target.addOns.parentFile?.listFiles().orEmpty()
+            .filter { it.isDirectory && it.name.startsWith(STAGE) && it.name !in liveStages }.sortedByDescending { it.lastModified() }
+        for (stage in stages) {
+            val old = File(stage, "old")
+            val kept = folder(old, name)
+            if (kept != null && folder(target.addOns, name) == null && !kept.renameTo(File(target.addOns, kept.name))) continue
+            if (old.listFiles().orEmpty().all { it.name.equals(name, ignoreCase = true) }) StoreInstalls.deleteTree(stage)
+        }
     }
 
     internal fun addons(files: List<String>): List<Addon> {

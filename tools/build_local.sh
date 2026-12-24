@@ -283,6 +283,9 @@ else
         save_step gpuload "${gpuload_key}" "${gpuload_out}"
     fi
 
+    # Called as $(cached ...): bash turns set -e off inside a command substitution (bash 3.2 on macOS has no inherit_errexit),
+    # so every step checks its own status. A failed download or checksum removes the partial file, moves nothing into the
+    # cache and returns 1; the caller's assignment then fails and set -e stops the build.
     cached() {
         local sha=$1 name=$2 out
         shift 2
@@ -292,9 +295,17 @@ else
             return 0
         fi
         rm -f "${out}.part"
-        out="${out}.part" "$@" >&2
-        printf '%s  %s\n' "${sha}" "${out}.part" | shasum -a 256 -c - >&2
-        mv "${out}.part" "${out}"
+        if ! out="${out}.part" "$@" >&2; then
+            echo "download of ${name} failed" >&2
+            rm -f "${out}.part"
+            return 1
+        fi
+        if ! printf '%s  %s\n' "${sha}" "${out}.part" | shasum -a 256 -c - >&2; then
+            echo "${name} does not match its pinned sha256 ${sha}; not used" >&2
+            rm -f "${out}.part"
+            return 1
+        fi
+        mv "${out}.part" "${out}" || { rm -f "${out}.part"; return 1; }
         echo "${out}"
     }
 
@@ -318,6 +329,16 @@ else
     bash "${repo_root}/tools/linuxfs/unwrap-dwarfs.sh" "${dwarfs_wrapper}" "${linuxfs_dir}/usr/local/lib/droiddeck/dwarfsextract"
     printf '%s  %s\n' "${DWARFS_PAYLOAD_SHA256}" "${linuxfs_dir}/usr/local/lib/droiddeck/dwarfsextract" | shasum -a 256 -c - >&2
     install -m644 "${repo_root}/tools/linuxfs/licenses/dwarfs-LICENSE" "${linuxfs_dir}/usr/local/share/licenses/dwarfs/LICENSE"
+    # Nexus: DXVK for Mali (ARM64X) that droiddeck-battlenet copies into Battle.net's system32 (tools/linuxfs/dxvk-mali.env)
+    . "${repo_root}/tools/linuxfs/dxvk-mali.env"
+    dxvk_mali_archive=$(cached "${DXVK_MALI_SHA256}" "${DXVK_MALI_ASSET}" \
+        bash -c 'curl -fsSL --retry 5 --retry-all-errors --connect-timeout 20 -o "$out" "$0"' "https://github.com/JDis03/dxvk/releases/download/${DXVK_MALI_VERSION}/${DXVK_MALI_ASSET}")
+    printf '%s  %s\n' "${DXVK_MALI_SHA256}" "${dxvk_mali_archive}" | shasum -a 256 -c - >&2
+    rm -rf "${linuxfs_dir}/usr/local/lib/droiddeck/dxvk-mali-arm64x"
+    mkdir -p "${linuxfs_dir}/usr/local/lib/droiddeck/dxvk-mali-arm64x" "${linuxfs_dir}/usr/local/share/licenses/dxvk-mali"
+    tar -xzf "${dxvk_mali_archive}" -C "${linuxfs_dir}/usr/local/lib/droiddeck/dxvk-mali-arm64x" --strip-components=1 \
+        arm64x/d3d8.dll arm64x/d3d9.dll arm64x/d3d10core.dll arm64x/d3d11.dll arm64x/dxgi.dll
+    tar -xzf "${dxvk_mali_archive}" -O LICENSE > "${linuxfs_dir}/usr/local/share/licenses/dxvk-mali/LICENSE"
 
     sync_assets="${repo_root}/app/src/main/assets/droiddeck-esync"
     if [[ -f "${repo_root}/tools/droiddeck-esync/release.env" ]]; then
@@ -584,6 +605,15 @@ ff_overlay=tools/linuxfs/overlay/usr/local
 for ff_file in $(cd "${ff_overlay}" && ls lib/mb-ffmpeg/* share/licenses/mb-ffmpeg/NOTICE); do
     install -D -m "$(stat -c %a "${ff_overlay}/${ff_file}")" "${ff_overlay}/${ff_file}" "app/src/main/assets/linuxfs/usr/local/${ff_file}"
 done
+# Nexus: the private ForeverPlus launcher (runtime/ForeverPlusBundle.kt) goes into local builds only. It is read from
+# private/foreverplus/ForeverPlus-Mali.exe (git-ignored) or NEXUS_FOREVERPLUS_EXE and never committed; without it the
+# APK has no launcher. An APK built with it must not be published.
+foreverplus_exe=${NEXUS_FOREVERPLUS_EXE:-${repo_root}/private/foreverplus/ForeverPlus-Mali.exe}
+rm -rf app/src/main/assets/foreverplus
+if [[ -f "${foreverplus_exe}" ]]; then
+    install -D -m644 "${foreverplus_exe}" app/src/main/assets/foreverplus/ForeverPlus-Mali.exe
+    echo "ForeverPlus launcher bundled from ${foreverplus_exe} (private: do not publish this APK)"
+fi
 python3 tools/release/runtime_inputs.py record
 ./gradlew "${gradle_task}" --console=plain -PndkVersion="${ndk_version}" ${gradle_rust_arg}
 python3 tools/release/check_session_assets.py "app/build/outputs/apk/${build_variant}/app-${build_variant}.apk"

@@ -1649,6 +1649,7 @@ private fun DrawerFexPresetRow(host: MenuHost, a: DrawerActions, modifier: Modif
 
 @Composable
 private fun DrawerNoSteamRow(host: MenuHost, a: DrawerActions, modifier: Modifier) {
+    if (com.droiddeck.launcher.core.WowOnly.on) return
     val appId = a.selectedGameProfileId ?: return
     val profile = a.selectedGameProfile?.takeIf { it.appId == appId } ?: return
     ToggleRow(

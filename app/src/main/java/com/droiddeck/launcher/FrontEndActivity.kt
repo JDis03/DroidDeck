@@ -1106,6 +1106,7 @@ class FrontEndActivity : ComponentActivity(), com.droiddeck.launcher.ui.AgentPet
 
     private fun startGame(game: Library.SteamGame, returnHome: Boolean, onHandled: () -> Unit, ticket: LaunchTicket): Boolean {
         // The MaliBridge tab's one start through Steam (its launch options apply) for a game whose Start without Steam stays on.
+        if (game.library == Library.FOREVERPLUS_LAUNCHER) return launchWithoutSteam(game, returnHome, onHandled, ticket)
         val throughSteam = com.droiddeck.launcher.mblibrary.MbOneTap.ThroughSteamOnce.take(game.gameIdString)
         if (!throughSteam && com.droiddeck.launcher.session.NoSteamLaunch.enabled(this, game)) return launchWithoutSteam(game, returnHome, onHandled, ticket)
         if (throughSteam) android.util.Log.i("MbOneTap", "${game.gameIdString}: this start goes through Steam (asked on the MaliBridge tab); Start without Steam stays on")
@@ -1643,6 +1644,7 @@ class FrontEndActivity : ComponentActivity(), com.droiddeck.launcher.ui.AgentPet
                                 .putExtra(SessionService.EXTRA_PROGRAM_ARGS, app.args.toTypedArray()))
                         },
                         onBattleNet = { openBattleNet() },
+                        onForeverPlus = { com.droiddeck.launcher.runtime.ForeverPlusBundle.entry(this)?.let { launchWithoutSteam(it, false) } },
                         onFlatpakApp = { id, name ->
                             Library.flatpakNames[id] = name
                             startActivity(Intent(this, SessionActivity::class.java)
@@ -2465,7 +2467,7 @@ class FrontEndActivity : ComponentActivity(), com.droiddeck.launcher.ui.AgentPet
     }
 
     private fun autoStartSteam() {
-        if (isFinishing || isDestroyed || SessionState.running || !inFront) return
+        if (isFinishing || isDestroyed || SessionState.running || !inFront || !com.droiddeck.launcher.session.Onboarding.needsSteam()) return
         if (busy) autoSteamPending = true else playSteam()
     }
 
@@ -2509,6 +2511,9 @@ class FrontEndActivity : ComponentActivity(), com.droiddeck.launcher.ui.AgentPet
         drivers.checkOnOpen()
         resumeInterruptedPackages()
         protons.checkUpdates()
+        com.droiddeck.launcher.runtime.ForeverTouchUpdater.checkOnOpen(this) { version ->
+            ui.post { android.widget.Toast.makeText(applicationContext, getString(R.string.main_applied, "ForeverTouch $version"), android.widget.Toast.LENGTH_LONG).show() }
+        }
         catalogFresh = false
         if (!SessionState.running && !componentsQueueBusy && !LinuxRuntimeInstaller.isBusy()) {
             componentsQueueBusy = true
@@ -3704,7 +3709,8 @@ class FrontEndActivity : ComponentActivity(), com.droiddeck.launcher.ui.AgentPet
                     soundtracksLoaded = true
                 }
             }
-            val games = if (ready || com.droiddeck.launcher.runtime.LinuxRuntime.hasRootfs(this)) Library.launchableGames(this, arch = scannedArch) else emptyList()
+            val games = (if (ready || com.droiddeck.launcher.runtime.LinuxRuntime.hasRootfs(this)) Library.launchableGames(this, arch = scannedArch) else emptyList()) +
+                listOfNotNull(com.droiddeck.launcher.runtime.ForeverPlusBundle.entry(this))
             val all = games.distinctBy { it.gameId }
             if (ready && scanGeneration == libraryScanGeneration) com.droiddeck.launcher.frontend.LibraryCache.save(this, all, scannedX64)
             val endedSession = SessionState.sessionId.takeIf { !SessionState.running && it != null && it != componentSweepSession }

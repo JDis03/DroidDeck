@@ -285,6 +285,13 @@ object SessionFiles {
             "usr/local/lib/droiddeck-pipewire.tzst" to "usr/local/lib/droiddeck-pipewire.tzst",
             "usr/local/share/licenses/dwarfs/LICENSE" to "usr/local/share/licenses/dwarfs/LICENSE",
             "usr/local/share/licenses/uruntime/LICENSE" to "usr/local/share/licenses/uruntime/LICENSE",
+            // Nexus: DXVK for Mali (ARM64X, JDis03/dxvk) for Battle.net's launches (BattleNetDxvk)
+            "usr/local/lib/droiddeck/dxvk-mali-arm64x/d3d8.dll" to "usr/local/lib/droiddeck/dxvk-mali-arm64x/d3d8.dll",
+            "usr/local/lib/droiddeck/dxvk-mali-arm64x/d3d9.dll" to "usr/local/lib/droiddeck/dxvk-mali-arm64x/d3d9.dll",
+            "usr/local/lib/droiddeck/dxvk-mali-arm64x/d3d10core.dll" to "usr/local/lib/droiddeck/dxvk-mali-arm64x/d3d10core.dll",
+            "usr/local/lib/droiddeck/dxvk-mali-arm64x/d3d11.dll" to "usr/local/lib/droiddeck/dxvk-mali-arm64x/d3d11.dll",
+            "usr/local/lib/droiddeck/dxvk-mali-arm64x/dxgi.dll" to "usr/local/lib/droiddeck/dxvk-mali-arm64x/dxgi.dll",
+            "usr/local/share/licenses/dxvk-mali/LICENSE" to "usr/local/share/licenses/dxvk-mali/LICENSE",
             // MaliBridge's FEX build that Resident Evil 5 needs; droiddeck-game-env swaps it in for that game only
             "usr/local/lib/droiddeck-fex/re5/libwow64fex.dll" to "usr/local/lib/droiddeck-fex/re5/libwow64fex.dll",
             // MaliBridge's winedmo for Resident Evil 5's movies; droiddeck-game-env swaps it in for that game only
@@ -326,6 +333,18 @@ object SessionFiles {
         ComponentsManager.migrateLaunchDir(context)
         runCatching { ComponentsManager.migrateBattleNetFex(context) }.onFailure { Log.w(TAG, "Battle.net FEX selection", it) }
         EsyncPacks.stageBundled(context, root)
+        // Nexus: prefer IPv4 over IPv6 (gai.conf), so Battle.net and WoW reach their servers on networks where IPv6
+        // resolves but does not route. droiddeck-battlenet does the same before it starts the client.
+        File(root, "etc/gai.conf").takeIf { it.isFile }?.let { gai ->
+            runCatching {
+                val text = gai.readText()
+                if ("#precedence ::ffff:0:0/96  100" in text) {
+                    gai.writeText(text.replace("#precedence ::ffff:0:0/96  100", "precedence ::ffff:0:0/96  100"))
+                }
+            }.onFailure { Log.w(TAG, "could not configure gai.conf", it) }
+        }
+        // Nexus: the ForeverPlus launcher of a local build, opened from its Library tab (runtime/ForeverPlusBundle)
+        com.droiddeck.launcher.runtime.ForeverPlusBundle.stage(context, root)
         val directAudio = arrayOf(
             "aarch64-unix/winedirectaudio.so",
             "aarch64-windows/winedirectaudio.drv",

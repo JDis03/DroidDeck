@@ -4270,6 +4270,10 @@
     <string name="settings_copy_title">我的设置</string>
     <string name="settings_copy_hint">把设备、版本和主要设置复制为纯文本，方便发到论坛。不包含账号或密钥。</string>
     <string name="setup_about">关于</string>
+    <string name="upd_off_headline">自动更新已关闭</string>
+    <string name="upd_off_detail">此应用不会检查或安装更新。如需更新，请手动安装此应用的新版本。</string>
+    <string name="about_modified_version">此应用是 DroidDeck 和 MaliBridge 的修改版本。它不是 MaliBridge，也不是其作者制作的。</string>
+    <string name="about_open">打开</string>
     <string name="setup_version">版本</string>
     <string name="lowspec_title">低配预设</string>
     <string name="lowspec_hint">为配置较低的设备设为 540p 并关闭纹理过滤增强。撤销会恢复你之前的值。</string>

@@ -175,6 +175,17 @@ def choose_tool(appid, current, available):
     return (sorted(available)[0], "the only one installed" + gone(lost)) if available else (None, None)
 
 
+def named_tool(wanted, available):
+    """The installed tool --tool names (Steam name or folder; case, spaces and underscores aside), else None."""
+    if not wanted:
+        return None
+    key = lambda text: re.sub(r"[\s_]+", "-", text.strip().lower())
+    for name, (folder, _) in available.items():
+        if key(wanted) in (key(name), key(os.path.basename(folder))):
+            return name
+    return None
+
+
 def replaced_pick(appid, current, available, chosen):
     """The tool Steam's mapping names for this title (not its default) when the launch could not use it, else None."""
     name = current.get(appid)
@@ -822,6 +833,7 @@ def main(argv):
     game_id = None
     desktop = None
     app, start, options = None, None, None
+    wanted_tool = None
     while argv and argv[0].startswith("--"):
         option = argv.pop(0)
         if option == "--window":
@@ -832,6 +844,8 @@ def main(argv):
             compatdata = argv.pop(0)
         elif option == "--verb" and argv and argv[0] in VERBS:
             verb = argv.pop(0)
+        elif option == "--tool" and argv:
+            wanted_tool = argv.pop(0)
         elif option == "--game-id" and argv and argv[0].isdigit() and argv[0] != "0":
             game_id = argv.pop(0)
         elif option == "--desktop" and argv and re.fullmatch(r"[1-9][0-9]{2,4}x[1-9][0-9]{2,4}", argv[0]):
@@ -853,7 +867,7 @@ def main(argv):
         say("%s is not an app id" % app)
         return 2
     if not argv and app is None:
-        say("usage: droiddeck-proton-run [--window] [--prefix ID [--compatdata DIR]] [--verb run] [--game-id ID] [--desktop WxH] PROGRAM [ARGS...]")
+        say("usage: droiddeck-proton-run [--window] [--prefix ID [--compatdata DIR]] [--tool NAME] [--verb run] [--game-id ID] [--desktop WxH] PROGRAM [ARGS...]")
         return 2
     root = os.environ.get("STEAM_COMPAT_CLIENT_INSTALL_PATH") or STEAM_ROOT
     if options is None:
@@ -900,6 +914,11 @@ def main(argv):
     own, own_why = planned_tool(target, mapping(root), available, root)
     if own in available:
         name, why = own, own_why
+    asked_tool = named_tool(wanted_tool, available)
+    if asked_tool:
+        name, why = asked_tool, "the tool the launch asked for"
+    elif wanted_tool:
+        why += "; %s was asked for but is not installed" % wanted_tool
     folder, command = available[name]
     os.makedirs(target.compatdata, exist_ok=True)
     env = client_free(environment(os.environ, target, folder, root, window, game_id), app)

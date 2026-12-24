@@ -654,7 +654,7 @@ object ComponentsManager {
         val rels = compFiles(p.dir, comp)
         // A Proton updated in place can keep MaliBridge's vkd3d DLLs (HeapClampPin) from the launch table: they must never be
         // saved as its 'original'. Their stock bytes come from this Proton's original of another build; with none, nothing is saved.
-        val ours = if (comp == "vkd3d" || comp == "dxvk") rels.filter { ourBuild(comp, it, Hashes.sha256(File(p.dir, it))) } else emptyList()
+        val ours = if (comp == "vkd3d" || comp == "dxvk") rels.filter { ourBuild(context, comp, it, Hashes.sha256(File(p.dir, it))) } else emptyList()
         val swap = if (ours.isEmpty()) emptyMap() else stockCopies(context, p, comp, ours.toSet())
         if (ours.any { it !in swap }) {
             noteChange(context, "components: original ${LABEL.getValue(comp)} of ${p.name} (${p.version}) not saved: its DLLs are MaliBridge's build " +
@@ -672,10 +672,10 @@ object ComponentsManager {
         Log.i(TAG, "saved original $comp of ${p.name} ${p.version}${if (swap.isEmpty()) "" else " (MaliBridge's DLLs replaced by the stock copies)"}")
     }
 
-    /** A DLL of MaliBridge's own vkd3d (HeapClampPin) or DXVK (DxvkPin) build: never a Proton's original. */
-    private fun ourBuild(comp: String, rel: String, sha: String?): Boolean = when (comp) {
+    /** A DLL of MaliBridge's own vkd3d (HeapClampPin) or DXVK (DxvkPin, BattleNetDxvk) build: never a Proton's original. */
+    private fun ourBuild(context: Context, comp: String, rel: String, sha: String?): Boolean = when (comp) {
         "vkd3d" -> HeapClampPin.patched(rel, sha)
-        "dxvk" -> DxvkPin.patched(rel, sha)
+        "dxvk" -> DxvkPin.patched(rel, sha) || BattleNetDxvk.files(context, root(context))[rel]?.let { Hashes.sha256(it) == sha } == true
         else -> false
     }
 
@@ -687,7 +687,7 @@ object ComponentsManager {
         for (v in versions) {
             val wcp = File(v, "$comp.wcp").takeIf { it.isFile } ?: continue
             val bundle = runCatching { bundleFiles(wcp, rels - found.keys) }.getOrDefault(emptyMap())
-            for ((rel, bytes) in bundle) if (!ourBuild(comp, rel, Hashes.sha256(bytes))) found[rel] = bytes
+            for ((rel, bytes) in bundle) if (!ourBuild(context, comp, rel, Hashes.sha256(bytes))) found[rel] = bytes
             if (found.keys.containsAll(rels)) break
         }
         return found
@@ -727,7 +727,7 @@ object ComponentsManager {
                     else -> {
                         val want = active.optJSONObject("files") ?: JSONObject()
                         val fp = fingerprint(p.dir, comp)
-                        if (want.keys().asSequence().all { fp[it] == want.optString(it) || ourBuild(comp, it, fp[it]) }) originalLabel(context, active) ?: active.optString("label", active.optString("file"))
+                        if (want.keys().asSequence().all { fp[it] == want.optString(it) || ourBuild(context, comp, it, fp[it]) }) originalLabel(context, active) ?: active.optString("label", active.optString("file"))
                         else context.getString(R.string.cmgr_changed_outside)
                     }
                 }
@@ -888,6 +888,7 @@ object ComponentsManager {
             }
             lines.append(scope).append('\t').append(p.dir.name).append('\t').append(p.version).append("\tnote\t").append(text).append("\t-\t-\n")
         }
+        val bnetDxvk = runCatching { BattleNetDxvk.files(context, root(context)) }.getOrDefault(emptyMap())
         fun note(scope: String, p: Proton, text: String) {
             lines.append(scope).append('\t').append(p.dir.name).append('\t').append(p.version).append("\tnote\t").append(text).append("\t-\t-\n")
         }
@@ -919,11 +920,12 @@ object ComponentsManager {
             // 12-02: a DXVK pick for the whole Proton yields to MaliBridge's row for a listed game (as the vkd3d pin
             // does) and stays the base for every other game; a pick for the game itself still wins (that is how a player changes it)
             val dxPin = dxEligible && dxOurs != null
-            if (dxPin) runCatching { ensureOriginal(context, p, comp, state) }.onFailure { Log.w(TAG, "original dxvk of ${p.name}", it) }
+            val bnetPin = comp == "dxvk" && bnetDxvk.isNotEmpty() && ComponentUpdates.follows(p) && supports(p, comp)
+            if (dxPin || bnetPin) runCatching { ensureOriginal(context, p, comp, state) }.onFailure { Log.w(TAG, "original dxvk of ${p.name}", it) }
             var base: Pair<String, File>? = null
             if (selected != null) base = selected
             else if (comp in profiledComponents || (comp == "vkd3d" && (pin || p.id in everPinned)) || (comp == "fex" && fexPinned(p)) ||
-                (comp == "dxvk" && (dxPin || p.id in dxEverPinned))) {
+                (comp == "dxvk" && (dxPin || bnetPin || p.id in dxEverPinned))) {
                 if (comp in profiledComponents) ensureOriginal(context, p, comp, state)
                 else runCatching { ensureOriginal(context, p, comp, state) }.onFailure { Log.w(TAG, "original $comp of ${p.name}", it) }
                 val original = originalFile(context, p, comp)
@@ -957,6 +959,16 @@ object ComponentsManager {
                     append(game, p, comp, base.first, base.second, DxvkPin.rels())
                     dxRows(game, p, dir, game, if (selected != null) DxvkPin.yieldNote(game) else DxvkPin.note(game))
                 }
+            }
+            if (bnetPin && base != null && profiles.optJSONObject(BattleNetDxvk.APP)?.optString(comp).orEmpty().isEmpty()) {
+                append(BattleNetDxvk.APP, p, comp, base.first, base.second, bnetDxvk.keys)
+                for ((rel, src) in bnetDxvk) {
+                    lines.append(BattleNetDxvk.APP).append('\t').append(p.dir.name).append('\t').append(p.version).append("\tdxvk\t").append(rel).append('\t')
+                        .append(Hashes.sha256(src)).append('\t').append("/" + src.relativeTo(root(context)).invariantSeparatorsPath).append('\n')
+                }
+                note(BattleNetDxvk.APP, p, BattleNetDxvk.NOTE)
+            }
+            if ((dxPin || bnetPin) && base != null) {
                 val m = state.optJSONObject("mbdx") ?: JSONObject().also { state.put("mbdx", it) }
                 m.put("pinned", JSONArray((dxEverPinned + p.id).sorted()))
             }
@@ -1093,7 +1105,7 @@ object ComponentsManager {
         val current = protonVersion == safeName(p.version)
         if (!current) ensureOriginal(context, p, comp, state)
         installFiles(context, p.dir, comp, wcp, originalFile(context, p, comp))
-        if (comp == "vkd3d" || comp == "dxvk") checkStock(p, comp, wcp)
+        if (comp == "vkd3d" || comp == "dxvk") checkStock(context, p, comp, wcp)
         val active = state.sub("active").sub(p.id)
         if (current) active.remove(comp)
         else active.put(comp, JSONObject().put("file", "original $protonVersion").put("label", "Original from $protonVersion")
@@ -1102,11 +1114,11 @@ object ComponentsManager {
     }
 
     /** After a Restore: the Proton's aarch64 vkd3d DLLs are the original's bytes (sha read back), never MaliBridge's build. */
-    private fun checkStock(p: Proton, comp: String, wcp: File) {
+    private fun checkStock(context: Context, p: Proton, comp: String, wcp: File) {
         val stock = bundleFiles(wcp, if (comp == "dxvk") DxvkPin.rels() else HeapClampPin.rels())
         for ((rel, bytes) in stock) {
             val have = Hashes.sha256(File(p.dir, rel))
-            check(have == Hashes.sha256(bytes) && !ourBuild(comp, rel, have)) { "Restore of ${LABEL.getValue(comp)} in ${p.name}: $rel is not the original (sha $have)" }
+            check(have == Hashes.sha256(bytes) && !ourBuild(context, comp, rel, have)) { "Restore of ${LABEL.getValue(comp)} in ${p.name}: $rel is not the original (sha $have)" }
         }
     }
 

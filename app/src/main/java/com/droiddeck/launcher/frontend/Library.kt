@@ -31,6 +31,7 @@ object Library {
         val launchKey: String get() = if (storeId != null) "$source:$storeId" else gameIdString
         val profileKey: String get() = when {
             source == com.droiddeck.launcher.stores.Store.BATTLENET.id -> com.droiddeck.launcher.runtime.BattleNet.APP_ID.toString()
+            source == SOURCE_FOREVERPLUS -> com.droiddeck.launcher.runtime.ForeverPlusBundle.APP_ID.toString()
             library == ADDED -> java.lang.Integer.toUnsignedString(appId)
             else -> appId.toString()
         }
@@ -40,6 +41,9 @@ object Library {
     const val EPIC_LAUNCHER = "epic-launcher"
     const val EPIC_LAUNCHER_NAME = "Epic Games Launcher"
     const val BATTLENET_LAUNCHER = "battlenet-launcher"
+    /** Nexus: the ForeverPlus launcher (runtime/ForeverPlusBundle) and its Library tab. */
+    const val FOREVERPLUS_LAUNCHER = "foreverplus-launcher"
+    const val SOURCE_FOREVERPLUS = "foreverplus"
     const val XBOX_CLOUD = "xbox-cloud"
     const val SOURCE_STEAM = "steam"
     const val SOURCE_COLLECTION = "collection"

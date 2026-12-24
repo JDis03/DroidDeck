@@ -57,7 +57,10 @@ class App : Application() {
         com.droiddeck.launcher.session.SessionPrefs.settleGpuDriverMode(this)
         com.droiddeck.launcher.session.SessionPrefs.settleStoresTabOrder(this, com.droiddeck.launcher.stores.Store.tabbed.map { it.id })
         com.droiddeck.launcher.update.AppUpdates.init(this)
-        com.droiddeck.launcher.update.UpdateWatch.sync(this, com.droiddeck.launcher.update.AppUpdates.follow(this, null))
+        // Nexus: with in-app updates off, a STABLE follow cancels the background watch for test builds instead of scheduling it.
+        com.droiddeck.launcher.update.UpdateWatch.sync(this,
+            if (BuildConfig.APP_UPDATES) com.droiddeck.launcher.update.AppUpdates.follow(this, null)
+            else com.droiddeck.launcher.update.AppUpdates.Follow(com.droiddeck.launcher.update.AppUpdates.Channel.STABLE))
         com.droiddeck.launcher.core.DownloadSource.init(this)
         prefetchAddonPacks()
         GpuClockPin.clearLeftover(this)

@@ -32,6 +32,14 @@ class DirectTouchHold(
     private var upY = 0f
     private var liftId = 0
     private var liftPending = false
+    /**
+     * Nexus: only the first finger reaches the game. gamescope p19 (MaliBridge's pack) lacks DroidDeck's patch 0134: in its
+     * click touch modes every finger presses the emulated button and the first lift releases it once, so a second finger
+     * left the click held for good (in WoW: camera mode, cursor locked, every swipe turned into looking). The session sets
+     * this where gamescope emulates a mouse (no Steam, see droiddeck-session --default-touch-mode).
+     */
+    var firstFingerOnly = false
+    private var firstLifted = false
     private val lift = Runnable {
         liftPending = false
         if (forwarded) {
@@ -90,6 +98,7 @@ class DirectTouchHold(
             downX = event.x
             downY = event.y
             downId = event.getPointerId(0)
+            firstLifted = false
             if (holdBehavior == TouchGestureConfig.MOUSE_BEHAVIOR_NONE) forwardDown()
             else handler.postDelayed(hold, delayMs)
             return true
@@ -104,25 +113,34 @@ class DirectTouchHold(
         when (event.actionMasked) {
             MotionEvent.ACTION_POINTER_DOWN -> {
                 handler.removeCallbacks(hold)
-                if (!forwarded) forwardDown()
+                if (!forwarded && !firstLifted) forwardDown()
                 val index = event.actionIndex
-                touch.down(event.getPointerId(index), event.getX(index), event.getY(index))
+                if (!firstFingerOnly) touch.down(event.getPointerId(index), event.getX(index), event.getY(index))
             }
             MotionEvent.ACTION_MOVE -> {
-                if (!forwarded && (event.pointerCount > 1 ||
+                if (!forwarded && !firstLifted && (event.pointerCount > 1 ||
                         abs(event.x - downX) > slopPx || abs(event.y - downY) > slopPx)) {
                     handler.removeCallbacks(hold)
                     forwardDown()
                 }
-                if (forwarded) for (index in 0 until event.pointerCount)
-                    touch.move(event.getPointerId(index), event.getX(index), event.getY(index))
+                if (forwarded) for (index in 0 until event.pointerCount) {
+                    val id = event.getPointerId(index)
+                    if (!firstFingerOnly || id == downId) touch.move(id, event.getX(index), event.getY(index))
+                }
             }
             MotionEvent.ACTION_POINTER_UP -> {
                 val index = event.actionIndex
-                touch.up(event.getPointerId(index), event.getX(index), event.getY(index))
+                val id = event.getPointerId(index)
+                if (!firstFingerOnly) touch.up(id, event.getX(index), event.getY(index))
+                else if (id == downId && forwarded) {
+                    touch.up(id, event.getX(index), event.getY(index))
+                    forwarded = false
+                    firstLifted = true
+                }
             }
             MotionEvent.ACTION_UP -> {
                 handler.removeCallbacks(hold)
+                if (firstFingerOnly && firstLifted) return true
                 if (!forwarded) forwardDown()
                 upX = event.x
                 upY = event.y

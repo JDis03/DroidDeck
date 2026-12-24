@@ -51,6 +51,20 @@ class NavTabsTest {
         assertTrue(NavTabs.isDefault())
     }
 
+    @Test fun aWowOnlyBuildHasLibraryDownloadsSettingsAndUpdatesAlone() {
+        place("games", TabPlace.MORE)
+        place("steam", TabPlace.BAR)
+        com.droiddeck.launcher.core.WowOnly.on = true
+        try {
+            assertEquals(listOf("games", "downloads", "setup", "updates"), navigationKeys(state()))
+            assertEquals(emptyList<String>(), NavTabs.more(state()))
+            assertEquals(TabPlace.HIDDEN, NavTabs.place(state(), "steam"))
+            assertEquals(TabPlace.HIDDEN, NavTabs.place(state(), "desktop"))
+        } finally {
+            com.droiddeck.launcher.core.WowOnly.on = false
+        }
+    }
+
     @Test fun appsFollowsTheHomeAppOnEachChangeAndOtherwiseKeepsTheUsersChoice() {
         NavTabs.syncHomeApps(ctx, false)
         assertEquals(TabPlace.HIDDEN, NavTabs.place(state(), "android-apps"))

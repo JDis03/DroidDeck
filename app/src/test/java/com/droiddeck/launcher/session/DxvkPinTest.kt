@@ -43,6 +43,7 @@ class DxvkPinTest {
     private var env: String? = null
     private val ow = "2357570"
     private val other = "361420"
+    private val bnet = BattleNetDxvk.APP
 
     @Before fun setUp() {
         context = RuntimeEnvironment.getApplication()
@@ -189,6 +190,59 @@ class DxvkPinTest {
         assertEquals("stock $d3d11", File(p, d3d11).readText())
     }
 
+    @Test fun battleNetsLaunchGetsTheMaliDxvkAndTheNextGameTheStock() {
+        val p = ddProton()
+        val mali = maliDxvk()
+        ComponentsManager.republish(context)
+        launch(bnet)
+        for ((rel, body) in mali) assertEquals(rel, body, File(p, rel).readText())
+        assertEquals("stock $d3d11x86", File(p, d3d11x86).readText())
+        assertTrue(rows().single { it[0] == bnet && it[3] == "note" }[4].startsWith("#DXVK: DXVK for Mali"))
+        launch(other)
+        for (rel in mali.keys) assertEquals(rel, "stock $rel", File(p, rel).readText())
+        launch(bnet)
+        launch(ow)
+        assertEquals(ours.getValue(d3d11), File(p, d3d11).readText())
+        assertEquals("stock $d3d9", File(p, d3d9).readText())
+    }
+
+    @Test fun battleNetKeepsItsOwnDxvkPickOverTheMaliOne() {
+        val p = ddProton()
+        maliDxvk()
+        val pick = "dxvk-player-pick.wcp"
+        dxvkPackage(pick, "picked")
+        ComponentsManager.setGameComponent(context, bnet, "dxvk", pick)
+        ComponentsManager.republish(context)
+        launch(bnet)
+        assertEquals("picked $d3d11", File(p, d3d11).readText())
+    }
+
+    @Test fun battleNetGetsNoRowsWithoutTheWholeMaliDxvkOrTheBridge() {
+        ddProton()
+        val mali = maliDxvk()
+        ComponentsManager.republish(context)
+        assertTrue(rows().any { it[0] == bnet })
+        bridge = false
+        ComponentsManager.republish(context)
+        assertTrue(rows().none { it[0] == bnet })
+        bridge = true
+        guest(BattleNetDxvk.SOURCE + "/" + mali.keys.first().substringAfterLast('/')).delete()
+        ComponentsManager.republish(context)
+        assertTrue(rows().none { it[0] == bnet })
+    }
+
+    @Test fun aProtonUpdatedInPlaceNeverSavesTheMaliDxvkAsItsOriginal() {
+        val p = ddProton()
+        maliDxvk()
+        ComponentsManager.republish(context)
+        launch(bnet)
+        File(p, "version").writeText("1 $ddp-b\n")
+        ComponentsManager.republish(context)
+        launch(other)
+        assertEquals("stock $d3d11", File(p, d3d11).readText())
+        assertEquals("stock $d3d9", File(p, d3d9).readText())
+    }
+
     @Test fun theModeAndTheSwitchFile() {
         assertEquals(DxvkPin.Mode.LISTED, DxvkPin.mode(DxvkPin.Inputs(true, true, null)).first)
         assertEquals(DxvkPin.Mode.ALL, DxvkPin.mode(DxvkPin.Inputs(true, true, "DD_MB_DXVK=1")).first)
@@ -223,6 +277,12 @@ class DxvkPinTest {
             val rel = "$d/$arch/$n.dll"
             File(dir, rel).apply { parentFile!!.mkdirs(); writeText("stock $rel") }
         }
+    }
+
+    /** The DXVK for Mali the app stages in the rootfs, by the Proton file each DLL takes the place of. */
+    private fun maliDxvk(): Map<String, String> = all.associate { n ->
+        guest(BattleNetDxvk.SOURCE + "/$n.dll").apply { parentFile!!.mkdirs(); writeText("mali $n") }
+        "$d/aarch64-windows/$n.dll" to "mali $n"
     }
 
     private fun dxvkPackage(name: String, tag: String) {

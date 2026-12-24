@@ -1030,7 +1030,7 @@ internal fun GameSettingsMenus(host: MenuHost, game: com.droiddeck.launcher.fron
     }
     var editResolution by remember(scope) { mutableStateOf(false) }
     AnchoredMenu(host.open == key, onDismiss = { if (host.open == key) host.open = null }, title = stringResource(R.string.game_settings_menu_title, game.name)) { first ->
-        MenuItem(stringResource(R.string.game_no_steam_title), checked = noSteam, enabled = ready,
+        if (!com.droiddeck.launcher.core.WowOnly.on) MenuItem(stringResource(R.string.game_no_steam_title), checked = noSteam, enabled = ready,
             detail = stringResource(R.string.game_no_steam_detail), focusRequester = first) {
             val on = !noSteam
             save { com.droiddeck.launcher.session.GameEnvironmentStore.setGameNoSteam(it, scope, on) }
@@ -1039,6 +1039,7 @@ internal fun GameSettingsMenus(host: MenuHost, game: com.droiddeck.launcher.fron
             stringResource(R.string.game_res_title), checked = false, enabled = ready,
             detail = resolutionLabel(resolution),
             trailing = { Text("›", fontSize = 16.sp, color = colors.onSurfaceVariant) },
+            focusRequester = if (com.droiddeck.launcher.core.WowOnly.on) first else null,
         ) { host.open = resKey }
         if (!launcher) {
             val chosen = com.droiddeck.launcher.core.FexPreset.all.firstOrNull { it.id == fex }
@@ -1312,13 +1313,33 @@ internal fun setupGpuDetailRes(bridge: Boolean, mali: Boolean): Int = when {
     else -> R.string.setup_gpu_unsupported_detail
 }
 
-/** Setup > Overview: the app version and the Send logs action, so the version can be read off a screenshot. */
+/**
+ * Setup > Overview: the app version and the Send logs action, so the version can be read off a screenshot.
+ * Nexus: also MaliBridge's credit, which its NOTICE (section 7(b), docs/third-party/malibridge/NOTICE) asks for in an
+ * about screen: "MaliBridge by ASEbrahim" with a link to its repository, and (7(e)) that this app is a changed version
+ * and not MaliBridge.
+ */
 @Composable
 internal fun SetupAboutGroup(onSendLogs: () -> Unit) {
+    val context = LocalContext.current
     SettingsGroup(stringResource(R.string.setup_about)) {
         SettingsRow(stringResource(R.string.setup_version), null) {
             Text(com.droiddeck.launcher.core.appVersionLabel(), fontSize = 14.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
+        val maliBridgeUrl = stringResource(R.string.about_malibridge_url)
+        ActionRow(
+            stringResource(R.string.about_malibridge_notice),
+            stringResource(R.string.about_modified_version) + "\n" + maliBridgeUrl,
+            stringResource(R.string.about_open),
+            onClick = {
+                runCatching {
+                    context.startActivity(
+                        android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(maliBridgeUrl))
+                            .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK),
+                    )
+                }
+            },
+        )
         ActionRow(stringResource(R.string.drawer_send_logs), stringResource(R.string.logsend_row_hint), sendLogsButtonText(), onSendLogs)
     }
 }

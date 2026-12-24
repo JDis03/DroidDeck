@@ -22,8 +22,8 @@ class ProtonExtrasTest {
     @get:Rule val temp = TemporaryFolder()
 
     // The update mechanics are tested unpinned; the pin (VALIDATED_OWN) has its own tests below.
-    @org.junit.Before fun unpinned() { ProtonExtras.validatedOwn = null }
-    @org.junit.After fun pinned() { ProtonExtras.validatedOwn = ProtonExtras.VALIDATED_OWN }
+    @org.junit.Before fun unpinned() { ProtonExtras.validatedOwn = null; com.droiddeck.launcher.runtime.ForeverPlusBundle.installsProton = false }
+    @org.junit.After fun pinned() { ProtonExtras.validatedOwn = ProtonExtras.VALIDATED_OWN; com.droiddeck.launcher.runtime.ForeverPlusBundle.installsProton = null }
 
     private fun tool(id: String) = ProtonExtras.tools.single { it.id == id }
 
@@ -380,36 +380,64 @@ class ProtonExtrasTest {
             release("GE-Proton11-12", asset("GE-Proton11-12-aarch64.tar.gz"))))?.tag)
         assertTrue(ProtonExtras.isValidated("DroidDeck-Proton 11-11.10"))
         assertFalse(ProtonExtras.isValidated("DroidDeck-Proton 11-12.1"))
-        assertFalse("11-12.1 must not be in the shipped list", ProtonExtras.VALIDATED_OWN.any { it.endsWith("11-12.1") })
+        // Nexus: 11-12.1 is the shipped default (JDis03/droiddeck-mali acb4d0d)
+        assertEquals("DroidDeck-Proton-11-12.1", ProtonExtras.VALIDATED_OWN.first())
     }
 
-    // Release prep T11 (11-04): new installs get 11-11.10, the build tested most, ahead of 11-11.11, which
-    // stays validated and selectable. Fails on t10 (84b4f1e32): the newest validated build (11-11.11) was what the app installed.
+    // Nexus (JDis03/droiddeck-mali acb4d0d, the user's choice 2026-12-18): new installs get 11-12.1; 11-11.10 and 11-11.11 stay
+    // validated and selectable. MaliBridge 0.5.7 shipped 11-11.10 first (release prep T11, 11-04).
     @Test
     fun theDefaultIsTheTabletTestedBuildAndTheNewerOneStaysSelectable() {
         // the shipped pin (the class's @Before turns it off for the older unpinned tests)
         ProtonExtras.validatedOwn = ProtonExtras.VALIDATED_OWN
         val context = RuntimeEnvironment.getApplication()
         val own = tool("droiddeck")
-        assertEquals("DroidDeck-Proton-11-11.10", ProtonExtras.VALIDATED_OWN.first())
-        assertEquals("DroidDeck-Proton-11-11.10", ProtonExtras.pinnedDefault())
+        assertEquals("DroidDeck-Proton-11-12.1", ProtonExtras.VALIDATED_OWN.first())
+        assertEquals("DroidDeck-Proton-11-12.1", ProtonExtras.pinnedDefault())
         // a fresh install: what the Proton list offers to install, what the session install asks for
-        assertEquals("DroidDeck-Proton-11-11.10", ProtonExtras.cachedLatest(context, own))
+        assertEquals("DroidDeck-Proton-11-12.1", ProtonExtras.cachedLatest(context, own))
         val requests = File(LinuxRuntime.rootDir(context), "root/.dd-proton-extra").apply { delete() }
         ProtonExtras.enqueue(context, own)
-        assertEquals("droiddeck --tag DroidDeck-Proton-11-11.10\n", requests.readText())
+        assertEquals("droiddeck --tag DroidDeck-Proton-11-12.1\n", requests.readText())
         ProtonExtras.unqueue(context, own)
         // the tags tried in turn: the default first; an update the player tapped first when it is validated
-        assertEquals(listOf("DroidDeck-Proton-11-11.10", "DroidDeck-Proton-11-11.11"), ProtonExtras.pinnedTries(null, ProtonExtras.VALIDATED_OWN))
-        assertEquals(listOf("DroidDeck-Proton-11-11.11", "DroidDeck-Proton-11-11.10"),
+        assertEquals(listOf("DroidDeck-Proton-11-12.1", "DroidDeck-Proton-11-11.10", "DroidDeck-Proton-11-11.11"),
+            ProtonExtras.pinnedTries(null, ProtonExtras.VALIDATED_OWN))
+        assertEquals(listOf("DroidDeck-Proton-11-11.11", "DroidDeck-Proton-11-12.1", "DroidDeck-Proton-11-11.10"),
             ProtonExtras.pinnedTries("DroidDeck-Proton-11-11.11", ProtonExtras.VALIDATED_OWN))
-        assertEquals(listOf("DroidDeck-Proton-11-11.10", "DroidDeck-Proton-11-11.11"),
-            ProtonExtras.pinnedTries("DroidDeck-Proton-11-12.1", ProtonExtras.VALIDATED_OWN))
-        // 11-11.11 stays validated and is offered (selectable) to a player on 11-11.10, never installed on its own
+        assertEquals(listOf("DroidDeck-Proton-11-12.1", "DroidDeck-Proton-11-11.10", "DroidDeck-Proton-11-11.11"),
+            ProtonExtras.pinnedTries("DroidDeck-Proton-11-14.8", ProtonExtras.VALIDATED_OWN))
+        // 11-11.x stay validated; a player on one of them is offered 11-12.1 (selectable), never moved on his own
         assertTrue(ProtonExtras.isValidated("DroidDeck-Proton 11-11.11"))
-        assertEquals("DroidDeck-Proton-11-11.11", ProtonExtras.pinnedUpdate(listOf("DroidDeck-Proton 11-11.10"), ProtonExtras.VALIDATED_OWN))
-        // a player v0.5.5.2 moved to 11-12.1 gets the default next to it
-        assertEquals("DroidDeck-Proton-11-11.10", ProtonExtras.pinnedUpdate(listOf("DroidDeck-Proton 11-12.1"), ProtonExtras.VALIDATED_OWN))
+        assertTrue(ProtonExtras.isValidated("DroidDeck-Proton 11-11.10"))
+        assertEquals("DroidDeck-Proton-11-12.1", ProtonExtras.pinnedUpdate(listOf("DroidDeck-Proton 11-11.10"), ProtonExtras.VALIDATED_OWN))
+        // a player on an unvalidated newer build gets the default next to it
+        assertEquals("DroidDeck-Proton-11-12.1", ProtonExtras.pinnedUpdate(listOf("DroidDeck-Proton 11-14.8"), ProtonExtras.VALIDATED_OWN))
+    }
+
+    // Nexus: WoW Forever+ runs on ForeverPlusBundle.PROTON; a build carrying the launcher installs it next to the player's build.
+    @Test
+    fun aBuildWithTheForeverPlusLauncherInstallsItsProtonNextToThePlayers() {
+        ProtonExtras.validatedOwn = ProtonExtras.VALIDATED_OWN
+        val context = RuntimeEnvironment.getApplication()
+        val own = tool("droiddeck")
+        val root = LinuxRuntime.rootDir(context)
+        val tools = File(root, "root/.local/share/Steam/compatibilitytools.d").apply { deleteRecursively() }
+        File(root, "root/.local/share/droiddeck-compat").deleteRecursively()
+        ProtonExtras.setDeclined(context, false)
+        File(installTool(tools, "DroidDeck-Proton 11-11.10"), "compatibilitytool.vdf").writeText(vdf("DroidDeck-Proton-11-11.10"))
+        assertNull(ProtonExtras.autoUpdate(context, own))
+        com.droiddeck.launcher.runtime.ForeverPlusBundle.installsProton = true
+        assertEquals("DroidDeck-Proton-11-12.1", ProtonExtras.autoUpdate(context, own))
+        // the player turned installs off: nothing on its own
+        ProtonExtras.setDeclined(context, true)
+        assertNull(ProtonExtras.autoUpdate(context, own))
+        ProtonExtras.setDeclined(context, false)
+        File(installTool(tools, "DroidDeck-Proton 11-12.1"), "compatibilitytool.vdf").writeText(vdf("DroidDeck-Proton-11-12.1"))
+        assertNull(ProtonExtras.autoUpdate(context, own))
+        // both stay: 11-12.1 is the default, 11-11.10 the build the player's games are on
+        ProtonExtras.tidy(context)
+        assertEquals(listOf("DroidDeck-Proton 11-11.10", "DroidDeck-Proton 11-12.1"), ProtonExtras.installedAll(context, own))
     }
 
     @Test
@@ -482,7 +510,8 @@ class ProtonExtrasTest {
     // DroidDeck-Proton is installed). Fails on 189164c0a: autoUpdate null, no offer.
     @Test
     fun aValidatedBuildAKnownGameNeedsIsInstalledNextToTheNewerOneAndOfferedInTheList() {
-        ProtonExtras.validatedOwn = ProtonExtras.VALIDATED_OWN
+        // Nexus ships 11-12.1 first (acb4d0d); this mechanism is tested with MaliBridge 0.5.7's list, where 11-11.11 is the newest.
+        ProtonExtras.validatedOwn = listOf("DroidDeck-Proton-11-11.10", "DroidDeck-Proton-11-11.11")
         val context = RuntimeEnvironment.getApplication()
         val own = tool("droiddeck")
         val root = LinuxRuntime.rootDir(context)
@@ -525,7 +554,8 @@ class ProtonExtrasTest {
     // "Remove old DroidDeck-Proton versions" removes 11-11.10 when 11-11.11 is the newest: that is a removal by hand too.
     @Test
     fun removingOlderBuildsCountsAsRemovedByHand() {
-        ProtonExtras.validatedOwn = ProtonExtras.VALIDATED_OWN
+        // Nexus ships 11-12.1 first (acb4d0d); this mechanism is tested with MaliBridge 0.5.7's list, where 11-11.11 is the newest.
+        ProtonExtras.validatedOwn = listOf("DroidDeck-Proton-11-11.10", "DroidDeck-Proton-11-11.11")
         val context = RuntimeEnvironment.getApplication()
         val own = tool("droiddeck")
         val root = LinuxRuntime.rootDir(context)

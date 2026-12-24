@@ -1,0 +1,129 @@
+## 2026-12-23 11:28 — nexus
+**Summary**: Reviewed DroidDeck PR #6 and built a test APK with DXVK 3.2.1 compiled on this PC; waiting for the user's in-game A/B. nexus-pr1 unchanged.
+**Verified**: nexus.sh compilar OK; the 5 DLLs inside the APK are identical to the local build; test_nexus* 30 tests pass; not installed (phone not connected), not run in game.
+**Completed**: none
+---
+## 2026-12-23 09:44 — nexus
+**Summary**: Todo 1718 confirmed in game: WoW started from Battle.net runs on DXVK v3.1.1-mali-arm64x with Nexus 9fc8c3470.
+**Verified**: Main phone, session 2026-12-23-04-battle-net (09:21-09:28): Wow-arm64_dxgi.log says DXVK v3.1.1-mali-arm64x; sha256 of d3d11, dxgi, d3d9, d3d10core in Battle.net's system32 match our DLLs; Proton returned 0.
+**Completed**: none
+---
+## 2026-12-23 09:11 — nexus
+**Summary**: Todo 1718: WoW from Battle.net now gets DXVK for Mali through the launch component table (commit 9fc8c3470, pushed, installed on the main phone). Todo 1718 stays open: next, start WoW from Battle.net and check Wow-arm64_dxgi.log says v3.1.1-mali-arm64x.
+**Verified**: DxvkPinTest (4 new tests) and Components/HeapClamp/FEX/ProtonExtras/BattleNet unit tests pass; test_battlenet 150, test_game_environment 285, components_launch_line, store_launch, proton_pin, log_audit pass; APK built and adb install Success; state shows apkCommit 9fc8c3470. NOT verified in game: phone was locked and no session started.
+**Completed**: none
+---
+## 2026-12-23 07:32 — nexus
+**Summary**: PRs #5 and #4 brought into nexus-pr1, launcher F14 bundled, APK installed on the main phone, ForeverTouch test copy (PRs #13+#14) deployed there.
+**Verified**: APK 20261223-0729 installed (Success) and holds the F14 exe (sha256 match); nexus.sh found the phone through the saved tunnel by itself; the phone's Core.lua and Locale.lua match PR #14's. Not tested in game.
+**Completed**: none
+---
+## 2026-12-23 07:19 — nexus
+**Summary**: Reviewed Nexus PRs #4 and #5 and ForeverTouch PRs #13, #14, #15. Nothing merged or changed.
+**Verified**: In a scratch worktree with #4+#5 merged: ForeverTouchUpdaterTest 10, WowAddonsTest 31, WowAddonsArchiveTest 4 pass under Gradle, plus the real 25-file zip through the updater; test_nexus_phone 27 pass; nexus.sh estado with the real adb 37.0.1 and phone: connected, disconnected without a saved tunnel, reconnected through the saved tunnel, closed port. ForeverTouch init.sh passes with the three merged (342 Lua). Not tested: wifi route with a real phone, the updater on a phone, the addon in game.
+**Completed**: none
+---
+## 2026-12-23 06:21 — nexus
+**Summary**: Closed PR #3 of JDis03/DroidDeck (its fixed change is 7abb92152 on nexus-pr1). The MaliBridge issue stays on hold by the user's choice.
+**Verified**: gh pr list shows #3 CLOSED, #1 and #2 OPEN. No code changed.
+**Completed**: none
+---
+## 2026-12-22 22:42 — nexus
+**Summary**: The Battle.net Stop fix works on the main phone: WoW closed by itself and ForeverTouch's settings were saved. MaliBridge issue draft completed, not posted.
+**Verified**: Session 2026-12-22-11-battle-net: game_close closed in 25199 ms (no-window in 160 ms before), taskkill ended with 0; ForeverTouch.lua written 22:38:35, between Stop (22:38:21) and close (22:38:46), with new positions. Not checked: the button position on reopening WoW.
+**Completed**: none
+---
+## 2026-12-22 22:26 — nexus
+**Summary**: Installed the APK with the Battle.net Stop fix on the main phone through the tunnel; waiting for the user's test.
+**Verified**: adb install Success, lastUpdateTime 22:26:03, app IDLE; SessionFiles.stage read: scripts are copied at session start. The Stop itself is not tested on the phone yet.
+**Completed**: none
+---
+## 2026-12-22 22:21 — nexus
+**Summary**: Stop closes WoW from Battle.net (PR #3 fixed and moved to nexus-pr1), APK built; upstream patches and issue draft for MaliBridge prepared, not posted.
+**Verified**: test_game_close 43 pass, test_droiddeck_agent* 76 pass; the real close_game against a test Wow-ARM64.exe in a Wine 11.23 virtual desktop: closed after its 3 s of saving; APK 20261222-2220 built and holds the new agent; both patches apply to the v0.5.7 import. Not tested on a phone or with Proton.
+**Completed**: none
+---
+## 2026-12-22 22:15 — nexus
+**Summary**: Reviewed DroidDeck PR #3: the taskkill close does not reach WoW as written; two causes found and a minimal fix proven in a scratch copy. Nothing changed in the PR or the branch.
+**Verified**: PR's test_game_close.py 41 pass; its real close_game run against a test Wow.exe in a Wine 11.23 virtual desktop: timeout as written and with either fix alone, closed with both; git merge-tree: its commit alone merges clean into nexus-pr1, the whole branch conflicts in 5 files. Not tested on a phone or with Proton.
+**Completed**: none
+---
+## 2026-12-22 18:05 — nexus
+**Summary**: Reviewed the first WoW session on the second phone: install, login and world work; clean exit; frame pacing in the world is uneven.
+**Verified**: Read the pulled logs of session 2026-12-22-03: client installed, key patch active, Child exited (0), no crash; one character folder in WTF; fps lines from vkbridge-server.log. No code changed.
+**Completed**: none
+---
+## 2026-12-22 17:46 — nexus
+**Summary**: Launcher F13 (install question inside the launcher, not a giant window) bundled and installed on the second phone.
+**Verified**: ./init.sh OK (ARM64+x64 -Werror, 91/91); Wine x64 in Spanish: question, Back, clicks around it ignored, Install here starts the download; on the Xiaomi 15T Pro the panel shows at the right size after tapping INSTALL. Download and WoW not verified on that phone.
+**Completed**: none
+---
+## 2026-12-22 17:42 — nexus
+**Summary**: Fixed the launcher's install question being hidden on a fresh phone: owned dialogs stay on screen without Steam. Installed on the second phone.
+**Verified**: test_nonsteam_focus 20 pass (5 new); the real launcher dialog under Wine/Xvfb is tagged and not hidden; on the Xiaomi 15T Pro the question stays on screen, full size, after tapping INSTALL. Client download and WoW itself not verified there.
+**Completed**: none
+---
+## 2026-12-22 17:34 — nexus
+**Summary**: Installed Nexus with launcher F12 on a second phone (Xiaomi 15T Pro, Mali-G925) from scratch; found that first run waits for a manual runtime install.
+**Verified**: adb install Success; runtime ubuntu-r1-rc4 and DroidDeck-Proton 11-12.1 installed on the phone; session READY without Steam (mode run) with the Forever Plus launcher on screen, realm online. WoW client not installed yet and the game not tested there.
+**Completed**: none
+---
+## 2026-12-22 17:14 — nexus
+**Summary**: Launcher F12 approved by the user and merged; it is now the default launcher of local Nexus builds. Next APK is ready to install with tools/nexus.sh volver 1.
+**Verified**: Launcher ./init.sh OK (ARM64 and x64 with -Werror, 91/91); Wine render of the button labels shows SINCRONIZANDO fitting; user approved the F12 look on the phone (before the label fix). New Nexus APK built with nexus.sh carries exe sha 4699a6a0 and has the same signing key; not installed.
+**Completed**: none
+---
+## 2026-12-22 16:59 — nexus
+**Summary**: Reviewed the launcher's F12 change (PLAY button and launch bar) and built a Nexus test APK with it; nothing merged or installed.
+**Verified**: ARM64 and x64 builds with -Werror and 91/91 launcher tests pass; Wine x64 run in Spanish: slide-off starts nothing, a tap starts the game once, a second tap while loading does nothing, the launcher closes when the game exits. APK carries the new launcher and has the same signing key. Not seen on the phone; ARM64 exe not run.
+**Completed**: none
+---
+## 2026-12-22 16:43 — nexus
+**Summary**: Reviewed PR #2 (do not merge as is) and added tools/nexus.sh so the user can build, install, roll back and pull logs alone; corrected the wrong build_local.sh advice.
+**Verified**: PR #2 in a temporary worktree: compile and 44 selected tests pass. nexus.sh: real compilar, estado, registros and versiones on the PC/phone; install, rollback, rejected install, no phone and open-game refusal only against a fake adb. New APK has the same file set and signing key as the installed one. NOT done: real install with the script, actualizar, captura. WoW Forever+ ran twice on 2026-12-22 per the phone's logs (mode run, Wow-ARM64.exe); a Battle.net tile without Steam is still untested.
+**Completed**: none
+---
+## Pending (handoff 2026-12-22)
+1. Do NOT run `tools/build_local.sh` yet: it deletes the prepared `assets/linuxfs` and then stops, because the published gamescope-3.16.29-p19 asset (sha256 e733...) does not match the pin in `tools/gamescope/release.env` (835c...). Decide the pin first. Until then build with `tools/nexus.sh`, which reuses the prepared runtime (only `build_local.sh` itself changed since it was prepared).
+2. Test on the phone that a game installed through Battle.net starts without Steam (578f36182). WoW Forever+ from its own tab already ran on 2026-12-22 (mode run).
+3. N4, trim Settings in WoW-only builds: not started; ask the user how much to hide first. Proposal: hide Smart glasses and the Steam-only rows (Steam account, Steam core choice, xalia, SteamGridDB key), in the settings search too; keep Performance, Controller and Diagnostics.
+---
+## 2026-12-22 15:41 — nexus
+**Summary**: Merged b8fa26ea6 (build_local.sh cached() fix) into nexus-pr1 and pushed the 10 Nexus commits plus the merge (077de296b) to origin/claude/project-thread-650wmk, PR #1, so the user's other agent can continue. No feature work; N4 still open and not decided.
+**Verified**: Remote head equals local HEAD 077de296b; merge clean; bash -n build_local.sh ok; test_proton_run_tool 2 and test_runtime_inputs* 35 pass; Gradle NoSteamLaunch, Onboarding, NavTabs, WowOnlyLibrary, LibraryVisibility, ForeverPlusBundle, DirectTouchHold, ProtonExtras tests BUILD SUCCESSFUL; no private files, keys or IPs found in the pushed commits. runtime_inputs verify fails until build_local.sh is rerun. No APK built or installed.
+**Completed**: none
+---
+## 2026-12-21 09:28 — nexus
+**Summary**: WoW-only Nexus: every game starts without Steam (GameEnvironment.gameNoSteam true under WowOnly, needs_steam no longer flips it, toggle hidden in game menu and session drawer). Commit 578f36182, installed on the phone.
+**Verified**: NoSteamLaunchTest 9 (new aWowOnlyBuildStartsEveryGameWithoutSteamAndNeverSwitchesBack), GameEnvironmentTest 16, SelectedGameProfileTest 8, GameEnvironmentStoreTest, GameProfileManagerTest pass; assembleDebug RC=0; runtime_inputs verified; adb install Success (lastUpdateTime 09:28:06) with no game running. Phone logs 12-20 battle-net and 12-21 proton-run sessions were already MODE_RUN; no in-game test after the fix yet.
+**Completed**: none
+---
+## 2026-12-21 09:23 — nexus
+**Summary**: Installed the WoW-only Nexus APK (N1-N3, HEAD 346c7f0c7) on the phone over Wi-Fi ADB.
+**Verified**: adb install -r Success; dumpsys lastUpdateTime 2026-12-21 09:23:22; checked no wow/wine process was running before install. Look on the phone not yet checked.
+**Completed**: none
+---
+## 2026-12-21 09:08 — nexus
+**Summary**: N3 done: WoW-only side rail = Library, Downloads, Settings, Updates (NavTabs.WOW_TABS fixed order, no More, no MaliBridge library tab); opens on Library. N1-N3 committed on nexus-pr1; not yet on the phone (ADB offline).
+**Verified**: NavTabsTest 20 (incl. new aWowOnlyBuildHasLibraryDownloadsSettingsAndUpdatesAlone), MbLibraryRailTest 3, NavigationSelectionTest 4, UpdatesRailIconTest 2 all pass; assembleDebug RC=0; runtime_inputs apk verified; APK carries ForeverPlus exe sha 5d220acb. adb install not done: device 127.0.0.1:15555 not found.
+**Completed**: none
+---
+## 2026-12-21 09:05 — nexus
+**Summary**: N2 done: WoW-only Library (WowOnlyLibrary in LibraryPage.kt) shows Battle.net + WoW Forever+ entries/tabs only, no All tab or manager; core/WowOnly switch with droiddeck.fullApp for tests.
+**Verified**: Unit tests pass: WowOnlyLibraryTest 4, LibraryVisibilityTest 12 (incl. new Compose test aWowOnlyBuildShowsTheBattleNetAndWowForeverTabsAlone), LibraryEntriesTest 20, GamesClientTagTest 4, OnboardingTest 9; assembleDebug RC=0. Not installed on the phone yet.
+**Completed**: none
+---
+## 2026-12-21 09:02 — nexus
+**Summary**: N1 done: WoW-only build flag BuildConfig.WOW_ONLY; first run skips Steam client step/prefetch and no longer auto-starts Steam. Commit on nexus-pr1.
+**Verified**: OnboardingTest + ProtonMenu*Test pass (31 tests incl. new aWowOnlyBuildHasNoSteamStep); assembleDebug RC=0; runtime_inputs apk verified; generated BuildConfig WOW_ONLY=true. Not installed on the phone and not tested on a fresh install.
+**Completed**: none
+---
+## 2026-12-21 08:55 — nexus
+**Summary**: User dropped the 'launcher APK only for owner devices' rule; recorded decision. Pointed the user to the existing test APK to share.
+**Verified**: sha256sum and size of app/build/outputs/apk/debug/app-debug.apk (3eb09c67…, 252M); unzip -l shows the ForeverPlus exe asset and no personal files. No new build.
+**Completed**: none
+---
+## 2026-12-21 08:53 — nexus
+**Summary**: Read-only check of whether the Nexus test APK can be shared with a tester; no code changes. The APK carries the private ForeverPlus launcher, so the user must decide.
+**Verified**: git status/log on nexus-pr1 (5 local commits unpushed, clean besides untracked images/); unzip -l of app-debug.apk (Dec 19 18:09, 264 MB) shows assets/foreverplus/ForeverPlus-Mali.exe and no WTF/log/account/cache files.
+**Completed**: none
