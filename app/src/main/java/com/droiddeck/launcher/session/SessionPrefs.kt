@@ -304,7 +304,7 @@ object SessionPrefs {
     }
 
     /** The touch mode to bring back when the quick button turns the touchscreen on again. */
-    fun touchBeforeOff(context: Context): String = prefs(context).getString("touchBeforeOff", TOUCH_AUTO) ?: TOUCH_AUTO
+    fun touchBeforeOff(context: Context): String = prefs(context).getString("touchBeforeOff", defaultTouchMode()) ?: defaultTouchMode()
 
     fun setTouchBeforeOff(context: Context, mode: String) {
         prefs(context).edit().putString("touchBeforeOff", mode).apply()
@@ -807,7 +807,9 @@ object SessionPrefs {
     const val TOUCH_GESTURES = "gestures"
     const val TOUCH_OFF = "off"
 
-    fun touchMode(context: Context): String = prefs(context).getString("touch", TOUCH_AUTO) ?: TOUCH_AUTO
+    internal fun defaultTouchMode(): String = if (com.droiddeck.launcher.core.WowOnly.on) TOUCH_DIRECT else TOUCH_AUTO
+
+    fun touchMode(context: Context): String = prefs(context).getString("touch", defaultTouchMode()) ?: defaultTouchMode()
 
     fun setTouchMode(context: Context, mode: String) {
         prefs(context).edit().putString("touch", mode).apply()

@@ -4,6 +4,7 @@ import android.content.Context
 import android.hardware.display.DisplayManager
 import android.util.DisplayMetrics
 import android.view.Display
+import com.droiddeck.launcher.core.WowOnly
 import com.droiddeck.launcher.session.SessionPrefs
 import org.json.JSONArray
 import org.json.JSONObject
@@ -17,6 +18,7 @@ object InputLibraries {
     private const val REDESIGN_BACKUP = "library-before-controller-revert"
     private const val KEY = "library"
     private const val RECOVERY = "library-recovery."
+    private const val WOW_TOUCH_ADDED = "wow-touch-added"
     const val OVERLAY = "builtin.overlay"
     const val DECK = "builtin.deck"
     const val TRACKPAD = "builtin.trackpad"
@@ -79,12 +81,20 @@ object InputLibraries {
         prefs(context).edit().putString(GAMES, list.toString()).apply()
     }
 
+    private fun applyWowTouch(p: android.content.SharedPreferences, library: InputLibrary, fresh: Boolean): Pair<InputLibrary, Boolean> {
+        if (!WowOnly.on || (!fresh && p.getBoolean(WOW_TOUCH_ADDED, false))) return library to false
+        return WowTouchPreset.add(library, makeDefault = fresh) to true
+    }
+
     @Synchronized
     fun read(context: Context): InputLibrary {
         val p = prefs(context)
         val raw = p.getString(KEY, null)
         val decoded = raw?.let { decode(it, context) }
-        if (raw != null && decoded == null) return scopeLayouts(upgradeStockLayouts(upgradeOverlay(context, migrate(context))))
+        if (raw != null && decoded == null) {
+            val fallback = scopeLayouts(upgradeStockLayouts(upgradeOverlay(context, migrate(context))))
+            return if (WowOnly.on) WowTouchPreset.add(fallback, makeDefault = true) else fallback
+        }
         var library = decoded ?: scopeLayouts(upgradeStockLayouts(upgradeOverlay(context, migrate(context))))
         val version = raw?.let { JSONObject(it).getInt("version") } ?: 0
         if (version in redesignVersions && raw != null) {
@@ -110,13 +120,15 @@ object InputLibraries {
                 }
                 val merged = mergeScreenKeys(migrated, legacy)
                 val upgraded = merged ?: migrated
-                val encoded = encode(upgraded)
+                val (finalLibrary, markWowTouch) = applyWowTouch(p, upgraded, fresh = raw == null)
+                val encoded = encode(finalLibrary)
                 require(encoded.length <= 2_000_000)
                 val edit = p.edit().putString(KEY, encoded).putString(LegacyScreenKeyMigration.BACKUP, legacy)
                 if (merged != null) edit.putBoolean(LegacyScreenKeyMigration.MERGED, true)
+                if (markWowTouch) edit.putBoolean(WOW_TOUCH_ADDED, true)
                 if (!edit.commit()) return library
                 LegacyScreenKeyMigration.clean(context)
-                return upgraded
+                return finalLibrary
             }
         }
         val backup = p.getString(LegacyScreenKeyMigration.BACKUP, null)
@@ -127,7 +139,20 @@ object InputLibraries {
                 if (encoded.length <= 2_000_000 && p.edit().putString(KEY, encoded).putBoolean(LegacyScreenKeyMigration.MERGED, true).commit()) library = merged
             }
         }
-        if (raw == null || version < VERSION) write(context, library)
+        val (finalLibrary, markWowTouch) = applyWowTouch(p, library, fresh = raw == null)
+        val wowTouchChanged = finalLibrary != library
+        library = finalLibrary
+        if (markWowTouch) {
+            if (raw == null || version < VERSION || wowTouchChanged) {
+                val encoded = encode(library.validate())
+                require(encoded.length <= 2_000_000) { "The input library is too large to save." }
+                p.edit().putString(KEY, encoded).putBoolean(WOW_TOUCH_ADDED, true).apply()
+            } else {
+                p.edit().putBoolean(WOW_TOUCH_ADDED, true).apply()
+            }
+        } else if (raw == null || version < VERSION) {
+            write(context, library)
+        }
         if (p.contains(LegacyScreenKeyMigration.BACKUP)) LegacyScreenKeyMigration.clean(context)
         return library
     }
@@ -222,6 +247,7 @@ object InputLibraries {
     }.isSuccess
 
     fun defaultPositions(context: Context, library: InputLibrary, layout: SavedInputLayout): Pair<List<InputSurfaceElement>, Float>? {
+        WowTouchPreset.defaultPositions(layout)?.let { return it }
         val origin = layout.origin ?: layout.id
         InputStockLayouts.layouts().firstOrNull { it.id == origin }?.let { return it.elements to it.aspect }
         if (origin == OVERLAY || origin.startsWith("migrated.layout.")) {

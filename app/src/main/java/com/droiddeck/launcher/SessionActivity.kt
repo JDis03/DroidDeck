@@ -331,7 +331,7 @@ class SessionActivity : ComponentActivity(), SurfaceHolder.Callback, com.droidde
     private var steamTouchInUse by mutableStateOf(false)
     private val steamTouchRetry = Runnable { updateOnScreenControls() }
     private var steamTouchOptions: com.droiddeck.launcher.input.SteamTouchConfig.Options? = null
-    private var routedTouchMode = SessionPrefs.TOUCH_AUTO
+    private var routedTouchMode = SessionPrefs.defaultTouchMode()
     private var touchRoute: com.droiddeck.launcher.input.TouchRouter.Route? = null
     private var penSettings by mutableStateOf(SessionPrefs.Pen())
     private var penSeen by mutableStateOf(false)
@@ -404,7 +404,7 @@ class SessionActivity : ComponentActivity(), SurfaceHolder.Callback, com.droidde
     private var scrollTouchGesture = false
     private var scrollRestX = 0f
     private var scrollRestY = 0f
-    private var touchMode by mutableStateOf(SessionPrefs.TOUCH_AUTO)
+    private var touchMode by mutableStateOf(SessionPrefs.defaultTouchMode())
     private var cursorPos by mutableStateOf(androidx.compose.ui.geometry.Offset(-100f, -100f))
     private var cursorVisible by mutableStateOf(false)
     private var floodColor by mutableStateOf<Int?>(null)
