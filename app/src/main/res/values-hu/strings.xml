@@ -4182,4 +4182,8 @@
     <string name="steam_store_linux_build">Ez a játék a Linux-verzióját telepíti. Telepítsd a Steamből.</string>
     <string name="game_zoom_title">Játék nagyítása</string>
     <string name="game_zoom_hint">A játék nagyításának beállítása 100% és 300% között</string>
+    <string name="input_wow_jump">Ugrás</string>
+    <string name="input_wow_run">Futás</string>
+    <string name="input_wow_interact">Interakció</string>
+    <string name="input_wow_target">Célpont</string>
 </resources>

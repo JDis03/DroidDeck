@@ -5,12 +5,12 @@ internal object WowTouchPreset {
     const val LAYOUT = "wow-touch.layout"
     const val BINDINGS = "wow-touch.primary"
     const val NAME = "WoW touch"
-    const val ASPECT = 2.046875f
+    const val ASPECT = 2.1656f
+    const val TINT = 0xFFC79A4B.toInt()
 
     private const val MOVE = "wow:move"
     private const val CAMERA = "wow:camera"
     private const val JUMP = "wow:jump"
-    private const val TARGET = "wow:target"
     private const val INTERACT = "wow:interact"
     private const val AUTORUN = "wow:autorun"
     private const val ESC = "wow:esc"
@@ -20,7 +20,6 @@ internal object WowTouchPreset {
         MOVE to InputAction.Directions(17, 32, 31, 30),
         CAMERA to InputAction.Directions(103, 106, 108, 105),
         JUMP to InputAction.Keys(listOf(57)),
-        TARGET to InputAction.Keys(listOf(15)),
         INTERACT to InputAction.Keys(listOf(33)),
         AUTORUN to InputAction.Keys(listOf(69)),
         ESC to InputAction.Keys(listOf(1)),
@@ -34,44 +33,40 @@ internal object WowTouchPreset {
 
     fun elements(): List<InputSurfaceElement> = listOf(
         InputSurfaceElement(
-            InputElementKind.STICK.control, .049f, .645f, .104f, .213f,
+            InputElementKind.STICK.control, .043f, .616f, .119f, .258f,
             id = MOVE, kind = InputElementKind.STICK, name = "Move",
             floating = true, hideWhenIdle = true, buttonShape = InputButtonShape.CIRCLE, alwaysShown = false,
         ),
         InputSurfaceElement(
-            InputElementKind.STICK.control, .843f, .538f, .104f, .213f,
+            InputElementKind.STICK.control, .853f, .487f, .104f, .225f,
             id = CAMERA, kind = InputElementKind.STICK, name = "Camera",
             floating = true, hideWhenIdle = true, buttonShape = InputButtonShape.CIRCLE, alwaysShown = false,
         ),
         InputSurfaceElement(
-            InputElementKind.BUTTON.control, .863f, .813f, .063f, .129f,
+            InputElementKind.BUTTON.control, .874f, .798f, .062f, .134f,
             id = JUMP, kind = InputElementKind.BUTTON, name = "Jump",
-            buttonShape = InputButtonShape.CIRCLE, alwaysShown = false,
+            image = InputButtonImages.WOW_JUMP, buttonShape = InputButtonShape.CIRCLE, alwaysShown = false,
         ),
         InputSurfaceElement(
-            InputElementKind.BUTTON.control, .085f, .064f, .087f, .076f,
-            id = TARGET, kind = InputElementKind.BUTTON, name = "Target",
-            buttonShape = InputButtonShape.PILL, alwaysShown = false,
-        ),
-        InputSurfaceElement(
-            InputElementKind.BUTTON.control, .237f, .751f, .087f, .076f,
+            InputElementKind.BUTTON.control, .190f, .600f, .050f, .110f,
             id = INTERACT, kind = InputElementKind.BUTTON, name = "Interact",
-            buttonShape = InputButtonShape.PILL, alwaysShown = false,
+            image = InputButtonImages.WOW_INTERACT, buttonShape = InputButtonShape.CIRCLE, alwaysShown = false,
         ),
         InputSurfaceElement(
-            InputElementKind.BUTTON.control, .165f, .540f, .050f, .102f,
+            InputElementKind.BUTTON.control, .193f, .788f, .044f, .094f,
             id = AUTORUN, kind = InputElementKind.BUTTON, name = "Run",
-            buttonShape = InputButtonShape.CIRCLE, alwaysShown = false,
+            image = InputButtonImages.WOW_RUN, buttonShape = InputButtonShape.CIRCLE, alwaysShown = false,
         ),
         InputSurfaceElement(
-            InputElementKind.BUTTON.control, .699f, .292f, .071f, .072f,
+            InputElementKind.BUTTON.control, .437f, .036f, .036f, .078f,
             id = ESC, kind = InputElementKind.BUTTON, name = "Esc",
-            buttonShape = InputButtonShape.ROUNDED, alwaysShown = false,
+            image = InputButtonImages.WOW_CLOSE, buttonShape = InputButtonShape.CIRCLE, alwaysShown = false,
         ),
         InputSurfaceElement(
-            InputElementKind.BUTTON.control, .129f, .878f, .050f, .102f,
+            InputElementKind.BUTTON.control, .492f, .036f, .036f, .078f,
             id = KEYBOARD, kind = InputElementKind.BUTTON, name = "Keyboard",
-            icon = InputButtonIcons.KEYBOARD, buttonShape = InputButtonShape.CIRCLE, alwaysShown = false,
+            icon = InputButtonIcons.KEYBOARD, image = InputButtonImages.WOW_KEYBOARD,
+            buttonShape = InputButtonShape.CIRCLE, alwaysShown = false,
         ),
     )
 
@@ -80,7 +75,7 @@ internal object WowTouchPreset {
         name = NAME,
         elements = elements(),
         template = InputLayoutTemplate.CUSTOM,
-        style = InputSurfaceStyle(),
+        style = InputSurfaceStyle(tint = TINT),
         screen = InputLayoutScreen.MAIN,
         aspect = ASPECT,
     )

@@ -4152,4 +4152,8 @@
     <string name="steam_store_linux_build">このゲームは Linux 版をインストールします。Steam からインストールしてください。</string>
     <string name="game_zoom_title">ゲームズーム</string>
     <string name="game_zoom_hint">ゲームの拡大率を100%から300%の間で調整します</string>
+    <string name="input_wow_jump">ジャンプ</string>
+    <string name="input_wow_run">走る</string>
+    <string name="input_wow_interact">インタラクト</string>
+    <string name="input_wow_target">ターゲット</string>
 </resources>

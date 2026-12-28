@@ -4182,4 +4182,8 @@
     <string name="steam_store_linux_build">Deze game installeert zijn Linux-versie. Installeer hem via Steam.</string>
     <string name="game_zoom_title">Gamezoom</string>
     <string name="game_zoom_hint">Pas de spelvergroting aan van 100% tot 300%</string>
+    <string name="input_wow_jump">Springen</string>
+    <string name="input_wow_run">Rennen</string>
+    <string name="input_wow_interact">Interactie</string>
+    <string name="input_wow_target">Doelwit</string>
 </resources>

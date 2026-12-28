@@ -4342,4 +4342,8 @@
     <string name="steam_store_linux_build">تثبّت هذه اللعبة إصدار Linux الخاص بها. ثبّتها من Steam.</string>
     <string name="game_zoom_title">تكبير اللعبة</string>
     <string name="game_zoom_hint">اضبط تكبير اللعبة من 100% إلى 300%</string>
+    <string name="input_wow_jump">قفز</string>
+    <string name="input_wow_run">ركض</string>
+    <string name="input_wow_interact">تفاعل</string>
+    <string name="input_wow_target">هدف</string>
 </resources>

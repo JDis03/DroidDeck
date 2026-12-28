@@ -1,15 +1,73 @@
 package com.droiddeck.launcher.input
 
 import android.content.Context
+import android.content.res.Resources
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.drawable.Drawable
 import android.net.Uri
+import com.droiddeck.launcher.R
 import java.io.File
 import java.util.UUID
 
 internal object InputButtonImages {
     const val DIR = "screenkeys"
     private const val MAX_SIZE_DP = 140
+
+    const val WOW_JUMP = "wow-jump"
+    const val WOW_RUN = "wow-run"
+    const val WOW_INTERACT = "wow-interact"
+    const val WOW_CLOSE = "wow-close"
+    const val WOW_KEYBOARD = "wow-keyboard"
+    const val WOW_TARGET = "wow-target"
+
+    internal data class BuiltIn(val name: String, val drawableRes: Int)
+
+    val builtIns: List<BuiltIn> = listOf(
+        BuiltIn(WOW_JUMP, R.drawable.ic_wow_jump),
+        BuiltIn(WOW_RUN, R.drawable.ic_wow_run),
+        BuiltIn(WOW_INTERACT, R.drawable.ic_wow_interact),
+        BuiltIn(WOW_CLOSE, R.drawable.ic_wow_close),
+        BuiltIn(WOW_KEYBOARD, R.drawable.ic_wow_keyboard),
+        BuiltIn(WOW_TARGET, R.drawable.ic_wow_target),
+    )
+
+    private val builtInsByName: Map<String, BuiltIn> = builtIns.associateBy { it.name }
+
+    fun builtIn(name: String): BuiltIn? = builtInsByName[name]
+
+    fun drawableRes(name: String): Int? = builtInsByName[name]?.drawableRes
+
+    fun drawable(context: Context, name: String): Drawable? = drawableRes(name)?.let { context.getDrawable(it) }
+
+    fun label(context: Context, name: String): String? = when (name) {
+        WOW_JUMP -> context.getString(R.string.input_wow_jump)
+        WOW_RUN -> context.getString(R.string.input_wow_run)
+        WOW_INTERACT -> context.getString(R.string.input_wow_interact)
+        WOW_CLOSE -> context.getString(R.string.common_close)
+        WOW_KEYBOARD -> "${context.getString(R.string.drawer_keyboard)} (WoW)"
+        WOW_TARGET -> context.getString(R.string.input_wow_target)
+        else -> null
+    }
+
+    fun decodeBuiltIn(resources: Resources, resId: Int, targetPx: Int): Bitmap? {
+        if (targetPx <= 0) return null
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true; inScaled = false }
+        BitmapFactory.decodeResource(resources, resId, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+        var sample = 1
+        while (bounds.outWidth / (sample * 2) >= targetPx && bounds.outHeight / (sample * 2) >= targetPx) {
+            sample *= 2
+        }
+        val decoded = BitmapFactory.decodeResource(resources, resId, BitmapFactory.Options().apply {
+            inSampleSize = sample
+            inScaled = false
+        }) ?: return null
+        if (decoded.width == targetPx && decoded.height == targetPx) return decoded
+        val scaled = Bitmap.createScaledBitmap(decoded, targetPx, targetPx, true)
+        if (scaled !== decoded) decoded.recycle()
+        return scaled
+    }
 
     fun file(context: Context, name: String): File? =
         name.takeIf { it.matches(Regex("[A-Za-z0-9_.-]{1,128}")) && it != "." && it != ".." }?.let { File(File(context.filesDir, DIR), it) }

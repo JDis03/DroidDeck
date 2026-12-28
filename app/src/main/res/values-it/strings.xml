@@ -4221,4 +4221,8 @@
     <string name="steam_store_linux_build">Questo gioco installa la sua versione Linux. Installalo da Steam.</string>
     <string name="game_zoom_title">Zoom del gioco</string>
     <string name="game_zoom_hint">Regola l\'ingrandimento del gioco dal 100% al 300%</string>
+    <string name="input_wow_jump">Salta</string>
+    <string name="input_wow_run">Corri</string>
+    <string name="input_wow_interact">Interagisci</string>
+    <string name="input_wow_target">Bersaglio</string>
 </resources>

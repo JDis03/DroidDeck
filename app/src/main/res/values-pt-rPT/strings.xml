@@ -4221,4 +4221,8 @@
     <string name="steam_store_linux_build">Este jogo instala a sua versão para Linux. Instale-o a partir do Steam.</string>
     <string name="game_zoom_title">Zoom do jogo</string>
     <string name="game_zoom_hint">Ajuste a ampliação do jogo de 100% a 300%</string>
+    <string name="input_wow_jump">Saltar</string>
+    <string name="input_wow_run">Correr</string>
+    <string name="input_wow_interact">Interagir</string>
+    <string name="input_wow_target">Alvo</string>
 </resources>

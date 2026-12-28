@@ -65,7 +65,7 @@ internal object InputLayoutFile {
                 .put("shape", shape).put("customColor", 0).put("bindings", binds).put("scale", scale.toDouble())
                 .put("x", (e.x + e.width / 2).toDouble()).put("y", (e.y + e.height / 2).toDouble())
                 .put("toggleSwitch", e.toggle).put("swipeable", false)
-                .put("text", if (e.icon != 0 || e.image.isNotEmpty()) "" else e.name).put("iconId", 0)
+                .put("text", if (InputButtonImages.builtIn(e.image) != null) e.name else if (e.icon != 0 || e.image.isNotEmpty()) "" else e.name).put("iconId", 0)
                 .apply { if (e.opacity < 1f) put("opacity", e.opacity.toDouble()) })
         }
         if (elements.length() == 0) return null
