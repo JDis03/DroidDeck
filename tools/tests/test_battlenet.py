@@ -651,6 +651,117 @@ class GamepadTest(Temp):
         self.assertEqual(config.read_text(), 'SET GamePadEnable "0"\nSET gxApi "D3D11"\n')
         self.assertFalse((other / "_retail_/WTF").exists())
 
+    CLIENT = (1, ["C:\\Program Files (x86)\\Battle.net\\Battle.net.exe"])
+    AGENT = (2, ["C:\\ProgramData\\Battle.net\\Agent\\Agent.9922\\Agent.exe"])
+    WOW = (3, ["D:\\wow\\World of Warcraft\\_forever_\\Wow-arm64.exe", "-launcherlogin", "-uid", "wowf"])
+    BOTH = 'SET GamePadEnable "1"\nSET gxApi "D3D11"\n'
+
+    def agent_installs(self, *entries):
+        def field(number, value):
+            return BNET["encode_varint"](number << 3 | 2) + BNET["encode_varint"](len(value)) + value
+        self.write("Steam/steamapps/compatdata/%s/pfx/drive_c/ProgramData/Battle.net/Agent/product.db" % BNET["APP_ID"], b"".join(
+            field(1, field(1, uid.encode()) + field(2, product.encode()) + field(3, field(1, str(folder).encode()))
+                  + field(4, field(1, b"\x08\x00"))) for uid, product, folder in entries))
+
+    def forever(self, exe=True):
+        folder = self.tmp / "Games/World of Warcraft/_forever_"
+        folder.mkdir(parents=True, exist_ok=True)
+        if exe:
+            (folder / "Wow-arm64.exe").write_bytes(b"MZ")
+        self.agent_installs(("battle.net", "bna", "C:/Program Files (x86)/Battle.net"),
+                            ("wow_forever", "wowf", "Z:" + str(folder.parent)))
+        return folder / "WTF/Config.wtf"
+
+    def new_settings(self, *processes):
+        with mock.patch.dict(BNET, {"say": lambda message: None}):
+            return BNET["new_wow_settings"](str(self.tmp / "Steam"), list(processes))
+
+    def test_a_game_installed_while_battle_net_is_open_gets_its_settings_before_its_first_start(self):
+        self.assertEqual(self.new_settings(self.CLIENT), [])
+        config = self.forever(exe=False)
+        self.assertEqual(self.new_settings(self.CLIENT), [])
+        self.assertFalse(config.parent.exists())
+        self.forever()
+        self.assertEqual(self.new_settings(self.CLIENT, self.AGENT), [str(config)])
+        self.assertEqual(config.read_text(), self.BOTH)
+        self.assertTrue((config.parent / ".droiddeck-d3d11").exists())
+        config.write_text('SET gxApi "D3D12"\n')
+        self.assertEqual(self.new_settings(self.CLIENT), [])
+        self.assertEqual(config.read_text(), 'SET gxApi "D3D12"\n')
+
+    def test_a_running_game_gets_its_settings_once_it_has_exited(self):
+        config = self.forever()
+        self.assertEqual(self.new_settings(self.CLIENT, self.WOW), [])
+        self.assertFalse(config.exists())
+        self.write("Games/World of Warcraft/_forever_/WTF/Config.wtf", 'SET gxApi "D3D12"\nSET GamePadEnable "0"\n')
+        self.assertEqual(self.new_settings(self.CLIENT), [str(config)])
+        self.assertEqual(config.read_text(), 'SET gxApi "D3D11"\nSET GamePadEnable "0"\n')
+
+    def test_only_world_of_warcraft_is_taken_from_the_agents_database(self):
+        diablo = self.tmp / "Games/Diablo IV/_retail_"
+        diablo.mkdir(parents=True)
+        (diablo / "Wow.exe").write_bytes(b"MZ")
+        self.agent_installs(("fenris", "fenris", "Z:" + str(diablo.parent)), ("wow", "wow", "Z:" + str(self.tmp / "Missing")))
+        self.assertEqual(self.new_settings(self.CLIENT), [])
+        self.assertFalse((diablo / "WTF").exists())
+        config = self.forever()
+        database = Path(BNET["drive_c"](str(self.tmp / "Steam"))).joinpath(*BNET["PRODUCT_DB"])
+        database.write_bytes(database.read_bytes()[:-3])
+        self.assertEqual(self.new_settings(self.CLIENT), [])
+        self.assertFalse(config.exists())
+
+    def test_settings_that_cannot_be_written_are_tried_once(self):
+        self.forever()
+        said = []
+        with mock.patch.dict(BNET, {"say": said.append}), mock.patch.object(BNET["os"], "makedirs", side_effect=PermissionError):
+            for _ in range(3):
+                self.assertEqual(BNET["new_wow_settings"](str(self.tmp / "Steam"), [self.CLIENT]), [])
+        self.assertEqual(len(said), 1)
+
+    def test_a_game_with_no_uninstall_entry_gets_its_settings_as_battle_net_opens(self):
+        config = self.forever()
+        with mock.patch.dict(BNET, {"say": lambda message: None}):
+            self.assertEqual(BNET["wow_settings"](str(self.tmp / "Steam")), [str(config)])
+        self.assertEqual(config.read_text(), self.BOTH)
+
+    def test_every_wait_on_battle_net_looks_for_a_new_game(self):
+        waits = {
+            "proton": lambda: BNET["proton"]("launcher.exe", watch="/pfx", poll=0, close_grace=0),
+            "wait_while_open": lambda: BNET["wait_while_open"]("/pfx", grace=0, poll=0),
+            "follow": lambda: BNET["follow"]("/pfx", poll=0, grace=0),
+        }
+        for name, wait in waits.items():
+            with self.subTest(name):
+                shutil.rmtree(self.tmp / "Games", True)
+                BNET["WOW_TRIED"].clear()
+                alive, first_start = [self.CLIENT], []
+
+                def polls():
+                    yield
+                    config = self.forever()
+                    yield
+                    first_start.append(config.read_text() if config.exists() else None)
+                    alive.append(self.WOW)
+                    yield
+                    alive.clear()
+                    yield
+
+                steps = polls()
+
+                class Process:
+                    def wait(self, timeout=None):
+                        next(steps)
+                        if not alive:
+                            return 0
+                        raise BNET["subprocess"].TimeoutExpired("proton", timeout)
+
+                with mock.patch.dict(BNET, {"wine_processes": lambda pfx, proc="/proc": list(alive), "say": lambda message: None}), \
+                        mock.patch.dict(os.environ, {"STEAM_COMPAT_CLIENT_INSTALL_PATH": str(self.tmp / "Steam")}), \
+                        mock.patch.object(BNET["subprocess"], "Popen", lambda cmd, **kw: Process()), \
+                        mock.patch.object(BNET["time"], "sleep", lambda seconds: next(steps)):
+                    wait()
+                self.assertEqual(first_start, [self.BOTH])
+
     def test_pads_look_like_an_xbox_360_pad_only_without_the_steam_client(self):
         proc = self.tmp / "proc"
         self.write("proc/10/cmdline", b"/usr/bin/python3\0/usr/local/bin/droiddeck-battlenet\0")

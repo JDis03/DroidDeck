@@ -67,6 +67,8 @@ REQUEST = "battlenet-request"
 REQUEST_FILE = re.compile(re.escape(REQUEST) + r"\.\d+")
 LIBRARY = None
 WOW_UID = re.compile(r"--uid=wow[a-z0-9_]*", re.I)
+WOW_EXE = re.compile(r"wow[^\\/]*\.exe", re.I)
+WOW_TRIED = set()
 GAMEPAD_SETTING = re.compile(r"(?im)^\s*SET\s+GamePadEnable\s")
 GX_API_SETTING = re.compile(r"(?im)^[ \t]*SET[ \t]+gxApi[ \t].*$")
 GX_API_MARK = ".droiddeck-d3d11"
@@ -759,6 +761,25 @@ def drop_rootfs_drives(root):
     return dropped
 
 
+def agent_wow_folders(root):
+    folders = []
+
+    def entry(data):
+        ids, paths = [], []
+        for path, values in (((1,), ids), ((2,), ids), (INSTALL_FOLDER[1:], paths)):
+            rewrite_field(data, path, lambda value, values=values: values.append(value) or value)
+        if any(value.lower().startswith(b"wow") for value in ids):
+            folders.extend(windows_path(root, value.decode("utf-8", "replace")) for value in paths)
+        return data
+
+    try:
+        with open(os.path.join(drive_c(root), *PRODUCT_DB), "rb") as f:
+            rewrite_field(f.read(), INSTALL_FOLDER[:1], entry)
+    except (OSError, ValueError):
+        return []
+    return [folder for folder in dict.fromkeys(folders) if folder and os.path.isdir(folder)]
+
+
 def wow_folders(root):
     try:
         with open(os.path.join(prefix(root), "pfx", "system.reg"), encoding="utf-8", errors="replace") as f:
@@ -778,56 +799,85 @@ def wow_folders(root):
     return [folder for folder in dict.fromkeys(folders) if os.path.isdir(folder)]
 
 
-def wow_settings(root):
-    changed = []
-    for folder in wow_folders(root):
+def wow_flavors(folders):
+    flavors = []
+    for folder in folders:
         try:
-            flavors = sorted(name for name in os.listdir(folder) if len(name) > 2 and name.startswith("_") and name.endswith("_"))
+            names = sorted(name for name in os.listdir(folder) if len(name) > 2 and name.startswith("_") and name.endswith("_"))
         except OSError:
             continue
-        for name in flavors:
-            if not os.path.isdir(os.path.join(folder, name)):
-                continue
-            wtf = os.path.join(folder, name, "WTF")
-            path = os.path.join(wtf, "Config.wtf")
-            mark = os.path.join(wtf, GX_API_MARK)
-            try:
-                with open(path, encoding="utf-8", errors="replace") as f:
-                    text = f.read()
-            except FileNotFoundError:
-                text = ""
-            except OSError:
-                continue
-            updated, notes = text, []
-            if not GAMEPAD_SETTING.search(updated):
-                updated += ("\n" if updated and not updated.endswith("\n") else "") + 'SET GamePadEnable "1"\n'
-                notes.append("controller support on")
-            first = not os.path.exists(mark)
+        flavors += [os.path.join(folder, name) for name in names if os.path.isdir(os.path.join(folder, name))]
+    return flavors
+
+
+def wow_settings(root, flavors=None):
+    changed = []
+    if flavors is None:
+        flavors = wow_flavors(dict.fromkeys(wow_folders(root) + agent_wow_folders(root)))
+    for flavor in flavors:
+        wtf = os.path.join(flavor, "WTF")
+        path = os.path.join(wtf, "Config.wtf")
+        mark = os.path.join(wtf, GX_API_MARK)
+        try:
+            with open(path, encoding="utf-8", errors="replace") as f:
+                text = f.read()
+        except FileNotFoundError:
+            text = ""
+        except OSError:
+            continue
+        updated, notes = text, []
+        if not GAMEPAD_SETTING.search(updated):
+            updated += ("\n" if updated and not updated.endswith("\n") else "") + 'SET GamePadEnable "1"\n'
+            notes.append("controller support on")
+        first = not os.path.exists(mark)
+        if first:
+            before = updated
+            updated, found = GX_API_SETTING.subn('SET gxApi "D3D11"', updated)
+            if not found:
+                updated += ("\n" if updated and not updated.endswith("\n") else "") + 'SET gxApi "D3D11"\n'
+            if updated != before:
+                notes.append("DirectX 11")
+        if updated == text and not first:
+            continue
+        try:
+            os.makedirs(wtf, exist_ok=True)
+            if updated != text:
+                with open(path + ".tmp", "w", encoding="utf-8") as f:
+                    f.write(updated)
+                os.replace(path + ".tmp", path)
             if first:
-                before = updated
-                updated, found = GX_API_SETTING.subn('SET gxApi "D3D11"', updated)
-                if not found:
-                    updated += ("\n" if updated and not updated.endswith("\n") else "") + 'SET gxApi "D3D11"\n'
-                if updated != before:
-                    notes.append("DirectX 11")
-            if updated == text and not first:
-                continue
-            try:
-                os.makedirs(wtf, exist_ok=True)
-                if updated != text:
-                    with open(path + ".tmp", "w", encoding="utf-8") as f:
-                        f.write(updated)
-                    os.replace(path + ".tmp", path)
-                if first:
-                    with open(mark, "w", encoding="utf-8"):
-                        pass
-            except OSError as error:
-                say("World of Warcraft's settings not written in %s: %s" % (path, error))
-                continue
-            if notes:
-                changed.append(path)
-                say("World of Warcraft's settings in %s: %s" % (path, ", ".join(notes)))
+                with open(mark, "w", encoding="utf-8"):
+                    pass
+        except OSError as error:
+            say("World of Warcraft's settings not written in %s: %s" % (path, error))
+            continue
+        if notes:
+            changed.append(path)
+            say("World of Warcraft's settings in %s: %s" % (path, ", ".join(notes)))
     return changed
+
+
+def new_wow(flavor):
+    if flavor in WOW_TRIED or os.path.exists(os.path.join(flavor, "WTF", GX_API_MARK)):
+        return False
+    try:
+        return any(WOW_EXE.fullmatch(name) for name in os.listdir(flavor))
+    except OSError:
+        return False
+
+
+def new_wow_settings(root, processes=None):
+    """Settings for a World of Warcraft installed while Battle.net is open, before its first start. Only the Agent's database is
+    read: Wine writes the uninstall entries to system.reg later. The game writes Config.wtf as it exits, so a running one waits."""
+    flavors = [flavor for flavor in wow_flavors(agent_wow_folders(root)) if new_wow(flavor)]
+    if not flavors:
+        return []
+    if processes is None:
+        processes = wine_processes(os.path.join(prefix(root), "pfx"))
+    if any(WOW_EXE.fullmatch(program(argv)) for _, argv in processes):
+        return []
+    WOW_TRIED.update(flavors)
+    return wow_settings(root, flavors)
 
 
 def steam_running(proc="/proc"):
@@ -1125,6 +1175,7 @@ def wait_while_open(pfx, grace, poll=None):
     seen = False
     while True:
         serve_requests(pfx)
+        new_wow_settings(steam_root())
         if running(pfx):
             seen = True
         elif seen or time.monotonic() >= deadline:
@@ -1154,6 +1205,7 @@ def proton(exe, args=(), verb=None, watch=None, poll=None, close_grace=None, tid
             continue
         processes = wine_processes(watch)
         serve_requests(watch, processes)
+        new_wow_settings(steam_root(), processes)
         now = time.monotonic()
         if tidy(processes, now):
             seen = True
@@ -1343,6 +1395,7 @@ def follow(pfx, poll=None, grace=None, tidy=None, ask=None):
     while True:
         processes = wine_processes(pfx)
         serve_requests(pfx, processes)
+        new_wow_settings(steam_root(), processes)
         now = time.monotonic()
         if tidy(processes, now):
             processes = wine_processes(pfx)

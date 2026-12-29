@@ -10,6 +10,7 @@ lives in a local server that is not in this repo; this file copies what another 
 | --- | --- | --- |
 | Nexus itself (base for all new work) | `claude/project-thread-650wmk` (PR #1), called `nexus-pr1` on the owner's PC | current |
 | "WoW touch" on-screen controls | `agy/controles-wow` (PR #8) | on the owner's phone, waiting for his in-game test |
+| WoW's settings before its first start from Battle.net | `claude/mando-forever-plus-wpjftg` (PR #9) | not tried on a phone |
 | MaliBridge 0.5.7 | PR #7 | the owner has not decided whether it stays |
 | DXVK 3.2.1 | PR #6, and PR #1 of JDis03/dxvk | in-game comparison pending; needs a published dxvk release first |
 | ForeverTouch updater, `nexus.sh` phone search | PRs #4 and #5 | their commits are already in the base; the owner has not said to close them |
@@ -38,6 +39,10 @@ Code: `input/WowTouchPreset.kt`; tests: `WowTouchPresetTest.kt` (also renders a 
 - `upgrade()` moves a stored preset to the new version only when the player did not edit it. If you change positions or
   keys again, it must still recognise the versions stored before.
 - Physical controller play must stay as it is.
+
+The sticks need `GamePadEnable "1"`. Battle.net starts WoW with `WTF/Config.wtf`, which `droiddeck-battlenet` writes
+(`wow_settings`, and `new_wow_settings` for a game installed while Battle.net is open). The Forever Plus launcher does
+this itself at every start, so Nexus has nothing to do there.
 
 Not checked: the four controls in game, and native sticks on an account that never had ConsolePort.
 
