@@ -21,6 +21,10 @@ object RuntimeAutoUpdate {
     @Suppress("UNUSED_PARAMETER")
     fun allowed(bridge: Boolean) = false
 
+    /** Nexus: on a phone that has no runtime yet, a WoW-only build installs it by itself: nothing in the app works before it. */
+    fun mayRun(installed: String?, bridge: Boolean, wowOnly: Boolean = BuildConfig.WOW_ONLY): Boolean =
+        if (installed == null) wowOnly else allowed(bridge)
+
     fun key(appVersion: Int, release: String) = "$appVersion:$release"
 
     fun claim(context: Context, installed: String?, release: String?, now: Long = System.currentTimeMillis()): Boolean {

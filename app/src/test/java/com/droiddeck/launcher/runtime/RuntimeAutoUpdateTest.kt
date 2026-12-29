@@ -23,6 +23,14 @@ class RuntimeAutoUpdateTest {
         assertFalse(RuntimeAutoUpdate.allowed(false))
     }
 
+    @Test fun onlyAWowOnlyBuildInstallsTheFirstRuntimeByItself() {
+        for (bridge in listOf(true, false)) {
+            assertTrue(RuntimeAutoUpdate.mayRun(null, bridge, wowOnly = true))
+            assertFalse(RuntimeAutoUpdate.mayRun(null, bridge, wowOnly = false))
+            assertFalse(RuntimeAutoUpdate.mayRun("ubuntu-r1-rc1", bridge, wowOnly = true))
+        }
+    }
+
     @Test fun aFirstLaunchInstallsTheRuntimeByItself() {
         assertTrue(RuntimeAutoUpdate.claim(context, null, "ubuntu-r1-rc2"))
     }

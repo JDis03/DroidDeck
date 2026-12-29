@@ -3978,9 +3978,10 @@ class FrontEndActivity : ComponentActivity(), com.droiddeck.launcher.ui.AgentPet
         val release = available?.takeIf { catalogFresh } ?: return
         if (!lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED) || runtimeChangesBlocked() || removalPending) return
         if (installed != null) com.droiddeck.launcher.runtime.RuntimeAutoUpdate.seed(this)
-        // MaliBridge: no runtime is installed or swapped by itself (RuntimeAutoUpdate.allowed is false on every GPU).
-        if (release.version == installed || installed == null) return
-        if (!com.droiddeck.launcher.runtime.RuntimeAutoUpdate.allowed(vkBridge)) return
+        // MaliBridge: an installed runtime is never swapped by itself. Nexus installs the first one, with upstream's conditions.
+        if (release.version == installed || !com.droiddeck.launcher.runtime.RuntimeAutoUpdate.mayRun(installed, vkBridge)) return
+        if (installed == null && (OfflineMode.enabled(this) || !com.droiddeck.launcher.core.DeviceSupport.canDraw(this) ||
+                !com.droiddeck.launcher.frontend.AutoComponents.online(this) || com.droiddeck.launcher.frontend.AutoComponents.firstRunHeldBack(this))) return
         if (com.droiddeck.launcher.runtime.RuntimeAutoUpdate.claim(this, installed, release.version)) {
             Log.i(TAG, "runtime: installing ${release.version} over ${installed ?: "nothing"} by itself")
             if (installed == null) protons.prefetchOwn()
