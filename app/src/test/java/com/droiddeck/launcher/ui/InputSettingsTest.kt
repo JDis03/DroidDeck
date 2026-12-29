@@ -685,4 +685,30 @@ class InputSettingsTest {
             assertTrue(saved.elements.first { it.id == "legacy:a" }.width > before.width * 1.2f)
         }
     }
+
+    @Test fun builtInWowImagesAreSelectableInEveryBuildAndShowTheirNameOnTheChip() {
+        val element = mutableStateOf(InputSurfaceElement(InputControl.A, .1f, .1f, .2f, .2f, name = "Custom button"))
+        compose.setContent { DroidDeckTheme {
+            androidx.compose.foundation.layout.Column { InputElementProperties(element.value) { element.value = it } }
+        } }
+        var current = context.getString(R.string.input_button_text)
+        val importedLabel = context.getString(R.string.input_imported_image)
+        for (item in InputButtonImages.builtIns) {
+            compose.onNodeWithText(current).performClick()
+            val next = InputButtonImages.label(context, item.name)!!
+            compose.onNodeWithText(next).performScrollTo().performClick()
+            compose.runOnIdle {
+                assertEquals(item.name, element.value.image)
+                assertEquals(0, element.value.icon)
+            }
+            compose.onNodeWithText(next).assertExists()
+            compose.onNodeWithText(importedLabel).assertDoesNotExist()
+            current = next
+        }
+        compose.runOnIdle {
+            element.value = element.value.copy(icon = InputButtonIcons.KEYBOARD, image = InputButtonImages.WOW_KEYBOARD)
+        }
+        compose.onNodeWithText(InputButtonImages.label(context, InputButtonImages.WOW_KEYBOARD)!!).assertExists()
+        compose.onNodeWithText(importedLabel).assertDoesNotExist()
+    }
 }

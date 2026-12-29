@@ -4182,4 +4182,8 @@
     <string name="steam_store_linux_build">Tämä peli asentaa Linux-versionsa. Asenna se Steamista.</string>
     <string name="game_zoom_title">Pelin zoomaus</string>
     <string name="game_zoom_hint">Säädä pelin suurennusta välillä 100–300 %</string>
+    <string name="input_wow_jump">Hyppää</string>
+    <string name="input_wow_run">Juokse</string>
+    <string name="input_wow_interact">Vuorovaikuta</string>
+    <string name="input_wow_target">Kohde</string>
 </resources>

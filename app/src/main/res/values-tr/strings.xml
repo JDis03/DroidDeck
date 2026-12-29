@@ -4182,4 +4182,8 @@
     <string name="steam_store_linux_build">Bu oyun Linux sürümünü yükler. Steam\'den yükleyin.</string>
     <string name="game_zoom_title">Oyun yakınlaştırma</string>
     <string name="game_zoom_hint">Oyun yakınlaştırmasını %100 ile %300 arasında ayarlayın</string>
+    <string name="input_wow_jump">Zıpla</string>
+    <string name="input_wow_run">Koş</string>
+    <string name="input_wow_interact">Etkileşim</string>
+    <string name="input_wow_target">Hedef</string>
 </resources>

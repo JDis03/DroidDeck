@@ -103,7 +103,7 @@ data class InputLibrary(
     })
     fun compileStock(isDesktop: Boolean, panel: String? = null): InputProfile {
         val defaults = InputProfile.defaults(profile(activeId(isDesktop)).base)
-        val stock = InputStockLayouts.presets(InputStockLayouts.layouts())
+        val stock = InputStockLayouts.presets(InputStockLayouts.layouts()) + WowTouchPreset.bindings()
         return compileParts(defaults.id, InputRole.entries.associateWith { role ->
             val part = if (role == InputRole.SECONDARY) panelPart(isDesktop, panel) else activePart(isDesktop, role)
             val origin = layouts.firstOrNull { it.id == part.layout }?.origin ?: part.layout
@@ -232,11 +232,13 @@ data class InputLibrary(
         val parts = p.parts.mapValues { (role, part) ->
             val previous = preset(part.bindings)
             val isPrivate = usersOfBindings(part.bindings).all { it.id == id }
+            val layout = layout(id, role)
             val preset = SavedInputBindings(if (isPrivate) previous.id else newInputId(),
                 if (isPrivate) previous.name else (p.name + " / " + role.name.lowercase()).take(80), role == InputRole.PHYSICAL,
-                part.layout?.takeIf { layout(id, role)?.editable == true }, defaults.bindings[role].orEmpty(),
-                elements = (layout(id, role)?.let { InputStockLayouts.actions(it) } ?: emptyMap()) + layout(id, role)?.elements.orEmpty().filter { it.id == "builtin:keyboard" }
-                    .associate { it.id to InputAction.Command(InputCommand.KEYBOARD) })
+                part.layout?.takeIf { layout?.editable == true }, defaults.bindings[role].orEmpty(),
+                elements = (layout?.let { InputStockLayouts.actions(it) + WowTouchPreset.actions(it) } ?: emptyMap()) + layout?.elements.orEmpty().filter { it.id == "builtin:keyboard" }
+                    .associate { it.id to InputAction.Command(InputCommand.KEYBOARD) },
+                clicks = layout?.let { WowTouchPreset.clicks(it) }.orEmpty())
             result = result.withPreset(preset)
             part.copy(bindings = preset.id)
         }

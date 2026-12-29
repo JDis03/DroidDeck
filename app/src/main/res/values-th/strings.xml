@@ -4152,4 +4152,8 @@
     <string name="steam_store_linux_build">เกมนี้ติดตั้งเวอร์ชัน Linux ของตัวเอง ให้ติดตั้งจาก Steam</string>
     <string name="game_zoom_title">ซูมเกม</string>
     <string name="game_zoom_hint">ปรับการขยายเกมตั้งแต่ 100% ถึง 300%</string>
+    <string name="input_wow_jump">กระโดด</string>
+    <string name="input_wow_run">วิ่ง</string>
+    <string name="input_wow_interact">โต้ตอบ</string>
+    <string name="input_wow_target">เป้าหมาย</string>
 </resources>

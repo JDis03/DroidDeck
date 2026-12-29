@@ -4152,4 +4152,8 @@
     <string name="steam_store_linux_build">Trò chơi này cài bản dành cho Linux. Hãy cài từ Steam.</string>
     <string name="game_zoom_title">Thu phóng trò chơi</string>
     <string name="game_zoom_hint">Điều chỉnh độ phóng đại trò chơi từ 100% đến 300%</string>
+    <string name="input_wow_jump">Nhảy</string>
+    <string name="input_wow_run">Chạy</string>
+    <string name="input_wow_interact">Tương tác</string>
+    <string name="input_wow_target">Mục tiêu</string>
 </resources>

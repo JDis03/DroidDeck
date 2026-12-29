@@ -4935,4 +4935,8 @@
     <string name="drawer_pause_game">暫停遊戲</string>
     <string name="game_zoom_hint">將遊戲畫面放大，範圍 100% 至 300%</string>
     <string name="game_zoom_title">遊戲縮放</string>
+    <string name="input_wow_jump">跳躍</string>
+    <string name="input_wow_run">奔跑</string>
+    <string name="input_wow_interact">互動</string>
+    <string name="input_wow_target">目標</string>
 </resources>

@@ -92,4 +92,44 @@ class InputLayoutFileTest {
         assertNull(InputLayoutFile.export(gamepad, library.bindings.firstOrNull { it.layoutId == gamepad.id }, 1000, 500))
         assertEquals("A_B_.icp", InputLayoutFile.fileName(gamepad.copy(name = "A/B?")))
     }
+
+    @Test fun builtInImagesExportButtonNameAsTextWhileImportedImagesAndIconsExportEmpty() {
+        val layout = SavedInputLayout(
+            "wow-export",
+            "WoW export",
+            listOf(
+                InputSurfaceElement(InputElementKind.BUTTON.control, .1f, .1f, .06f, .12f, id = "b1", name = "Jump", image = InputButtonImages.WOW_JUMP, buttonShape = InputButtonShape.CIRCLE),
+                InputSurfaceElement(InputElementKind.BUTTON.control, .2f, .1f, .06f, .12f, id = "b2", name = "Imported", image = "key_custom.png", buttonShape = InputButtonShape.CIRCLE),
+                InputSurfaceElement(InputElementKind.BUTTON.control, .3f, .1f, .06f, .12f, id = "b3", name = "Menu", icon = InputButtonIcons.MENU, buttonShape = InputButtonShape.CIRCLE),
+                InputSurfaceElement(InputElementKind.BUTTON.control, .4f, .1f, .06f, .12f, id = "b4", name = "Target", image = InputButtonImages.WOW_TARGET, buttonShape = InputButtonShape.CIRCLE),
+            ),
+        )
+        val bindings = SavedInputBindings(
+            "wow-export.bindings",
+            "WoW export",
+            false,
+            layout.id,
+            elements = mapOf(
+                "b1" to InputAction.Keys(listOf(57)),
+                "b2" to InputAction.Keys(listOf(33)),
+                "b3" to InputAction.Keys(listOf(1)),
+                "b4" to InputAction.Keys(listOf(15)),
+            ),
+        )
+        val raw = InputLayoutFile.export(layout, bindings, 2772, 1280)!!
+        val exported = JSONObject(raw).getJSONArray("elements")
+        assertEquals(4, exported.length())
+        assertEquals("Jump", exported.getJSONObject(0).getString("text"))
+        assertEquals("", exported.getJSONObject(1).getString("text"))
+        assertEquals("", exported.getJSONObject(2).getString("text"))
+        assertEquals("Target", exported.getJSONObject(3).getString("text"))
+
+        val presetRaw = InputLayoutFile.export(WowTouchPreset.layout(), WowTouchPreset.bindings(), 2772, 1280)!!
+        val presetElements = JSONObject(presetRaw).getJSONArray("elements")
+        val buttonTexts = (0 until presetElements.length())
+            .map { presetElements.getJSONObject(it) }
+            .filter { it.getString("type") == "BUTTON" }
+            .map { it.getString("text") }
+        assertEquals(listOf("Jump", "Interact", "Run", "Esc"), buttonTexts)
+    }
 }

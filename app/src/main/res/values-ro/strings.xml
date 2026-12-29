@@ -4222,4 +4222,8 @@
     <string name="steam_store_linux_build">Acest joc își instalează versiunea pentru Linux. Instalează-l din Steam.</string>
     <string name="game_zoom_title">Zoom joc</string>
     <string name="game_zoom_hint">Reglați mărirea jocului între 100% și 300%</string>
+    <string name="input_wow_jump">Salt</string>
+    <string name="input_wow_run">Alergare</string>
+    <string name="input_wow_interact">Interacțiune</string>
+    <string name="input_wow_target">Țintă</string>
 </resources>

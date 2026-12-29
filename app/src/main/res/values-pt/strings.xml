@@ -4229,4 +4229,8 @@
     <string name="steam_store_close_steam">Feche o Steam primeiro</string>
     <string name="steam_store_session_wait">Pause o download do Steam primeiro</string>
     <string name="steam_store_linux_build">Este jogo instala sua versão para Linux. Instale-o pelo Steam.</string>
+    <string name="input_wow_jump">Pular</string>
+    <string name="input_wow_run">Correr</string>
+    <string name="input_wow_interact">Interagir</string>
+    <string name="input_wow_target">Alvo</string>
 </resources>

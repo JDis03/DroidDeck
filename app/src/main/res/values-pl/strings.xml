@@ -4262,4 +4262,8 @@
     <string name="steam_store_linux_build">Ta gra instaluje swoją wersję dla Linuksa. Zainstaluj ją ze Steama.</string>
     <string name="game_zoom_title">Powiększenie gry</string>
     <string name="game_zoom_hint">Dostosuj powiększenie gry w zakresie od 100% do 300%</string>
+    <string name="input_wow_jump">Skok</string>
+    <string name="input_wow_run">Bieg</string>
+    <string name="input_wow_interact">Interakcja</string>
+    <string name="input_wow_target">Cel</string>
 </resources>
