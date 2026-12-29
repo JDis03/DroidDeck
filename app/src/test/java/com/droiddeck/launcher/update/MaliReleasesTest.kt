@@ -390,10 +390,39 @@ class MaliReleasesTest {
         assertEquals(Problem.CHECKSUM, MaliReleases.checksumProblem(sha, "cd".repeat(32)))
     }
 
-    @Test fun onlyTheMaliBuildFollowsMaliBridgeReleases() {
-        assertEquals(com.droiddeck.launcher.BuildConfig.APPLICATION_ID.endsWith(".mali"), MaliUpdater.forThisBuild)
-        if (MaliUpdater.forThisBuild) assertEquals("ASEbrahim/MaliBridge", MaliUpdater.repo)
-        assertTrue(MaliReleases.Version.parse(com.droiddeck.launcher.BuildConfig.MALI_RELEASE) != null)
+    @Test fun eachBuildFollowsOnlyItsOwnReleases() {
+        val mali = com.droiddeck.launcher.BuildConfig.APPLICATION_ID.endsWith(".mali")
+        val nexus = com.droiddeck.launcher.BuildConfig.APPLICATION_ID == "io.github.jdis03.nexus"
+        val updates = com.droiddeck.launcher.BuildConfig.APP_UPDATES
+        assertEquals(updates && (mali || nexus), MaliUpdater.forThisBuild)
+        if (MaliUpdater.forThisBuild) assertEquals(if (mali) "ASEbrahim/MaliBridge" else "JDis03/DroidDeck", MaliUpdater.repo)
+        assertTrue(MaliReleases.Version.parse(MaliUpdater.installedTag) != null)
+        assertEquals(if (nexus) "Nexus" else "MaliBridge", MaliUpdater.product)
+    }
+
+    // ---- Nexus ------------------------------------------------------------------------------
+
+    @Test fun nexusTakesOnlyApksNamedNexus() {
+        val nexus = asset("Nexus-v0.2.0.apk", id = 7)
+        val bridge = asset("DroidDeck-MaliBridge-v0.2.0.apk", id = 8)
+        assertEquals(7L, MaliReleases.pickApk(listOf(bridge, nexus), "v0.2.0", "Nexus")?.id)
+        assertNull(MaliReleases.pickApk(listOf(bridge), "v0.2.0", "Nexus"))
+        assertNull(MaliReleases.pickApk(listOf(asset("Nexus-v0.1.0.apk")), "v0.2.0", "Nexus"))
+        assertEquals(8L, MaliReleases.pickApk(listOf(bridge, nexus), "v0.2.0")?.id)
+    }
+
+    @Test fun aNexusReleaseIsNewerThanTheOneBefore() {
+        val repo = "JDis03/DroidDeck"
+        val assets = listOf("Nexus-v0.1.1.apk", "Nexus-v0.1.1.apk.sha256").map {
+            assetJson(it, 100, digest = "sha256:$sha", url = "https://github.com/$repo/releases/download/v0.1.1/$it")
+        }
+        val release = MaliReleases.parseRelease(
+            JSONObject().put("tag_name", "v0.1.1").put("assets", JSONArray(assets)), repo, "Nexus",
+        )
+        assertEquals("Nexus-v0.1.1.apk", release.apk?.name)
+        assertEquals("Nexus-v0.1.1.apk.sha256", release.checksum?.name)
+        assertEquals(Standing.NEWER, MaliReleases.standing("v0.1.0", release))
+        assertEquals(Standing.CURRENT, MaliReleases.standing("v0.1.1", release))
     }
 
     // ---- notes ------------------------------------------------------------------------------

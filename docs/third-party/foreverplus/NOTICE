@@ -1,0 +1,11 @@
+ForeverPlus-Mali.exe ("WoW Forever+" in Nexus)
+
+This Windows program travels in the Nexus APK (assets/foreverplus/) next to Nexus, but it is not part of Nexus. It is a
+separate, closed program by JDis03. The GNU General Public License of Nexus, DroidDeck and MaliBridge does not cover it, and
+its source code is not offered with Nexus. Nexus starts it as a process of its own, as it starts any other Windows program.
+
+It is an unofficial launcher. It is not made or endorsed by the Forever Plus team or by Blizzard Entertainment.
+World of Warcraft is a trademark of Blizzard Entertainment.
+
+Its game client downloader is inspired by and attributed to apazosg/ClassicForever-android:
+https://github.com/apazosg/ClassicForever-android

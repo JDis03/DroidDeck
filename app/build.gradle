@@ -193,9 +193,9 @@ if (appLabel) {
 // In-app updates for the MaliBridge build (applicationId ending in .mali): the app follows the
 // releases of this GitHub repository instead of DroidDeck's catalog. DROIDDECK_UPDATES_REPO
 // (-Pdroiddeck.updatesRepo) names another owner/repo; empty for every other build.
-// Nexus: in-app updates are off. The app neither reads DroidDeck's update catalog nor MaliBridge's releases, and
-// offers nothing to install; a new version is installed by hand. DROIDDECK_APP_UPDATES=1 (-Pdroiddeck.appUpdates=1)
-// turns both updaters back on, as they were before.
+// Nexus: in-app updates are off by default. The app neither reads DroidDeck's update catalog nor MaliBridge's releases, and
+// offers nothing to install; a new version is installed by hand. DROIDDECK_APP_UPDATES=1 (-Pdroiddeck.appUpdates=1) makes the
+// APK to publish: it follows Nexus's own GitHub releases and must carry the ForeverPlus launcher (nexus-release.gradle).
 def appUpdates = (buildSetting('DROIDDECK_APP_UPDATES', 'droiddeck.appUpdates') ?: '0') == '1'
 if (!appUpdates && buildSetting('DROIDDECK_UPDATES_REPO', 'droiddeck.updatesRepo')) {
     throw new GradleException('DROIDDECK_UPDATES_REPO needs DROIDDECK_APP_UPDATES=1: in-app updates are off in this build')
@@ -203,8 +203,12 @@ if (!appUpdates && buildSetting('DROIDDECK_UPDATES_REPO', 'droiddeck.updatesRepo
 // Nexus: the app shows only Battle.net and WoW Forever+ (BuildConfig.WOW_ONLY); first run fetches no Steam client.
 // On by default for the Nexus applicationId; DROIDDECK_WOW_ONLY=0 (-Pdroiddeck.wowOnly=0) brings the rest back.
 def wowOnly = (buildSetting('DROIDDECK_WOW_ONLY', 'droiddeck.wowOnly') ?: (droiddeckApplicationId == nexusApplicationId ? '1' : '0')) == '1'
+ext.nexusBuild = droiddeckApplicationId == nexusApplicationId
+ext.nexusPublic = nexusBuild && appUpdates
+apply from: 'nexus-release.gradle'
+def nexusRepo = 'JDis03/DroidDeck'
 def maliUpdatesRepo = !appUpdates ? '' : (buildSetting('DROIDDECK_UPDATES_REPO', 'droiddeck.updatesRepo') ?:
-    (droiddeckApplicationId.endsWith('.mali') ? 'ASEbrahim/MaliBridge' : ''))
+    (droiddeckApplicationId.endsWith('.mali') ? 'ASEbrahim/MaliBridge' : (nexusBuild ? nexusRepo : '')))
 if (maliUpdatesRepo && !(maliUpdatesRepo ==~ /[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+/)) {
     throw new GradleException("DROIDDECK_UPDATES_REPO must look like owner/repo, not '${maliUpdatesRepo}'")
 }
@@ -281,6 +285,12 @@ android {
         buildConfigField "String", "MALIBRIDGE_VERSION", "\"${maliBridgeVersion}\""
         buildConfigField "String", "UPDATES_REPO", "\"${maliUpdatesRepo}\""
         buildConfigField "boolean", "APP_UPDATES", "${appUpdates}"
+        // What the updater follows in UPDATES_REPO: this build's own release tag, and the name its APKs start with.
+        buildConfigField "String", "UPDATES_RELEASE", "\"${nexusBuild ? nexusReleaseTag : maliRelease}\""
+        buildConfigField "String", "UPDATES_APK", "\"${nexusBuild ? 'Nexus' : 'DroidDeck-MaliBridge'}\""
+        buildConfigField "String", "UPDATES_PRODUCT", "\"${nexusBuild ? 'Nexus' : 'MaliBridge'}\""
+        // Nexus: where the code of this exact build is (GPL-3.0 section 6), shown in Settings > About.
+        buildConfigField "String", "SOURCE_URL", "\"${nexusBuild && sourceCommit ? "https://github.com/${nexusRepo}/tree/${sourceCommit}" : ''}\""
         buildConfigField "boolean", "WOW_ONLY", "${wowOnly}"
         buildConfigField "String", "MALI_RELEASE", "\"${maliRelease}\""
         buildConfigField "int", "PR_NUMBER", "${prNumber}"
@@ -302,6 +312,10 @@ android {
         if (maliVersionCode) {
             setVersionCode(maliVersionCode)
             setVersionName(maliVersionName)
+        }
+        if (nexusBuild) {
+            setVersionCode(nexusVersionCode)
+            setVersionName(nexusVersionName)
         }
         addonPacks.each { name, pack ->
             buildConfigField "String", "PACK_${name.toUpperCase()}_SHA256", "\"${pack.sha256}\""

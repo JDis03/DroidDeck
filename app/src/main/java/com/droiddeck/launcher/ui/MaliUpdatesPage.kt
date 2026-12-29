@@ -44,6 +44,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.droiddeck.launcher.R
 import com.droiddeck.launcher.update.MaliReleases
+import com.droiddeck.launcher.update.MaliUpdater
 
 class MaliUpdateState(
     val installedTag: String,
@@ -83,7 +84,7 @@ internal fun MaliUpdatesPage(s: FrontEndState, m: MaliUpdateState, ma: MaliUpdat
     Column(modifier = modifier) {
         PageHeader(stringResource(R.string.upd_title)) {
             Text(
-                stringResource(R.string.mali_upd_installed, m.installedTag.ifBlank { "?" }), fontSize = 12.5.sp, color = colors.onSurfaceVariant,
+                stringResource(R.string.mali_upd_installed, MaliUpdater.product, m.installedTag.ifBlank { "?" }), fontSize = 12.5.sp, color = colors.onSurfaceVariant,
                 maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f).padding(top = 6.dp),
             )
             if (!LocalNarrowPane.current) Text(
@@ -108,7 +109,7 @@ internal fun MaliUpdatesPage(s: FrontEndState, m: MaliUpdateState, ma: MaliUpdat
                     ToggleSwitch(m.wifiOnly, label = stringResource(R.string.mali_upd_wifi)) { ma.onWifiOnly(it) }
                 }
             }
-            Text(stringResource(R.string.mali_upd_source), fontSize = 12.5.sp, color = colors.onSurfaceVariant, modifier = Modifier.padding(horizontal = 4.dp))
+            Text(stringResource(R.string.mali_upd_source, MaliUpdater.product), fontSize = 12.5.sp, color = colors.onSurfaceVariant, modifier = Modifier.padding(horizontal = 4.dp))
         }
     }
     if (m.askPermission) AlertDialog(
@@ -143,8 +144,8 @@ private fun MaliStatus(s: FrontEndState, m: MaliUpdateState, ma: MaliUpdateActio
         Text(
             when {
                 r == null -> stringResource(R.string.upd_title)
-                m.standing == MaliReleases.Standing.CURRENT -> stringResource(R.string.mali_upd_current_headline)
-                else -> stringResource(R.string.mali_upd_new_headline, r.tag)
+                m.standing == MaliReleases.Standing.CURRENT -> stringResource(R.string.mali_upd_current_headline, MaliUpdater.product)
+                else -> stringResource(R.string.mali_upd_new_headline, MaliUpdater.product, r.tag)
             },
             fontSize = 22.sp, fontWeight = FontWeight.Bold, color = colors.onBackground, modifier = Modifier.padding(top = 4.dp),
         )

@@ -4163,7 +4163,7 @@
     <string name="mali_upd_auto">自动检查更新</string>
     <string name="mali_upd_auto_hint">在应用启动时检查，最多每几小时一次。新版本会在后台下载，安装需要你点按确认。</string>
     <string name="mali_upd_available_status">有可用更新</string>
-    <string name="mali_upd_current_headline">你使用的已是最新的 MaliBridge 版本</string>
+    <string name="mali_upd_current_headline">你使用的已是最新的 %1$s 版本</string>
     <string name="mali_upd_current_status">已是最新</string>
     <string name="mali_upd_download_button">下载%1$s</string>
     <string name="mali_upd_err_answer_too_large">GitHub 返回的数据过大</string>
@@ -4181,9 +4181,9 @@
     <string name="mali_upd_err_too_large">下载的文件比发布版本标明的更大</string>
     <string name="mali_upd_failed">更新失败：%1$s</string>
     <string name="mali_upd_install_button">安装 %1$s</string>
-    <string name="mali_upd_installed">已安装：MaliBridge %1$s</string>
+    <string name="mali_upd_installed">已安装：%1$s %2$s</string>
     <string name="mali_upd_latest_status">最新版本</string>
-    <string name="mali_upd_new_headline">MaliBridge %1$s</string>
+    <string name="mali_upd_new_headline">%1$s %2$s</string>
     <string name="mali_upd_no_apk">最新版本（%1$s）暂时还没有适用于此应用的 APK。</string>
     <string name="mali_upd_problem_checksum">下载的文件与发布版本的校验和不符，已删除。</string>
     <string name="mali_upd_problem_no_checksum">该发布版本没有可用于校验下载的校验和，已删除下载的文件。</string>
@@ -4194,7 +4194,7 @@
     <string name="mali_upd_rate_limited">GitHub 要求稍后再检查（%1$s 之后）。</string>
     <string name="mali_upd_ready_banner">更新已就绪：%1$s — 点按即可安装</string>
     <string name="mali_upd_ready_status">更新已就绪</string>
-    <string name="mali_upd_source">更新来自 GitHub 上的 MaliBridge 发布版本。只会连接 GitHub，不会发送任何关于你或你设备的信息。</string>
+    <string name="mali_upd_source">更新来自 GitHub 上的 %1$s 发布版本。只会连接 GitHub，不会发送任何关于你或你设备的信息。</string>
     <string name="mali_upd_verifying">正在校验下载内容</string>
     <string name="mali_upd_waiting_wifi">设备连接 Wi-Fi 后开始下载。</string>
     <string name="mali_upd_wifi">仅在 Wi-Fi 下下载</string>
@@ -4273,6 +4273,7 @@
     <string name="upd_off_headline">自动更新已关闭</string>
     <string name="upd_off_detail">此应用不会检查或安装更新。如需更新，请手动安装此应用的新版本。</string>
     <string name="about_modified_version">此应用是 DroidDeck 和 MaliBridge 的修改版本。它不是 MaliBridge，也不是其作者制作的。</string>
+    <string name="about_source">此版本的源代码 (GPL-3.0)</string>
     <string name="about_open">打开</string>
     <string name="setup_version">版本</string>
     <string name="lowspec_title">低配预设</string>

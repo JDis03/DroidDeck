@@ -4463,7 +4463,7 @@
     <string name="mali_upd_auto">Check for updates automatically</string>
     <string name="mali_upd_auto_hint">When the app starts, at most every few hours. A newer build downloads in the background; installing waits for your tap.</string>
     <string name="mali_upd_available_status">Update available</string>
-    <string name="mali_upd_current_headline">You have the newest MaliBridge build</string>
+    <string name="mali_upd_current_headline">You have the newest %1$s build</string>
     <string name="mali_upd_current_status">Up to date</string>
     <string name="mali_upd_download_button">Download%1$s</string>
     <string name="mali_upd_err_answer_too_large">The answer from GitHub is too large</string>
@@ -4481,9 +4481,9 @@
     <string name="mali_upd_err_too_large">The download is larger than the release says</string>
     <string name="mali_upd_failed">The update failed: %1$s</string>
     <string name="mali_upd_install_button">Install %1$s</string>
-    <string name="mali_upd_installed">Installed: MaliBridge %1$s</string>
+    <string name="mali_upd_installed">Installed: %1$s %2$s</string>
     <string name="mali_upd_latest_status">Newest release</string>
-    <string name="mali_upd_new_headline">MaliBridge %1$s</string>
+    <string name="mali_upd_new_headline">%1$s %2$s</string>
     <string name="mali_upd_no_apk">The newest release (%1$s) has no APK for this app yet.</string>
     <string name="mali_upd_problem_checksum">The download doesn\'t match the release\'s checksum, so it was deleted.</string>
     <string name="mali_upd_problem_no_checksum">The release has no checksum to check the download against, so it was deleted.</string>
@@ -4494,7 +4494,7 @@
     <string name="mali_upd_rate_limited">GitHub asks to wait before checking again (until %1$s).</string>
     <string name="mali_upd_ready_banner">Update ready: %1$s — tap to install</string>
     <string name="mali_upd_ready_status">Update ready</string>
-    <string name="mali_upd_source">Updates come from the MaliBridge releases on GitHub. Only GitHub is contacted, and nothing about you or your device is sent.</string>
+    <string name="mali_upd_source">Updates come from the %1$s releases on GitHub. Only GitHub is contacted, and nothing about you or your device is sent.</string>
     <string name="mali_upd_verifying">Checking the download</string>
     <string name="mali_upd_waiting_wifi">The download starts when the device is on Wi-Fi.</string>
     <string name="mali_upd_wifi">Download only on Wi-Fi</string>
@@ -4548,6 +4548,7 @@
     <string name="upd_off_headline">Automatic updates are off</string>
     <string name="upd_off_detail">This app doesn\'t check for or install updates. To update it, install a newer build of this app by hand.</string>
     <string name="about_modified_version">This app is a modified version of DroidDeck and MaliBridge. It is not MaliBridge and is not made by its author.</string>
+    <string name="about_source">Source code of this version (GPL-3.0)</string>
     <string name="about_open">Open</string>
     <string name="setup_version">Version</string>
     <string name="lowspec_title">Low-spec preset</string>

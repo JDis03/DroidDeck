@@ -29,7 +29,7 @@ internal class UpdatesMenu(private val activity: Activity, private val ui: Handl
     var percent by mutableIntStateOf(-1)
     var askPermission by mutableStateOf(false)
     private var pending: AppUpdates.Release? = null
-    /** The MaliBridge build follows MaliBridge's releases instead of DroidDeck's catalog. */
+    /** The MaliBridge build and a published Nexus follow their own releases instead of DroidDeck's catalog. */
     private val mali = if (BuildConfig.APP_UPDATES && MaliUpdater.forThisBuild) MaliUpdatesMenu(activity, ui) else null
     private var lastCheck = 0L
     private var request = 0

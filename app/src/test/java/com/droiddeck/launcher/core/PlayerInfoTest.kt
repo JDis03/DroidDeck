@@ -7,6 +7,12 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PlayerInfoTest {
+    @Test fun aboutNamesNexusBeforeTheBridgeItCarries() {
+        assertEquals("0.1.0 · MaliBridge v0.5.7", aboutVersion("Nexus", "0.1.0", "v0.5.7"))
+        assertEquals("0.1.0", aboutVersion("Nexus", "0.1.0", ""))
+        assertEquals(appVersionLabel(), aboutVersion("MaliBridge", "0.1.0", "v0.5.7"))
+    }
+
     @Test fun driverRevisionReadsTheMaliRelease() {
         assertEquals("r44p1", DeviceCard.driverRevision("v1.r44p1-01eac0.abc123", "44.1.0"))
         assertEquals("r26p0", DeviceCard.driverRevision("Mali-G715 r26p0-00eac0", null))

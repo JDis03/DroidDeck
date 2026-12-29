@@ -13,6 +13,7 @@ lives in a local server that is not in this repo; this file copies what another 
 | MaliBridge 0.5.7 | PR #7 | the owner has not decided whether it stays |
 | DXVK 3.2.1 | PR #6, and PR #1 of JDis03/dxvk | in-game comparison pending; needs a published dxvk release first |
 | ForeverTouch updater, `nexus.sh` phone search | PRs #4 and #5 | their commits are already in the base; the owner has not said to close them |
+| Publishing Nexus and its updates | branch `claude/project-thread-3n6k0g`, draft PR | written, not built; nothing published |
 | Older single-screen attempt | PR #2 | do not merge |
 | "Touch and hold" choice for the touchpad | `feat/touchpad-hold-right-click` | one commit on an old upstream `main`, not in Nexus |
 
@@ -23,7 +24,7 @@ The owner's phone runs the base with MaliBridge 0.5.7 and DXVK 3.2.1. That build
 the public version of those two parts.
 
 The addon is a separate public repo, JDis03/ForeverTouch, with its own `HANDOFF.md`. The Forever Plus launcher is
-private: never copy its source into this repo.
+a closed program: never copy its source or its exe into this repo. Every published APK carries the exe (owner, 2026-12-29).
 
 ForeverTouch's PR #15 publishes its first release, which Nexus's updater and the launcher download from. Merge it only when
 the owner says "publica".
@@ -47,13 +48,14 @@ Not checked: native sticks on an account that never had ConsolePort.
 ## Next, in order
 
 1. The owner's phone test of MaliBridge 0.5.8 (PR #10) against 0.5.7. PRs #9 and #10 are reviewed, with no blockers.
-2. In-app updates. The updater exists (`update/MaliUpdater.kt`) but is off (`DROIDDECK_APP_UPDATES=0`). Blocked: the owner
-   has not said where to publish the APK. A public APK would expose the private launcher inside it.
+2. Publish Nexus on GitHub Releases, launcher included (the owner's decision). `docs/nexus-release.md` says how, and
+   `tools/nexus.sh publicar` prepares the APK. Publishing, tagging and making the key are the owner's own steps. Before the
+   first version: the owner's key (`tools/release/make-nexus-key.sh`); item 6, because the public APK is built from source;
+   item 3; Google's developer registration; and "Send logs", which goes to MaliBridge's author.
 3. Battle.net ignores the Proton picked in Nexus. Honour it, or pin 11-11.10; 11-12.1 failed to start on the owner's
    phone. Check fresh installs too: `ProtonExtras.VALIDATED_OWN` lists 11-12.1 first. See `choose_tool` and
    `planned_tool` in `tools/linuxfs/overlay/usr/local/bin/droiddeck-proton-run`. Not reproduced on a copy yet.
-4. First run: the Linux runtime is not installed by itself, yet the card says "Waiting" for ever
-   (`FrontEndActivity.autoUpdateRuntime` returns when nothing is installed).
+4. First run now installs the Linux runtime by itself on Wi-Fi (`RuntimeAutoUpdate.mayRun`). Not tested on a phone yet.
 5. WoW in a window smaller than the session runs at about 1.4 fps (CPU copy). Keep its size equal to the session's.
 6. Decide the gamescope pin in `release.env`; until then `tools/build_local.sh` fails.
 

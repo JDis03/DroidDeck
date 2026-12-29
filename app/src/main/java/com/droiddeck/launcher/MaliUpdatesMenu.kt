@@ -23,7 +23,7 @@ import java.text.DateFormat
 import java.util.Date
 
 /**
- * The Updates tab of the MaliBridge build: checks MaliBridge's newest GitHub release on start (at
+ * The Updates tab of the MaliBridge build and of a published Nexus: checks its newest GitHub release on start (at
  * most every few hours), downloads a newer APK in the background (on Wi-Fi only, if so set),
  * verifies it, then offers it. Installing always goes through Android's own confirmation.
  */

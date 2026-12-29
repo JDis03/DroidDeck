@@ -1324,21 +1324,27 @@ internal fun SetupAboutGroup(onSendLogs: () -> Unit) {
     val context = LocalContext.current
     SettingsGroup(stringResource(R.string.setup_about)) {
         SettingsRow(stringResource(R.string.setup_version), null) {
-            Text(com.droiddeck.launcher.core.appVersionLabel(), fontSize = 14.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(com.droiddeck.launcher.core.aboutVersion(), fontSize = 14.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
+        val openPage = { url: String ->
+            runCatching {
+                context.startActivity(
+                    android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(url))
+                        .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK),
+                )
+            }
+            Unit
+        }
+        val sourceUrl = com.droiddeck.launcher.BuildConfig.SOURCE_URL
+        if (sourceUrl.isNotEmpty()) ActionRow(
+            stringResource(R.string.about_source), sourceUrl, stringResource(R.string.about_open), onClick = { openPage(sourceUrl) },
+        )
         val maliBridgeUrl = stringResource(R.string.about_malibridge_url)
         ActionRow(
             stringResource(R.string.about_malibridge_notice),
             stringResource(R.string.about_modified_version) + "\n" + maliBridgeUrl,
             stringResource(R.string.about_open),
-            onClick = {
-                runCatching {
-                    context.startActivity(
-                        android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(maliBridgeUrl))
-                            .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK),
-                    )
-                }
-            },
+            onClick = { openPage(maliBridgeUrl) },
         )
         ActionRow(stringResource(R.string.drawer_send_logs), stringResource(R.string.logsend_row_hint), sendLogsButtonText(), onSendLogs)
     }

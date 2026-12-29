@@ -10,9 +10,10 @@ import java.io.InputStream
  * Nexus: the ForeverPlus launcher for WoW Forever, built in like Battle.net: its own Library tab ("WoW Forever+") with an
  * Open button, one entry, its own prefix (compatdata/[APP_ID]) and its own game settings.
  *
- * The launcher is private: the public repository never carries it. A local build puts it in the APK (tools/build_local.sh
- * copies private/foreverplus/ForeverPlus-Mali.exe, git-ignored, to assets/foreverplus/); a build without it has no asset, no
- * tab and no entry. An APK built with it is for the owner's devices only.
+ * The launcher is a closed, separate program: the public repository never carries its source or its exe. A build on the owner's
+ * PC puts it in the APK (tools/build_local.sh copies private/foreverplus/ForeverPlus-Mali.exe, git-ignored, to
+ * assets/foreverplus/); a build without it has no asset, no tab and no entry. Published APKs always carry it, by the owner's
+ * decision, with docs/third-party/foreverplus/NOTICE (tools/nexus.sh publicar checks both).
  *
  * At session start the launcher and DXVK for Mali (arm64x/, which the launcher copies into the game) are copied into the
  * rootfs at [GUEST_DIR]. The launcher finds WoW Forever in /root/Storage/wow/World of Warcraft or Battle.net's prefix, and

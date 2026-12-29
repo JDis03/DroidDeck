@@ -10,6 +10,9 @@ tunnel_file=${home_dir}/tunel
 keep_apks=3
 built_apk=${repo_root}/app/build/outputs/apk/debug/app-debug.apk
 
+key_dir=${NEXUS_KEY_DIR:-"${HOME}/nexus-llave"}
+launcher=${NEXUS_FOREVERPLUS_EXE:-${repo_root}/private/foreverplus/ForeverPlus-Mali.exe}
+
 export ANDROID_HOME=${ANDROID_HOME:-"${HOME}/Android/Sdk"}
 [[ -n "${JAVA_HOME:-}" || ! -d /opt/android-studio/jbr ]] || export JAVA_HOME=/opt/android-studio/jbr
 adb=${ADB:-$(command -v adb || echo "${ANDROID_HOME}/platform-tools/adb")}
@@ -31,6 +34,8 @@ Uso: tools/nexus.sh [orden]
   captura       guarda una captura de la pantalla
   estado        teléfono, vía (cable, wifi o túnel), versión instalada y rama
   tunel [DIR]   guarda la dirección del túnel, por ejemplo 127.0.0.1:15555
+  launcher      busca llaves y datos personales dentro del launcher Forever Plus
+  publicar      prepara el APK para otras personas, firmado con tu llave; no sube nada
 
 Busca el teléfono solo: primero lo que adb ya tiene conectado, después el wifi
 de esta red y por último el túnel. El túnel tiene que estar abierto.
@@ -62,7 +67,6 @@ no_game_running() {
 }
 
 compile() {
-    local launcher=${NEXUS_FOREVERPLUS_EXE:-${repo_root}/private/foreverplus/ForeverPlus-Mali.exe}
     local asset=${repo_root}/app/src/main/assets/foreverplus/ForeverPlus-Mali.exe
     if [[ -f "${launcher}" ]]; then
         cmp -s "${launcher}" "${asset}" || install -D -m644 "${launcher}" "${asset}" || return 1
@@ -98,11 +102,33 @@ prune_apks() {
     done
 }
 
+build_tools_dir() {
+    local found
+    found=$(find "${ANDROID_HOME}/build-tools" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | sort -V | tail -1)
+    [[ -x "${found}/apksigner" ]] || { fail "Falta build-tools en ${ANDROID_HOME}."; return 1; }
+    echo "${found}"
+}
+
+# A phone with a published Nexus refuses the test key from then on, so the test build is signed with the owner's key for it.
+install_owner_signed() {
+    local build_tools signed=${home_dir}/firmado.apk result
+    [[ -s "${key_dir}/nexus-release.p12" ]] || return 1
+    say "Este teléfono ya tiene un Nexus publicado: firmo este APK con tu llave"
+    build_tools=$(build_tools_dir) && BUILD_TOOLS=${build_tools} "${repo_root}/tools/release/sign-nexus.sh" "$1" "${signed}" || return 1
+    on_phone install -r -d --no-incremental "${signed}"; result=$?
+    rm -f -- "${signed}"
+    return "${result}"
+}
+
 install_apk() {
-    local apk=$1
+    local apk=$1 answer
     no_game_running || return 1
     say "Instalando $(basename "${apk}")"
-    on_phone install -r --no-incremental "${apk}" || { fail "El teléfono rechazó la instalación. No desinstales Nexus: perderías el juego y los ajustes."; return 1; }
+    # -d: the APKs saved before nexus-release.txt have a lower versionCode, and volver installs them too.
+    if ! answer=$(on_phone install -r -d --no-incremental "${apk}" 2>&1); then
+        printf '%s\n' "${answer}" >&2
+        [[ "${answer}" == *INSTALL_FAILED_UPDATE_INCOMPATIBLE* ]] && install_owner_signed "${apk}"
+    fi || { fail "El teléfono rechazó la instalación. No desinstales Nexus: perderías el juego y los ajustes."; return 1; }
     basename "${apk}" >"${apks_dir}/.instalado"
     prune_apks
     open_app
@@ -199,6 +225,85 @@ cmd_tunel() {
     mkdir -p "${home_dir}" && printf '%s\n' "${address}" >"${tunnel_file}" && say "Túnel guardado: ${address}"
 }
 
+has_launcher() { [[ -f "${launcher}" ]] || fail "No está el launcher (${launcher}). Nexus se publica siempre con él."; }
+
+check_launcher() {
+    say "Revisando el launcher $(sha256sum "${launcher}" | cut -c1-12), del $(date -r "${launcher}" '+%Y-%m-%d %H:%M')"
+    python3 "${repo_root}/tools/release/nexus_release.py" launcher "${launcher}" "$@" && echo "Sin llaves ni datos personales a la vista${1:+, o ya revisados por ti}."
+}
+
+cmd_launcher() {
+    has_launcher || return 1
+    check_launcher || fail "Cualquiera podría leer eso en el APK publicado. Quítalo del launcher y compílalo de nuevo."
+}
+
+# The APK for other people comes from a clean copy of a commit that is on GitHub, so the source of every APK is public. The
+# only thing added from this PC is the ForeverPlus launcher. It is signed and checked here. Nothing is uploaded.
+cmd_publicar() {
+    local reviewed=
+    [[ "${1:-}" != --launcher-revisado ]] || reviewed=--reviewed
+    local tag commit build_tools ndk copy=${home_dir}/publicar/codigo log=${home_dir}/publicar/compilacion.log out apk
+    tag=$(python3 "${repo_root}/tools/release/nexus_release.py" tag) || return 1
+    commit=$(git -C "${repo_root}" rev-parse HEAD) || return 1
+    git -C "${repo_root}" cat-file -e "${commit}:keystore/nexus-signer.sha256" 2>/dev/null ||
+        { fail "Nexus no tiene llave propia todavía. Créala una sola vez con tools/release/make-nexus-key.sh y haz commit de keystore/nexus-signer.sha256."; return 1; }
+    [[ -s "${key_dir}/nexus-release.p12" ]] ||
+        { fail "La llave de Nexus no está en ${key_dir}. Cópiala ahí desde tu respaldo."; return 1; }
+    [[ -z "$(git -C "${repo_root}" status --porcelain --untracked-files=no --ignore-submodules=dirty)" ]] ||
+        { fail "Hay cambios sin commit. Lo que se publica sale de un commit subido a GitHub."; return 1; }
+    git -C "${repo_root}" fetch --quiet origin || { fail "No pude consultar GitHub."; return 1; }
+    [[ -n "$(git -C "${repo_root}" branch -r --contains "${commit}")" ]] ||
+        { fail "El commit ${commit:0:9} no está en GitHub. Súbelo primero: la licencia obliga a publicar el código de cada APK."; return 1; }
+    [[ -z "$(git -C "${repo_root}" ls-remote --tags origin "refs/tags/${tag}")" ]] ||
+        { fail "Nexus ${tag} ya existe en GitHub. Sube el número en tools/release/nexus-release.txt."; return 1; }
+    build_tools=$(build_tools_dir) || return 1
+    has_launcher || return 1
+    check_launcher ${reviewed:+"${reviewed}"} ||
+        { fail "Cualquiera podría leer eso en el APK. Quítalo del launcher. Si no es una llave y no te importa: tools/nexus.sh publicar --launcher-revisado"; return 1; }
+    # The NDK of every Nexus tested so far, app/build.gradle's default; build_local.sh alone would take CI's.
+    ndk=$(grep -oE "'[0-9]+\.[0-9]+\.[0-9]{6,}'" "${repo_root}/app/build.gradle" | head -1 | tr -d "'")
+
+    mkdir -p "${home_dir}/publicar" || return 1
+    git -C "${repo_root}" worktree prune
+    if [[ -e "${copy}/.git" ]]; then git -C "${copy}" checkout --quiet --detach "${commit}"
+    else git -C "${repo_root}" worktree add --quiet --detach "${copy}" "${commit}"; fi ||
+        { fail "No pude preparar la copia limpia en ${copy}."; return 1; }
+    git -C "${copy}" submodule --quiet update --init --recursive || { fail "No pude bajar los submódulos."; return 1; }
+    say "Revisando que lo que Nexus descarga siga publicado"
+    python3 "${copy}/tools/release/check_catalog_pins.py" --online ||
+        { fail "Una instalación nueva no podría bajar todo lo que necesita."; return 1; }
+
+    say "Compilando Nexus ${tag} desde cero (tarda; detalle en ${log})"
+    if ! (cd "${copy}" && env -u DROIDDECK_APPLICATION_ID -u DROIDDECK_APP_ID_SUFFIX -u DROIDDECK_UPDATES_REPO \
+            NEXUS_FOREVERPLUS_EXE="$(realpath "${launcher}")" DROIDDECK_BUILD_VARIANT=release DROIDDECK_APP_UPDATES=1 DROIDDECK_PUBLISHED_PACKS=1 DROIDDECK_SKIP_RUST=1 \
+            DROIDDECK_NDK_VERSION="${ndk}" tools/build_local.sh) >"${log}" 2>&1; then
+        tail -20 "${log}" >&2
+        fail "No compiló. No hay nada que publicar."
+        return 1
+    fi
+
+    out=${home_dir}/publicar/${tag}
+    apk=${out}/Nexus-${tag}.apk
+    BUILD_TOOLS=${build_tools} "${copy}/tools/release/sign-nexus.sh" "${copy}/app/build/outputs/apk/release/app-release.apk" "${apk}" || return 1
+    if ! python3 "${copy}/tools/release/nexus_release.py" check "${apk}" --commit "${commit}" --launcher "${launcher}" --build-tools "${build_tools}" ||
+            ! python3 "${copy}/tools/release/check_pack_pins.py" "${apk}" "${copy}/app/build/packs" --published; then
+        rm -f -- "${apk}"
+        fail "Este APK no se puede publicar, así que lo borré."
+        return 1
+    fi
+    (cd "${out}" && sha256sum "Nexus-${tag}.apk" >"Nexus-${tag}.apk.sha256") || return 1
+    say "Nexus ${tag} está listo y no se subió nada: ${apk}"
+    cat <<EOF
+
+Pruébalo antes en un teléfono sin Nexus:
+  adb install "${apk}"
+
+Publicarlo lo deja a la vista de todos, y les llega solo a quienes ya tengan Nexus. Escribe las novedades en notas.md y:
+  gh release create ${tag} -R JDis03/DroidDeck --target ${commit} --title "Nexus ${tag}" --notes-file notas.md --latest \\
+    "${apk}" "${apk}.sha256"
+EOF
+}
+
 menu() {
     local choice
     PS3=$'\nElige un número: '
@@ -213,7 +318,7 @@ menu() {
 
 main() {
     case "${1:-menu}" in
-        instalar|actualizar|compilar|versiones|volver|abrir|registros|captura|estado|tunel) local order=$1; shift; "cmd_${order}" "$@" ;;
+        instalar|actualizar|compilar|versiones|volver|abrir|registros|captura|estado|tunel|launcher|publicar) local order=$1; shift; "cmd_${order}" "$@" ;;
         menu) menu ;;
         -h|--help|ayuda) usage ;;
         *) usage >&2; return 2 ;;

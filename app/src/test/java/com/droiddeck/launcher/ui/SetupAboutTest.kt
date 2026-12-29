@@ -6,6 +6,7 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import com.droiddeck.launcher.BuildConfig
+import com.droiddeck.launcher.core.aboutVersion
 import com.droiddeck.launcher.core.appVersionLabel
 import org.junit.Assert.assertEquals
 import org.junit.Rule
@@ -22,9 +23,8 @@ class SetupAboutTest {
 
     @Test fun theSetupAboutLineShowsTheBuildVersion() {
         show()
-        val expected = BuildConfig.MALIBRIDGE_VERSION.ifEmpty { BuildConfig.VERSION_NAME }
-        assertEquals(expected, appVersionLabel())
-        compose.onNodeWithText(expected).assertIsDisplayed()
+        assertEquals(BuildConfig.MALIBRIDGE_VERSION.ifEmpty { BuildConfig.VERSION_NAME }, appVersionLabel())
+        compose.onNodeWithText(aboutVersion()).assertIsDisplayed()
     }
 
     @Test fun theSendLogsRowIsInSetupAndRunsTheSameAction() {
