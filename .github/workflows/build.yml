@@ -184,9 +184,6 @@ jobs:
         run: test "$(git rev-parse 'HEAD^{tree}')" = "$SOURCE_TREE"
       - name: Resolve the pinned Android NDK
         run: bash tools/ci/resolve-ndk.sh
-      - name: Check out MaliBridge
-        run: git submodule update --init external/MaliBridge
-
       - name: Plan component identities
         id: plan
         run: python3 tools/components/prepare.py plan
@@ -686,9 +683,6 @@ jobs:
             echo "::$level::built proot pack $sha ($size bytes) does not match tools/packs/proot/release.env ($PROOT_PACK_SHA256, $PROOT_PACK_SIZE bytes). Source builds download the pinned pack, so set PROOT_PACK_SHA256=$sha and PROOT_PACK_SIZE=$size in tools/packs/proot/release.env."
             if [ "$level" = error ]; then exit 1; fi
           fi
-
-      - name: Check out MaliBridge
-        run: git submodule update --init external/MaliBridge
 
       - name: Build
         id: build

@@ -2205,7 +2205,7 @@ class GameLogTail:
 
 
 def frames_directory(environ=None):
-    """The folder the bridge's clients write vkbridge-frames-<pid>.txt into (see external/MaliBridge/client/frames.c)."""
+    """The folder the bridge's clients write vkbridge-frames-<pid>.txt into (see third_party/MaliBridge/client/frames.c)."""
     env = os.environ if environ is None else environ
     if env.get("VKBRIDGE_FRAMES") == "0":
         return None
