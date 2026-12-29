@@ -991,7 +991,20 @@ if [ "${DD_DESKTOP:-}" != 1 ] && [ -n "${DD_ANDROID_CLIPBOARD:-}" ] && [ -x /usr
   /usr/local/bin/droiddeck-clipboard "$DD_ANDROID_CLIPBOARD" &
 fi
 
+# The player's own companion programs: every executable in ~/.config/droiddeck/session.d runs beside the game, inside
+# gamescope (its DISPLAY), and is stopped with it. Their output goes to session.log.
+dd_companions=()
+start_companions() {
+  local program
+  for program in "${XDG_CONFIG_HOME:-$HOME/.config}"/droiddeck/session.d/*; do
+    [ -f "$program" ] && [ -x "$program" ] || continue
+    echo "== companion program: $program"
+    "$program" </dev/null &
+    dd_companions+=($!)
+  done
+}
 [ "${DD_DESKTOP:-}" = 1 ] || start_agent
+[ "${DD_DESKTOP:-}" = 1 ] || [ "$mode" = desktop ] || start_companions
 [ "${DD_DESKTOP:-}" = 1 ] || [ -z "${DD_STEAM_UI_MEMORY:-}" ] || start_ui_memory
 
 case $mode in
@@ -1027,6 +1040,7 @@ case $mode in
         printf '%s\n' "$rc" > "$DD_LAUNCH_DIR/run-status.tmp" && mv -f "$DD_LAUNCH_DIR/run-status.tmp" "$DD_LAUNCH_DIR/run-status"
       fi
       [ -n "${dd_focus_pid:-}" ] && kill "$dd_focus_pid" 2>/dev/null
+      [ "${#dd_companions[@]}" -gt 0 ] && kill "${dd_companions[@]}" 2>/dev/null
       exit "$rc"
     }
     # A game started without Steam has no window with a Steam app id, so gamescope shows the one on top of the

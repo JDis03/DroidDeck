@@ -40,6 +40,7 @@
 #include "droiddeck_color.h"
 #include "compositor_internal.h"
 #include "clock_domain.h"
+#include "framecorner.h"
 
 #define WLOGI(...) __android_log_print(ANDROID_LOG_INFO, "DroidDeckWayland", __VA_ARGS__)
 #define WLOGE(...) __android_log_print(ANDROID_LOG_ERROR, "DroidDeckWayland", __VA_ARGS__)
@@ -1377,7 +1378,11 @@ static void take_dmabuf(struct surface *s, struct dmabuf_buffer *b, struct wl_re
     }
     if (s == g_hud_surface && !is_steam_client_surface(s)) {
         g_hud_alive_ns = now_ns();
-        if (!repeat) { g_hud_last_ns = g_hud_alive_ns; g_hud_fresh = 1; g_hud_new = 1; g_game_frames++; note_game_frame_gap(); droiddeck_on_game_frame(); }
+        if (!repeat) {
+            g_hud_last_ns = g_hud_alive_ns; g_hud_fresh = 1; g_hud_new = 1; g_game_frames++; note_game_frame_gap(); droiddeck_on_game_frame();
+            framecorner_publish(&b->cpu, b->fd[0], b->format, b->modifier, b->n_planes, b->offset[0], b->stride[0],
+                                b->width, b->height, g_hud_alive_ns);
+        }
     } else if (is_steam_client_surface(s) && !repeat &&
                (!g_hud_surface || now_ns() - g_hud_alive_ns > 1000000000LL)) {
         droiddeck_on_compositor_frame();

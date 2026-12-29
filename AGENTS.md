@@ -1,5 +1,6 @@
 # Rules
 
+- Nexus (the WoW fork): read `HANDOFF.md` first. It has the branches, what is pending and what needs the owner.
 - Comments should be rare, factual, and explain only non-obvious external constraints or business invariants.
 
 # Building and testing
