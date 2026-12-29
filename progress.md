@@ -1,3 +1,8 @@
+## 2026-12-29 06:55 — nexus
+**Summary**: Put the repo up to date for the owner's other agent: HANDOFF.md on nexus-pr1 with branches, state and next work, linked from AGENTS.md; draft PR for agy/controles-wow; feat/touchpad-hold-right-click pushed.
+**Verified**: Documentation only on nexus-pr1, no code changed and no tests run. Compared local and remote branches of nexus, ForeverTouch, dxvk and the launcher; only prueba/* stays local, on purpose.
+**Completed**: none
+---
 ## 2026-12-28 22:53 — nexus
 **Summary**: WoW touch on agy/controles-wow (pushed): native analog sticks in the owner's old place, bigger ESC, and stored presets are updated even with adaptive sticks off. APK nexus-20261228-2251-ae7fadc60 installed on the main phone; waiting for the user's in-game test before merging into nexus-pr1.
 **Verified**: 1045 input unit tests pass; APK built with nexus.sh and installed with WoW closed; the phone's stored WoW touch layout and bindings read back after opening the controller settings show legacy:ls/legacy:rs native and wow-esc. Not tested in game.
@@ -141,9 +146,4 @@
 ## 2026-12-21 08:55 — nexus
 **Summary**: User dropped the 'launcher APK only for owner devices' rule; recorded decision. Pointed the user to the existing test APK to share.
 **Verified**: sha256sum and size of app/build/outputs/apk/debug/app-debug.apk (3eb09c67…, 252M); unzip -l shows the ForeverPlus exe asset and no personal files. No new build.
-**Completed**: none
----
-## 2026-12-21 08:53 — nexus
-**Summary**: Read-only check of whether the Nexus test APK can be shared with a tester; no code changes. The APK carries the private ForeverPlus launcher, so the user must decide.
-**Verified**: git status/log on nexus-pr1 (5 local commits unpushed, clean besides untracked images/); unzip -l of app-debug.apk (Dec 19 18:09, 264 MB) shows assets/foreverplus/ForeverPlus-Mali.exe and no WTF/log/account/cache files.
 **Completed**: none
