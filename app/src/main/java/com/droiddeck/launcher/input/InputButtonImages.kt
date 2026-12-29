@@ -17,6 +17,7 @@ internal object InputButtonImages {
     const val WOW_JUMP = "wow-jump"
     const val WOW_RUN = "wow-run"
     const val WOW_INTERACT = "wow-interact"
+    const val WOW_ESC = "wow-esc"
     const val WOW_CLOSE = "wow-close"
     const val WOW_KEYBOARD = "wow-keyboard"
     const val WOW_TARGET = "wow-target"
@@ -27,6 +28,7 @@ internal object InputButtonImages {
         BuiltIn(WOW_JUMP, R.drawable.ic_wow_jump),
         BuiltIn(WOW_RUN, R.drawable.ic_wow_run),
         BuiltIn(WOW_INTERACT, R.drawable.ic_wow_interact),
+        BuiltIn(WOW_ESC, R.drawable.ic_wow_esc),
         BuiltIn(WOW_CLOSE, R.drawable.ic_wow_close),
         BuiltIn(WOW_KEYBOARD, R.drawable.ic_wow_keyboard),
         BuiltIn(WOW_TARGET, R.drawable.ic_wow_target),
@@ -44,6 +46,7 @@ internal object InputButtonImages {
         WOW_JUMP -> context.getString(R.string.input_wow_jump)
         WOW_RUN -> context.getString(R.string.input_wow_run)
         WOW_INTERACT -> context.getString(R.string.input_wow_interact)
+        WOW_ESC -> pcKeyLabel(context, 1)
         WOW_CLOSE -> context.getString(R.string.common_close)
         WOW_KEYBOARD -> "${context.getString(R.string.drawer_keyboard)} (WoW)"
         WOW_TARGET -> context.getString(R.string.input_wow_target)

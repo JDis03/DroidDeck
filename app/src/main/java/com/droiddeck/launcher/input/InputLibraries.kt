@@ -82,7 +82,8 @@ object InputLibraries {
     }
 
     private fun applyWowTouch(p: android.content.SharedPreferences, library: InputLibrary, fresh: Boolean): Pair<InputLibrary, Boolean> {
-        if (!WowOnly.on || (!fresh && p.getBoolean(WOW_TOUCH_ADDED, false))) return library to false
+        if (!WowOnly.on) return library to false
+        if (!fresh && p.getBoolean(WOW_TOUCH_ADDED, false)) return WowTouchPreset.upgrade(library).let { it to (it != library) }
         return WowTouchPreset.add(library, makeDefault = fresh) to true
     }
 

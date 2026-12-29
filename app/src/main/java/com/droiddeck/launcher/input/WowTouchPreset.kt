@@ -58,9 +58,9 @@ internal object WowTouchPreset {
             image = InputButtonImages.WOW_RUN, buttonShape = InputButtonShape.CIRCLE, alwaysShown = false,
         ),
         InputSurfaceElement(
-            InputElementKind.BUTTON.control, .437f, .036f, .036f, .078f,
+            InputElementKind.BUTTON.control, .709f, .272f, .051f, .11f,
             id = ESC, kind = InputElementKind.BUTTON, name = "Esc",
-            image = InputButtonImages.WOW_CLOSE, buttonShape = InputButtonShape.CIRCLE, alwaysShown = false,
+            image = InputButtonImages.WOW_ESC, buttonShape = InputButtonShape.CIRCLE, alwaysShown = false,
         ),
         InputSurfaceElement(
             InputElementKind.BUTTON.control, .492f, .036f, .036f, .078f,
@@ -69,6 +69,16 @@ internal object WowTouchPreset {
             buttonShape = InputButtonShape.CIRCLE, alwaysShown = false,
         ),
     )
+
+    /** Arrangements earlier builds stored; a player who never edited one gets the current [elements]. */
+    internal fun earlierElements(): List<List<InputSurfaceElement>> = listOf(
+        elements().map { if (it.id == ESC) it.copy(x = .437f, y = .036f, width = .036f, height = .078f, image = InputButtonImages.WOW_CLOSE) else it },
+    )
+
+    fun upgrade(library: InputLibrary): InputLibrary {
+        val stored = library.layouts.firstOrNull { it.id == LAYOUT } ?: return library
+        return if (stored.elements in earlierElements()) library.withLayout(stored.copy(elements = elements())) else library
+    }
 
     fun layout(): SavedInputLayout = SavedInputLayout(
         id = LAYOUT,

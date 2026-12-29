@@ -12,7 +12,7 @@ Modified files (app/src/main/res/drawable-nodpi/):
     resized, cut to a circle, with Cluster/RoundGold/Main.blp composited on top.
   - ic_wow_target.png: modified copy of ConsolePort_Bar/Assets/Textures/Icons/Target_Wide_Enemy.png,
     resized, cut to a circle, with Cluster/RoundGold/Main.blp composited on top.
-  - ic_wow_interact.png, ic_wow_close.png, ic_wow_keyboard.png: Nexus's own symbols
+  - ic_wow_interact.png, ic_wow_esc.png, ic_wow_close.png, ic_wow_keyboard.png: Nexus's own symbols
     composited with that same Cluster/RoundGold/Main.blp ring from ConsolePort.
 
 Nexus is a separate project and is not ConsolePort.

@@ -46,6 +46,24 @@ class WowTouchPresetTest {
         WowOnly.on = previousWowOnly
     }
 
+    @Test fun anUneditedEarlierArrangementIsUpdatedAndAnEditedOneIsKept() {
+        fun stored(change: (List<InputSurfaceElement>) -> List<InputSurfaceElement>): InputLibrary {
+            InputLibraries.update(context) { library ->
+                val layout = library.layouts.first { it.id == WowTouchPreset.LAYOUT }
+                library.withLayout(layout.copy(elements = change(WowTouchPreset.earlierElements().last())))
+            }
+            return InputLibraries.read(context)
+        }
+        fun elements(library: InputLibrary) = library.layouts.first { it.id == WowTouchPreset.LAYOUT }.elements
+
+        val updated = stored { it }
+        assertEquals(WowTouchPreset.elements(), elements(updated))
+        assertEquals(updated, InputLibraries.read(context))
+
+        val moved = WowTouchPreset.earlierElements().last().map { if (it.id == "wow:jump") it.copy(x = .7f) else it }
+        assertEquals(moved, elements(stored { moved }))
+    }
+
     @Test fun freshLibraryActivatesWowTouchInGameModeAndHasEveryKey() {
         val library = InputLibraries.read(context)
         assertEquals(WowTouchPreset.PROFILE, library.steam)
@@ -84,7 +102,7 @@ class WowTouchPresetTest {
             Expected("wow:jump", InputElementKind.BUTTON, "Jump", .874f, .798f, .062f, .134f, InputButtonShape.CIRCLE, InputAction.Keys(listOf(57)), image = "wow-jump"),
             Expected("wow:interact", InputElementKind.BUTTON, "Interact", .190f, .600f, .050f, .110f, InputButtonShape.CIRCLE, InputAction.Keys(listOf(33)), image = "wow-interact"),
             Expected("wow:autorun", InputElementKind.BUTTON, "Run", .193f, .788f, .044f, .094f, InputButtonShape.CIRCLE, InputAction.Keys(listOf(69)), image = "wow-run"),
-            Expected("wow:esc", InputElementKind.BUTTON, "Esc", .437f, .036f, .036f, .078f, InputButtonShape.CIRCLE, InputAction.Keys(listOf(1)), image = "wow-close"),
+            Expected("wow:esc", InputElementKind.BUTTON, "Esc", .709f, .272f, .051f, .11f, InputButtonShape.CIRCLE, InputAction.Keys(listOf(1)), image = "wow-esc"),
             Expected("builtin:keyboard", InputElementKind.BUTTON, "Keyboard", .492f, .036f, .036f, .078f, InputButtonShape.CIRCLE, InputAction.Command(InputCommand.KEYBOARD), icon = InputButtonIcons.KEYBOARD, image = "wow-keyboard"),
         )
         val byId = layout.elements.associateBy { it.id }
@@ -170,7 +188,7 @@ class WowTouchPresetTest {
             "wow:jump" to "wow-jump",
             "wow:interact" to "wow-interact",
             "wow:autorun" to "wow-run",
-            "wow:esc" to "wow-close",
+            "wow:esc" to "wow-esc",
             "builtin:keyboard" to "wow-keyboard",
         )
         assertEquals(expectedImages, validated.layout(WowTouchPreset.PROFILE, InputRole.PRIMARY)!!.elements.associate { it.id to it.image })
@@ -255,7 +273,7 @@ class WowTouchPresetTest {
     }
 
     @Test fun everyBuiltInImageResolvesToDrawableAndNameAndUnknownReturnsNull() {
-        val expectedNames = listOf("wow-jump", "wow-run", "wow-interact", "wow-close", "wow-keyboard", "wow-target")
+        val expectedNames = listOf("wow-jump", "wow-run", "wow-interact", "wow-esc", "wow-close", "wow-keyboard", "wow-target")
         assertEquals(expectedNames, InputButtonImages.builtIns.map { it.name })
         val importedLabel = context.getString(R.string.input_imported_image)
         for (name in expectedNames) {
