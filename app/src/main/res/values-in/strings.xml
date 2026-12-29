@@ -4152,4 +4152,8 @@
     <string name="steam_store_linux_build">Game ini memasang versi Linux-nya. Pasang dari Steam.</string>
     <string name="game_zoom_title">Zoom game</string>
     <string name="game_zoom_hint">Sesuaikan pembesaran game dari 100% hingga 300%</string>
+    <string name="input_wow_jump">Lompat</string>
+    <string name="input_wow_run">Lari</string>
+    <string name="input_wow_interact">Interaksi</string>
+    <string name="input_wow_target">Target</string>
 </resources>

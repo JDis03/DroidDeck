@@ -4182,4 +4182,8 @@
     <string name="steam_store_linux_build">Dette spil installerer sin Linux-version. Installer det fra Steam.</string>
     <string name="game_zoom_title">Spilzoom</string>
     <string name="game_zoom_hint">Juster spillets forstørrelse fra 100 % til 300 %</string>
+    <string name="input_wow_jump">Hop</string>
+    <string name="input_wow_run">Løb</string>
+    <string name="input_wow_interact">Interager</string>
+    <string name="input_wow_target">Mål</string>
 </resources>

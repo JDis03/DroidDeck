@@ -4935,4 +4935,8 @@
     <string name="drawer_tag_attached">연결됨</string>
     <string name="drawer_tag_downloading">다운로드 중</string>
     <string name="drawer_pause_game">게임 일시정지</string>
+    <string name="input_wow_jump">점프</string>
+    <string name="input_wow_run">달리기</string>
+    <string name="input_wow_interact">상호작용</string>
+    <string name="input_wow_target">대상</string>
 </resources>

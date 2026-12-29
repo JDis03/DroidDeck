@@ -4225,4 +4225,8 @@
     <string name="upd_off_detail">Esta app no busca ni instala actualizaciones. Para actualizarla, instala a mano una versión más nueva de esta app.</string>
     <string name="about_modified_version">Esta app es una versión modificada de DroidDeck y MaliBridge. No es MaliBridge ni la hizo su autor.</string>
     <string name="about_open">Abrir</string>
+    <string name="input_wow_jump">Saltar</string>
+    <string name="input_wow_run">Correr</string>
+    <string name="input_wow_interact">Interactuar</string>
+    <string name="input_wow_target">Objetivo</string>
 </resources>

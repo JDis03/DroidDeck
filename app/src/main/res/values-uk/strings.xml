@@ -4262,4 +4262,8 @@
     <string name="steam_store_linux_build">Ця гра встановлює свою версію для Linux. Установіть її зі Steam.</string>
     <string name="game_zoom_title">Масштаб гри</string>
     <string name="game_zoom_hint">Налаштуйте збільшення гри від 100% до 300%</string>
+    <string name="input_wow_jump">Стрибок</string>
+    <string name="input_wow_run">Біг</string>
+    <string name="input_wow_interact">Взаємодія</string>
+    <string name="input_wow_target">Ціль</string>
 </resources>

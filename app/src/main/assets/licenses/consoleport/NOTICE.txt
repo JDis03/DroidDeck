@@ -1,0 +1,18 @@
+NOTICE: ConsolePort artwork used in Nexus
+
+Nexus includes modified artwork from ConsolePort 3.3.20:
+  Copyright (c) 2022 Sebastian Lindfors
+  Source: https://github.com/seblindfors/ConsolePort
+  License: The Artistic License 2.0 (see LICENSE.md in this folder)
+
+Modified files (app/src/main/res/drawable-nodpi/):
+  - ic_wow_jump.png: modified copy of ConsolePort_Bar/Assets/Textures/Icons/Jump.png,
+    resized, cut to a circle, with Cluster/RoundGold/Main.blp composited on top.
+  - ic_wow_run.png: modified copy of ConsolePort_Bar/Assets/Textures/Icons/Run.png,
+    resized, cut to a circle, with Cluster/RoundGold/Main.blp composited on top.
+  - ic_wow_target.png: modified copy of ConsolePort_Bar/Assets/Textures/Icons/Target_Wide_Enemy.png,
+    resized, cut to a circle, with Cluster/RoundGold/Main.blp composited on top.
+  - ic_wow_interact.png, ic_wow_esc.png, ic_wow_close.png, ic_wow_keyboard.png: Nexus's own symbols
+    composited with that same Cluster/RoundGold/Main.blp ring from ConsolePort.
+
+Nexus is a separate project and is not ConsolePort.

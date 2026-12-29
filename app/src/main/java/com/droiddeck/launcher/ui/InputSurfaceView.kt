@@ -4,9 +4,12 @@ import com.droiddeck.launcher.R
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.ColorMatrix
+import android.graphics.ColorMatrixColorFilter
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RadialGradient
@@ -62,6 +65,16 @@ class InputSurfaceView(
     private val owners = HashMap<Int, View>()
     private var artwork: PadKit? = null
     private val art by lazy(LazyThreadSafetyMode.NONE) { PadArt(context) }
+    private val builtInBitmaps = HashMap<Pair<Int, Int>, Bitmap>()
+    private val imagePaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+    private val pressedImagePaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
+        colorFilter = ColorMatrixColorFilter(ColorMatrix(floatArrayOf(
+            1.25f, 0f, 0f, 0f, 18f,
+            0f, 1.25f, 0f, 0f, 18f,
+            0f, 0f, 1.25f, 0f, 18f,
+            0f, 0f, 0f, 1f, 0f,
+        )))
+    }
     private var artworkDpad = emptyList<HoldButton>()
     private val artworkDpadBounds = RectF()
     private var crossDpads = emptyList<Pair<List<HoldButton>, RectF>>()
@@ -353,6 +366,12 @@ class InputSurfaceView(
         return y
     }
 
+    private fun builtInBitmap(resId: Int, side: Int): Bitmap? {
+        if (side <= 0) return null
+        val key = resId to side
+        return builtInBitmaps[key] ?: InputButtonImages.decodeBuiltIn(resources, resId, side)?.also { builtInBitmaps[key] = it }
+    }
+
     private fun feedback(view: View, type: Int) { if (haptics) view.performHapticFeedback(type) }
 
     private abstract class Surface(context: Context) : View(context) {
@@ -422,21 +441,49 @@ class InputSurfaceView(
         val round get() = element.buttonShape == InputButtonShape.CIRCLE
         val gamepad get() = round || element.buttonShape == InputButtonShape.PILL
         private val symbol = InputButtonIcons.drawable(context, element.icon)
-        private val bitmap = InputButtonImages.file(context, element.image)?.let { file ->
+        private val bitmap = InputButtonImages.file(context, element.image)?.takeIf { it.isFile }?.let { file ->
             val size = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             BitmapFactory.decodeFile(file.path, size)
             val options = BitmapFactory.Options().apply {
                 while (size.outWidth / inSampleSize.coerceAtLeast(1) > 512 || size.outHeight / inSampleSize.coerceAtLeast(1) > 512)
                     inSampleSize = inSampleSize.coerceAtLeast(1) * 2
             }
-            if (file.isFile) BitmapFactory.decodeFile(file.path, options) else null
+            BitmapFactory.decodeFile(file.path, options)
         }
+        private val builtInImageRes = if (bitmap == null) InputButtonImages.drawableRes(element.image) else null
+        private var builtInBitmap: Bitmap? = null
+        private var builtInSize = 0
         private val imageRect = RectF()
 
         val highlighted get() = if (element.toggle) source?.latched == true else down
 
+        override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+            super.onSizeChanged(w, h, oldw, oldh)
+            val res = builtInImageRes ?: return
+            val side = min(w, h)
+            if (side > 0 && side != builtInSize) {
+                builtInSize = side
+                builtInBitmap = builtInBitmap(res, side)
+            }
+        }
+
         override fun onDraw(canvas: Canvas) {
             val lit = highlighted
+            builtInImageRes?.let { res ->
+                val side = min(width, height)
+                if (side > 0) {
+                    val img = if (builtInSize == side && builtInBitmap != null) builtInBitmap
+                    else builtInBitmap(res, side).also { builtInSize = side; builtInBitmap = it }
+                    if (img != null) {
+                        val half = side * (if (lit) PRESSED_IMAGE_SCALE else 1f) / 2f
+                        val cx = width / 2f
+                        val cy = height / 2f
+                        imageRect.set(cx - half, cy - half, cx + half, cy + half)
+                        canvas.drawBitmap(img, null, imageRect, if (lit) pressedImagePaint else imagePaint)
+                        return
+                    }
+                }
+            }
             val classic = classic(element)
             val kit = artwork
             if (kit != null && element.image.isEmpty() && element.showLabel) {
@@ -833,6 +880,7 @@ class InputSurfaceView(
         private const val PANEL_REACH = 0.30f
         private const val HIT_SLACK = 0.25f
         private const val ADAPTIVE_CLEARANCE_PX = 5f
+        private const val PRESSED_IMAGE_SCALE = 0.92f
         private val ADAPTIVE_REACH = 1.4f * kotlin.math.sqrt(1.5f)
 
 
