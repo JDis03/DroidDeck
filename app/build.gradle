@@ -450,13 +450,19 @@ def runtimeAssetsDir = layout.buildDirectory.dir('runtimeAssets')
 // It passes the client it built from the same source. The prepared files stay as build_local.sh left them.
 def vkbridgeClientDir = project.findProperty('vkbridgeClientDir')
 def vkbridgeClientFiles = ['usr/local/lib/vkbridge/**', 'usr/local/share/vkbridge/**', 'usr/local/bin/droiddeck-vkbridge-smoke']
+// Nexus: tools/nexus.sh passes the DXVK for Mali that tools/linuxfs/dxvk-mali.env pins, because it reuses a prepared runtime
+// that may hold another version. The prepared files stay as build_local.sh left them.
+def dxvkMaliDir = project.findProperty('dxvkMaliDir')
+def dxvkMaliAssets = 'linuxfs/usr/local/lib/droiddeck/dxvk-mali-arm64x'
 def stageRuntimeAssets = tasks.register('stageRuntimeAssets', Sync) {
     dependsOn(stageSessionScripts)
     from(layout.projectDirectory.dir('src/main/assets')) {
         exclude 'pulseaudio.tzst'
         if (vkbridgeClientDir) exclude vkbridgeClientFiles.collect { 'linuxfs/' + it }
+        if (dxvkMaliDir) exclude "${dxvkMaliAssets}/**"
     }
     if (vkbridgeClientDir) from(rootProject.file(vkbridgeClientDir)) { include vkbridgeClientFiles; into('linuxfs') }
+    if (dxvkMaliDir) from(rootProject.file(dxvkMaliDir)) { include '*.dll'; into(dxvkMaliAssets) }
     from(rootProject.file('tools/linuxfs/innoextract'))
     from(rootProject.file('tools')) { include 'droiddeckctl', 'droiddeck-scenario', 'adb_device.py', 'proot_profile.py'; into('agent/ctl') }
     from(rootProject.file('tools/agent/AGENTS.md')) { into('agent/ctl') }
