@@ -1,3 +1,8 @@
+## 2026-12-28 22:53 — nexus
+**Summary**: WoW touch on agy/controles-wow (pushed): native analog sticks in the owner's old place, bigger ESC, and stored presets are updated even with adaptive sticks off. APK nexus-20261228-2251-ae7fadc60 installed on the main phone; waiting for the user's in-game test before merging into nexus-pr1.
+**Verified**: 1045 input unit tests pass; APK built with nexus.sh and installed with WoW closed; the phone's stored WoW touch layout and bindings read back after opening the controller settings show legacy:ls/legacy:rs native and wow-esc. Not tested in game.
+**Completed**: none
+---
 ## 2026-12-28 20:59 — nexus
 **Summary**: WoW touch preset built by agy (branch agy/controles-wow, 5eda98ea6 + d484e2527), reviewed and merged into the local test branch prueba/controles-wow (2caa5c577, worktree nexus-puente, bridge 0.5.7 + DXVK 3.2.1). Buttons use ConsolePort art. Test APK nexus-20261228-2058-2caa5c577.apk saved, not installed: waiting for the user to install and try it. app/build had been deleted and was recovered from the installed APK.
 **Verified**: Read both agy diffs and the 2772x1280 preview; agy reports 1079 tests passed and lintVitalRelease OK (not re-run by me). nexus.sh compilar OK; the new APK has every file of the installed one plus the 6 icons and the ConsolePort licence, same signing certificate, runtime_inputs.py apk says verified. Not installed, not run on a phone.
