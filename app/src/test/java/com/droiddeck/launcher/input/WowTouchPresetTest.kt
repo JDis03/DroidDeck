@@ -63,6 +63,12 @@ class WowTouchPresetTest {
         assertEquals(WowTouchPreset.bindings(), updated.preset(WowTouchPreset.BINDINGS))
         assertEquals(updated, InputLibraries.read(context))
 
+        fun fixed(elements: List<InputSurfaceElement>) =
+            elements.map { if (it.kind == InputElementKind.STICK) it.copy(floating = false, hideWhenIdle = false) else it }
+        val updatedFixed = stored(fixed(earlier), earlierBindings)
+        assertEquals(fixed(WowTouchPreset.elements()), elements(updatedFixed))
+        assertEquals(WowTouchPreset.bindings(), updatedFixed.preset(WowTouchPreset.BINDINGS))
+
         val moved = earlier.map { if (it.id == "wow:jump") it.copy(x = .7f) else it }
         assertEquals(moved, elements(stored(moved, earlierBindings)))
         val remapped = earlierBindings.copy(elements = earlierBindings.elements + ("wow:jump" to InputAction.Keys(listOf(42))))

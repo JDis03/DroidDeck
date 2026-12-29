@@ -91,12 +91,16 @@ internal object WowTouchPreset {
         InputElementKind.STICK.control, x, y, width, height, id = id, kind = InputElementKind.STICK, name = name,
         hideWhenIdle = true, buttonShape = InputButtonShape.CIRCLE)
 
-    /** Brings a player who changed neither the earlier arrangement nor its keys to the current one. */
+    /** Brings a player who changed neither the earlier arrangement nor its keys to the current one, keeping their adaptive sticks setting. */
     fun upgrade(library: InputLibrary): InputLibrary {
         val stored = library.layouts.firstOrNull { it.id == LAYOUT } ?: return library
-        if (stored.elements != earlierElements() || library.bindings.firstOrNull { it.id == BINDINGS } != earlierBindings()) return library
-        return library.withLayout(stored.copy(elements = elements())).withPreset(bindings())
+        val adaptive = stored.adaptiveSticks == true
+        if (stored.elements != earlierElements().adaptive(adaptive) || library.bindings.firstOrNull { it.id == BINDINGS } != earlierBindings()) return library
+        return library.withLayout(stored.copy(elements = elements().adaptive(adaptive))).withPreset(bindings())
     }
+
+    private fun List<InputSurfaceElement>.adaptive(on: Boolean) =
+        map { if (it.kind == InputElementKind.STICK) it.copy(floating = on, hideWhenIdle = on) else it }
 
     fun layout(): SavedInputLayout = SavedInputLayout(
         id = LAYOUT,
