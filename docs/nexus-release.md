@@ -4,7 +4,7 @@ Nexus se reparte en las releases de GitHub de `JDis03/DroidDeck`. Una versión p
 (como mucho cada 6 horas), baja la nueva por Wi-Fi, comprueba su SHA-256 y su firma, y muestra un aviso. Android siempre pide
 confirmar la instalación, porque Nexus apunta a Android 9 y la instalación sin toque exige apuntar a una versión reciente.
 
-El APK publicado lleva siempre el launcher Forever Plus. Las compilaciones normales (`tools/nexus.sh instalar`) no buscan
+El APK publicado se instala en Android 9 o posterior y lleva siempre el launcher Forever Plus. Las compilaciones normales (`tools/nexus.sh instalar`) no buscan
 actualizaciones.
 
 ## Una sola vez: la llave
