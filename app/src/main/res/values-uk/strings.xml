@@ -1448,7 +1448,7 @@
     <string name="load_desktop_detail">Підготовка робочого столу</string>
     <string name="load_opening">Відкриття</string>
     <string name="load_opening_detail">Очікування першого кадру</string>
-    <string name="ff_stalled">Немає зображення вже %1$d с. %2$s Якщо так і залишиться, скасуйте й торкніться Send logs to MaliBridge.</string>
+    <string name="ff_stalled">Немає зображення вже %1$d с. %2$s Якщо так і залишиться, скасуйте й торкніться Поділитися журналами.</string>
     <string name="ff_gpu_call">%1$s застряг у драйвері GPU пристрою (%2$s, %3$d с).</string>
     <string name="ff_gpu_wait">%1$s чекає на GPU пристрою (%2$s, %3$d с).</string>
     <string name="ff_gamescope">gamescope, який виводить Steam на екран, не запущено.</string>

@@ -1090,7 +1090,7 @@ private fun DrawerSessionPage(host: MenuHost, a: DrawerActions, track: (String) 
             }
         }
         // MaliBridge: Send logs to MaliBridge and the last upload's code.
-        SettingsRow(stringResource(R.string.drawer_send_logs), stringResource(R.string.logsend_row_hint)) {
+        if (com.droiddeck.launcher.session.LogUpload.offered) SettingsRow(stringResource(R.string.drawer_send_logs), stringResource(R.string.logsend_row_hint)) {
             DrawerOutlineButton(sendLogsButtonText(), modifier = track("send-logs")) {
                 host.open = null
                 a.onSendLogs()

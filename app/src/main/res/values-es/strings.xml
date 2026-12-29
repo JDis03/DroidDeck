@@ -1442,7 +1442,7 @@
     <string name="load_desktop_detail">Preparando el escritorio</string>
     <string name="load_opening">Abriendo</string>
     <string name="load_opening_detail">Esperando el primer fotograma</string>
-    <string name="ff_stalled">Sin imagen después de %1$d s. %2$s Si sigue así, cancela y toca Send logs to MaliBridge.</string>
+    <string name="ff_stalled">Sin imagen después de %1$d s. %2$s Si sigue así, cancela y toca Compartir registros.</string>
     <string name="ff_gpu_call">%1$s está atascado en el controlador de GPU del dispositivo (%2$s, %3$d s).</string>
     <string name="ff_gpu_wait">%1$s está esperando a la GPU del dispositivo (%2$s, %3$d s).</string>
     <string name="ff_gamescope">gamescope, que muestra Steam en la pantalla, no se está ejecutando.</string>

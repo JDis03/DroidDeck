@@ -1439,7 +1439,7 @@
     <string name="load_desktop_detail">Préparation du bureau</string>
     <string name="load_opening">Ouverture</string>
     <string name="load_opening_detail">En attente de la première image</string>
-    <string name="ff_stalled">Toujours pas d’image après %1$d s. %2$s Si rien ne change, annulez puis touchez Send logs to MaliBridge.</string>
+    <string name="ff_stalled">Toujours pas d’image après %1$d s. %2$s Si rien ne change, annulez puis touchez Partager les journaux.</string>
     <string name="ff_gpu_call">%1$s est bloqué dans le pilote GPU de l’appareil (%2$s, %3$d s).</string>
     <string name="ff_gpu_wait">%1$s attend le GPU de l’appareil (%2$s, %3$d s).</string>
     <string name="ff_gamescope">gamescope, qui affiche Steam à l’écran, ne fonctionne pas.</string>

@@ -1448,7 +1448,7 @@
     <string name="load_desktop_detail">Příprava desktopu</string>
     <string name="load_opening">Otevírání</string>
     <string name="load_opening_detail">Čekání na první snímek</string>
-    <string name="ff_stalled">Ani po %1$d s žádný obraz. %2$s Pokud to tak zůstane, zrušte a klepněte na Send logs to MaliBridge.</string>
+    <string name="ff_stalled">Ani po %1$d s žádný obraz. %2$s Pokud to tak zůstane, zrušte a klepněte na Sdílet protokoly.</string>
     <string name="ff_gpu_call">%1$s uvízl v ovladači GPU zařízení (%2$s, %3$d s).</string>
     <string name="ff_gpu_wait">%1$s čeká na GPU zařízení (%2$s, %3$d s).</string>
     <string name="ff_gamescope">gamescope, který zobrazuje Steam na obrazovce, neběží.</string>

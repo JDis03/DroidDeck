@@ -1448,7 +1448,7 @@
     <string name="load_desktop_detail">Przygotowywanie pulpitu</string>
     <string name="load_opening">Otwieranie</string>
     <string name="load_opening_detail">Oczekiwanie na pierwszą klatkę</string>
-    <string name="ff_stalled">Brak obrazu po %1$d s. %2$s Jeśli tak zostanie, anuluj i dotknij Send logs to MaliBridge.</string>
+    <string name="ff_stalled">Brak obrazu po %1$d s. %2$s Jeśli tak zostanie, anuluj i dotknij Udostępnij logi.</string>
     <string name="ff_gpu_call">%1$s utknął w sterowniku GPU urządzenia (%2$s, %3$d s).</string>
     <string name="ff_gpu_wait">%1$s czeka na GPU urządzenia (%2$s, %3$d s).</string>
     <string name="ff_gamescope">gamescope, który wyświetla Steam na ekranie, nie działa.</string>

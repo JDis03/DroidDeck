@@ -1432,7 +1432,7 @@
     <string name="load_desktop_detail">Подготвяне на работния плот</string>
     <string name="load_opening">Отваряне</string>
     <string name="load_opening_detail">Изчакване на първия кадър</string>
-    <string name="ff_stalled">Няма картина след %1$d s. %2$s Ако остане така, откажете и докоснете Send logs to MaliBridge.</string>
+    <string name="ff_stalled">Няма картина след %1$d s. %2$s Ако остане така, откажете и докоснете Споделяне на дневници.</string>
     <string name="ff_gpu_call">%1$s е блокиран в GPU драйвера на устройството (%2$s, %3$d s).</string>
     <string name="ff_gpu_wait">%1$s чака GPU на устройството (%2$s, %3$d s).</string>
     <string name="ff_gamescope">gamescope, който показва Steam на екрана, не работи.</string>

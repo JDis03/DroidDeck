@@ -1432,7 +1432,7 @@
     <string name="load_desktop_detail">Az asztal előkészítése</string>
     <string name="load_opening">Megnyitás</string>
     <string name="load_opening_detail">Várakozás az első képkockára</string>
-    <string name="ff_stalled">%1$d s után sincs kép. %2$s Ha így marad, szakítsd meg, majd koppints erre: Send logs to MaliBridge.</string>
+    <string name="ff_stalled">%1$d s után sincs kép. %2$s Ha így marad, szakítsd meg, majd koppints erre: Naplók megosztása.</string>
     <string name="ff_gpu_call">%1$s elakadt az eszköz GPU-illesztőprogramjában (%2$s, %3$d s).</string>
     <string name="ff_gpu_wait">%1$s az eszköz GPU-jára vár (%2$s, %3$d s).</string>
     <string name="ff_gamescope">A gamescope, amely a Steamet a képernyőre viszi, nem fut.</string>

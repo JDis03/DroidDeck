@@ -693,7 +693,7 @@ internal fun SetupPanel(
                             if (DeveloperTools.on && !s.adreno && com.droiddeck.launcher.session.SessionPrefs.steamGpuCompositingAllowed()) ToggleRow(host, "steam-gpu-drawing", stringResource(R.string.setup_steam_gpu_drawing), stringResource(R.string.setup_steam_gpu_drawing_hint), s.steamGpuDrawing) { a.onSteamGpuDrawing() }
                             ActionRow(stringResource(R.string.setup_latest_logs), stringResource(R.string.drawer_logs_hint), stringResource(R.string.drawer_share_logs), a.onShareLogs,
                                 progress = com.droiddeck.launcher.session.SessionLogShare.progress)
-                            ActionRow(stringResource(R.string.drawer_send_logs), stringResource(R.string.logsend_row_hint), sendLogsButtonText(), a.onSendLogs)
+                            if (com.droiddeck.launcher.session.LogUpload.offered) ActionRow(stringResource(R.string.drawer_send_logs), stringResource(R.string.logsend_row_hint), sendLogsButtonText(), a.onSendLogs)
                             com.droiddeck.launcher.session.LogUpload.lastCode(ctx)?.let { code ->
                                 ActionRow(stringResource(R.string.logsend_last_code, code), null, stringResource(R.string.logsend_copy),
                                     { com.droiddeck.launcher.session.LogUpload.copy(ctx, code) })
@@ -1314,7 +1314,7 @@ internal fun setupGpuDetailRes(bridge: Boolean, mali: Boolean): Int = when {
 }
 
 /**
- * Setup > Overview: the app version and the Send logs action, so the version can be read off a screenshot.
+ * Setup > Overview: the app version and the Send logs action (LogUpload.offered), so the version can be read off a screenshot.
  * Nexus: also MaliBridge's credit, which its NOTICE (section 7(b), docs/third-party/malibridge/NOTICE) asks for in an
  * about screen: "MaliBridge by ASEbrahim" with a link to its repository, and (7(e)) that this app is a changed version
  * and not MaliBridge.
@@ -1346,7 +1346,7 @@ internal fun SetupAboutGroup(onSendLogs: () -> Unit) {
             stringResource(R.string.about_open),
             onClick = { openPage(maliBridgeUrl) },
         )
-        ActionRow(stringResource(R.string.drawer_send_logs), stringResource(R.string.logsend_row_hint), sendLogsButtonText(), onSendLogs)
+        if (com.droiddeck.launcher.session.LogUpload.offered) ActionRow(stringResource(R.string.drawer_send_logs), stringResource(R.string.logsend_row_hint), sendLogsButtonText(), onSendLogs)
     }
 }
 

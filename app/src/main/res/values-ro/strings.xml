@@ -1440,7 +1440,7 @@
     <string name="load_desktop_detail">Se pregătește desktopul</string>
     <string name="load_opening">Se deschide</string>
     <string name="load_opening_detail">Se așteaptă primul cadru</string>
-    <string name="ff_stalled">Nicio imagine după %1$d s. %2$s Dacă rămâne așa, anulează și atinge Send logs to MaliBridge.</string>
+    <string name="ff_stalled">Nicio imagine după %1$d s. %2$s Dacă rămâne așa, anulează și atinge Partajează jurnalele.</string>
     <string name="ff_gpu_call">%1$s s-a blocat în driverul GPU al dispozitivului (%2$s, %3$d s).</string>
     <string name="ff_gpu_wait">%1$s așteaptă GPU-ul dispozitivului (%2$s, %3$d s).</string>
     <string name="ff_gamescope">gamescope, care afișează Steam pe ecran, nu rulează.</string>

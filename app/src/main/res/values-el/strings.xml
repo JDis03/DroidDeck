@@ -1432,7 +1432,7 @@
     <string name="load_desktop_detail">Προετοιμασία της επιφάνειας εργασίας</string>
     <string name="load_opening">Άνοιγμα</string>
     <string name="load_opening_detail">Αναμονή για το πρώτο καρέ</string>
-    <string name="ff_stalled">Καμία εικόνα μετά από %1$d s. %2$s Αν μείνει έτσι, ακυρώστε και πατήστε Send logs to MaliBridge.</string>
+    <string name="ff_stalled">Καμία εικόνα μετά από %1$d s. %2$s Αν μείνει έτσι, ακυρώστε και πατήστε Κοινή χρήση αρχείων καταγραφής.</string>
     <string name="ff_gpu_call">Το %1$s έχει κολλήσει στον οδηγό GPU της συσκευής (%2$s, %3$d s).</string>
     <string name="ff_gpu_wait">Το %1$s περιμένει τη GPU της συσκευής (%2$s, %3$d s).</string>
     <string name="ff_gamescope">Το gamescope, που δείχνει το Steam στην οθόνη, δεν εκτελείται.</string>

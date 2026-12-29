@@ -689,7 +689,7 @@
     <string name="perf_switches_group">效能開關</string>
     <string name="perf_switches_game_group">此遊戲的效能開關</string>
     <string name="perf_switches">效能開關</string>
-    <string name="perf_switches_hint">關：遊戲照舊執行。開：啟用影格節奏控制和 Steam 疊加層限幀。下次啟動遊戲時生效；傳送記錄會顯示開啟了哪些項目。</string>
+    <string name="perf_switches_hint">關：遊戲照舊執行。開：啟用影格節奏控制和 Steam 疊加層限幀。下次啟動遊戲時生效；分享的記錄會顯示開啟了哪些項目。</string>
     <string name="perf_switches_game_hint">僅此遊戲。「使用預設」跟隨效能頁面的設定。</string>
     <string name="perf_switches_follow_on">跟隨開關（開）</string>
     <string name="perf_switches_follow_off">跟隨開關（關）</string>
@@ -1547,7 +1547,7 @@
     <string name="load_desktop_detail">正在準備桌面</string>
     <string name="load_opening">正在開啟</string>
     <string name="load_opening_detail">正在等待第一幀畫面</string>
-    <string name="ff_stalled">已過 %1$d 秒仍未有畫面。%2$s 如果一直這樣，請取消，然後輕按「將記錄傳送給 MaliBridge」。</string>
+    <string name="ff_stalled">已過 %1$d 秒仍未有畫面。%2$s 如果一直這樣，請取消，然後輕按「分享記錄」。</string>
     <string name="ff_gpu_call">%1$s 卡在裝置的 GPU 驅動程式中（%2$s，%3$d 秒）。</string>
     <string name="ff_gpu_wait">%1$s 正在等待裝置的 GPU（%2$s，%3$d 秒）。</string>
     <string name="ff_gamescope">負責將 Steam 顯示到螢幕上的 gamescope 未有運行。</string>
@@ -3911,8 +3911,8 @@
     <string name="session_end_steam_sigill">Steam 因非法指令（SIGILL）停止。這可能是 CPU 指令兼容問題，也可能是客戶端崩潰。請分享記錄並附上裝置資訊。</string>
     <string name="session_end_bridge_low_memory">裝置記憶體不足，Android 關閉了遊戲。請關閉其他應用程式，或調低遊戲的材質質素或解像度，然後再試。</string>
     <string name="session_storage_low">儲存空間只剩 %1$s。空間用完時，遊戲和 Steam 可能無法啟動或在載入時當機，請先清理一些空間。</string>
-    <string name="session_end_bridge_killed">遊戲運行時 Android 停止了 MaliBridge 的圖形服務，所以遊戲關閉了。如果一再出現，請輕按「將記錄傳送給 MaliBridge」。</string>
-    <string name="session_end_bridge_crashed">MaliBridge 的圖形服務在手機的圖形驅動程式中當機，所以遊戲關閉了。請再啟動一次遊戲；如果在同一處再次出現，請輕按「將記錄傳送給 MaliBridge」。</string>
+    <string name="session_end_bridge_killed">遊戲運行時 Android 停止了 MaliBridge 的圖形服務，所以遊戲關閉了。如果一再出現，請輕按「回報問題」。</string>
+    <string name="session_end_bridge_crashed">MaliBridge 的圖形服務在手機的圖形驅動程式中當機，所以遊戲關閉了。請再啟動一次遊戲；如果在同一處再次出現，請輕按「回報問題」。</string>
     <string name="session_end_steam_try_x64">可嘗試「Steam 設定 → Steam 客戶端 → x86-64（實驗）」。此選項需要額外下載，執行速度也可能更慢。</string>
     <string name="session_end_vulkan_device">Linux 圖形驅動程式未找到可用的 Vulkan 裝置。請確認所選 Linux GPU 驅動程式支援這顆 GPU。</string>
     <string name="session_end_gpu_unsupported">目前設定缺少兼容這顆 GPU 的 Linux Vulkan 驅動程式，工作階段無法啟動。Adreno Turnip 驅動程式無法為聯發科／Mali GPU 增加支援。</string>
@@ -4013,7 +4013,7 @@
     <string name="setup_gpu_bridge_off">Mali 橋接：關</string>
     <string name="setup_gpu_bridge_unusable">%1$s 無法使用 Mali 橋接，因此此開關在這裡不起作用。</string>
     <string name="setup_gpu_bridge_on">Mali 橋接：開</string>
-    <string name="setup_gpu_bridge_detail">%1$s 透過 Mali 橋接運行遊戲，使用手機內置的驅動程式。如果遊戲有問題，請在「設定 &gt; 診斷」傳送記錄。</string>
+    <string name="setup_gpu_bridge_detail">%1$s 透過 Mali 橋接運行遊戲，使用手機內置的驅動程式。如果遊戲有問題，請在「設定 &gt; 診斷」分享記錄。</string>
     <string name="setup_bridge_safe">安全模式</string>
     <string name="setup_bridge_safe_on">安全模式：開</string>
     <string name="setup_bridge_safe_off">安全模式：關</string>
@@ -4221,8 +4221,8 @@
     <string name="comp_device_bridge">%1$s · 透過 MaliBridge</string>
     <string name="setup_gpu_bridge_is_off">Mali 橋接已關閉</string>
     <string name="setup_gpu_bridge_is_off_detail">開啟 Mali 橋接即可在 %1$s 上運行遊戲，使用手機內置的驅動程式。</string>
-    <string name="session_end_bridge_no_device">MaliBridge 找不到這部手機的 Vulkan 裝置，工作階段無法啟動。請在「設定 > 診斷」中傳送記錄。</string>
-    <string name="session_end_bridge_not_started">MaliBridge 的伺服器沒有啟動，工作階段無法啟動。請在「設定 > 診斷」中傳送記錄。</string>
+    <string name="session_end_bridge_no_device">MaliBridge 找不到這部手機的 Vulkan 裝置，工作階段無法啟動。請在「設定 > 診斷」中分享記錄。</string>
+    <string name="session_end_bridge_not_started">MaliBridge 的伺服器沒有啟動，工作階段無法啟動。請在「設定 > 診斷」中分享記錄。</string>
     <string name="session_end_bridge_driver_too_old">這部手機的 GPU 驅動程式太舊，MaliBridge 無法使用（它只有 Vulkan 1.0，MaliBridge 需要 Vulkan 1.1 或更新版本），工作階段無法啟動。</string>
     <string name="decky_channel_prerelease">預先發行版</string>
     <string name="decky_zip_warning_text">Decky Loader 團隊沒有審核過此插件。它可能含有惡意軟件，例如竊取你 Steam 帳號或損害你裝置的軟件。安裝此插件即表示你同意自行承擔裝置面臨的一切風險。</string>
@@ -4295,7 +4295,7 @@
     <string name="child_limit_start_anyway">仍然啟動</string>
     <string name="session_end_child_limit">Android 關閉了工作階段：它的子程序限制會停止執行很多程式的應用程式，而此手機沒有關閉該限制。%1$s</string>
     <string name="setup_diag_screenshots">日誌中的遊戲截圖</string>
-    <string name="setup_diag_screenshots_hint">每 2 分鐘、遊戲結束時以及傳送日誌時儲存一張遊戲畫面的小截圖。只截遊戲畫面，不截 Steam 視窗或桌面。</string>
+    <string name="setup_diag_screenshots_hint">每 2 分鐘、遊戲結束時以及分享記錄時儲存一張遊戲畫面的小截圖。只截遊戲畫面，不截 Steam 視窗或桌面。</string>
     <string name="logsend_shots_included">包含遊戲畫面的小截圖。可在「設定 > 診斷」中關閉。</string>
     <string name="metered_title">使用流動數據下載？</string>
     <string name="metered_message">這次啟動需要下載%1$s。使用流動數據可能會用掉幾 GB 數據。</string>

@@ -33,6 +33,15 @@ class SetupAboutTest {
         assertEquals(1, sends)
     }
 
+    @Test fun nexusHasNoSendLogsRow() {
+        com.droiddeck.launcher.core.WowOnly.on = true
+        try {
+            show()
+            compose.onNodeWithText(aboutVersion()).assertIsDisplayed()
+            compose.onNodeWithText("Send logs to MaliBridge").assertDoesNotExist()
+        } finally { com.droiddeck.launcher.core.WowOnly.on = false }
+    }
+
     private fun show() {
         compose.mainClock.autoAdvance = false
         compose.setContent {

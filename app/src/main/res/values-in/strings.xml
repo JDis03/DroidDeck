@@ -1425,7 +1425,7 @@
     <string name="load_desktop_detail">Menyiapkan desktop</string>
     <string name="load_opening">Membuka</string>
     <string name="load_opening_detail">Menunggu frame pertama</string>
-    <string name="ff_stalled">Belum ada gambar setelah %1$d dtk. %2$s Jika tetap begini, batalkan lalu ketuk Send logs to MaliBridge.</string>
+    <string name="ff_stalled">Belum ada gambar setelah %1$d dtk. %2$s Jika tetap begini, batalkan lalu ketuk Bagikan log.</string>
     <string name="ff_gpu_call">%1$s macet di driver GPU perangkat (%2$s, %3$d dtk).</string>
     <string name="ff_gpu_wait">%1$s menunggu GPU perangkat (%2$s, %3$d dtk).</string>
     <string name="ff_gamescope">gamescope, yang menampilkan Steam di layar, tidak berjalan.</string>

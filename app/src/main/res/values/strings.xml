@@ -724,7 +724,7 @@
     <string name="perf_switches_group">Performance switches</string>
     <string name="perf_switches_game_group">Performance switches for this game</string>
     <string name="perf_switches">Performance switches</string>
-    <string name="perf_switches_hint">Off: games run as before. On: the frame pacer and the Steam overlay cap. Applies at the next game start; Send logs shows what was on.</string>
+    <string name="perf_switches_hint">Off: games run as before. On: the frame pacer and the Steam overlay cap. Applies at the next game start; the logs you share show what was on.</string>
     <string name="perf_switches_game_hint">This game only. Use Default follows the Performance page.</string>
     <string name="perf_switches_follow_on">With the switch (on)</string>
     <string name="perf_switches_follow_off">With the switch (off)</string>
@@ -1066,7 +1066,7 @@
     <string name="setup_logs">Session logs</string>
     <string name="setup_logs_hint">Saved after each session</string>
     <string name="setup_enhanced_diagnostics">Enhanced diagnostics for next session</string>
-    <string name="setup_enhanced_diagnostics_hint">Captures detailed logs for one session: everything Game debug logs adds, plus frame and process traces. Send logs to MaliBridge includes them. Costs performance and uses more storage. Turns itself off when the session starts; review logs before sharing.</string>
+    <string name="setup_enhanced_diagnostics_hint">Captures detailed logs for one session: everything Game debug logs adds, plus frame and process traces. Share logs includes them. Costs performance and uses more storage. Turns itself off when the session starts; review logs before sharing.</string>
     <string name="setup_build_watermark">Build label watermark</string>
     <string name="setup_build_watermark_hint">Show the test or Lab build label on screen. On by default.</string>
     <string name="diagnostics_share_title">Share diagnostic bundles</string>
@@ -1075,7 +1075,7 @@
     <string name="diagnostics_share_games">Games and compatibility</string>
     <string name="diagnostics_share_all">All bundles</string>
     <string name="setup_game_debug_logs">Game debug logs</string>
-    <string name="setup_game_debug_logs_hint">Include Proton, Wine and graphics diagnostics on the next game launch: Wine\'s exceptions and program starts, FEX\'s errors, DXVK debug lines and the GPU profiler with hardware counters (Mali). Send logs to MaliBridge includes them. Turns itself off when that session ends. Costs performance and uses more storage.</string>
+    <string name="setup_game_debug_logs_hint">Include Proton, Wine and graphics diagnostics on the next game launch: Wine\'s exceptions and program starts, FEX\'s errors, DXVK debug lines and the GPU profiler with hardware counters (Mali). Share logs includes them. Turns itself off when that session ends. Costs performance and uses more storage.</string>
     <string name="setup_game_debug_logs_restart">Restart this session to save game debug logs</string>
     <string name="setup_logging_update_failed">Couldn\'t update logging. Check the switch and try again.</string>
     <string name="setup_agent_commands">Debugging tools</string>
@@ -1791,7 +1791,7 @@
     <string name="load_desktop_detail">Getting the desktop ready</string>
     <string name="load_opening">Opening</string>
     <string name="load_opening_detail">Waiting for the first frame</string>
-    <string name="ff_stalled">No picture after %1$d s. %2$s If it stays like this, cancel, then tap Send logs to MaliBridge.</string>
+    <string name="ff_stalled">No picture after %1$d s. %2$s If it stays like this, cancel, then tap Share logs.</string>
     <string name="ff_gpu_call">%1$s is stuck in the phone\'s GPU driver (%2$s, %3$d s).</string>
     <string name="ff_gpu_wait">%1$s is waiting for the phone\'s GPU (%2$s, %3$d s).</string>
     <string name="ff_gamescope">gamescope, which puts Steam on the screen, is not running.</string>
@@ -4296,8 +4296,8 @@
     <string name="session_end_steam_sigill">Steam stopped with an illegal instruction (SIGILL). This can be a CPU instruction compatibility problem or a client crash. Share the logs with your device details.</string>
     <string name="session_end_bridge_low_memory">Android closed the game because the device ran low on memory. Close other apps, or lower the game\'s texture quality or resolution, then try again.</string>
     <string name="session_storage_low">Only %1$s of storage is free. Games and Steam can fail to start or crash while loading when it fills up, so free some space.</string>
-    <string name="session_end_bridge_killed">Android stopped MaliBridge\'s graphics server while the game was running, so the game closed. If it keeps happening, tap Send logs to MaliBridge.</string>
-    <string name="session_end_bridge_crashed">MaliBridge\'s graphics server crashed inside the phone\'s graphics driver, so the game closed. Start the game again; if it happens again at the same place, tap Send logs to MaliBridge.</string>
+    <string name="session_end_bridge_killed">Android stopped MaliBridge\'s graphics server while the game was running, so the game closed. If it keeps happening, tap Report a problem.</string>
+    <string name="session_end_bridge_crashed">MaliBridge\'s graphics server crashed inside the phone\'s graphics driver, so the game closed. Start the game again; if it happens again at the same place, tap Report a problem.</string>
     <string name="session_end_steam_try_x64">You can try Steam settings → Steam client → x86-64 (experimental). It needs an additional download and may run more slowly.</string>
     <string name="session_end_vulkan_device">The Linux graphics driver could not find a usable Vulkan device. Check that the selected Linux GPU driver supports this GPU.</string>
     <string name="session_end_gpu_unsupported">This session cannot start because this GPU has no compatible Linux Vulkan driver in the current setup. Adreno Turnip drivers cannot enable support for MediaTek/Mali GPUs.</string>
@@ -4422,7 +4422,7 @@
     <string name="setup_bridge_dxvk_proton">DXVK: Proton\'s own</string>
     <string name="setup_bridge_dxvk_auto_detail">Uses an older DXVK where this GPU\'s Vulkan is too old for Proton\'s.</string>
     <string name="setup_bridge_dxvk_proton_detail">Every Proton keeps its own DXVK, even where this GPU\'s Vulkan may be too old for it.</string>
-    <string name="setup_gpu_bridge_detail">%1$s runs games through the Mali bridge, on the phone\'s own driver. If a game has problems, send logs from Setup > Diagnostics.</string>
+    <string name="setup_gpu_bridge_detail">%1$s runs games through the Mali bridge, on the phone\'s own driver. If a game has problems, share logs from Setup > Diagnostics.</string>
     <string name="setup_bridge_menus">Steam menus</string>
     <string name="setup_bridge_menus_auto">Steam menus: automatic</string>
     <string name="setup_bridge_menus_gpu">Steam menus: GPU</string>
@@ -4529,8 +4529,8 @@
     <string name="comp_device_bridge">%1$s · via MaliBridge</string>
     <string name="setup_gpu_bridge_is_off">Mali bridge is off</string>
     <string name="setup_gpu_bridge_is_off_detail">Turn the Mali bridge on to run games on %1$s. It uses the phone\'s own driver.</string>
-    <string name="session_end_bridge_no_device">MaliBridge could not find this phone\'s Vulkan device, so the session cannot start. Send logs from Setup > Diagnostics.</string>
-    <string name="session_end_bridge_not_started">MaliBridge\'s server did not start, so the session cannot start. Send logs from Setup > Diagnostics.</string>
+    <string name="session_end_bridge_no_device">MaliBridge could not find this phone\'s Vulkan device, so the session cannot start. Share logs from Setup > Diagnostics.</string>
+    <string name="session_end_bridge_not_started">MaliBridge\'s server did not start, so the session cannot start. Share logs from Setup > Diagnostics.</string>
     <string name="session_end_bridge_driver_too_old">This phone\'s GPU driver is too old for MaliBridge (it has Vulkan 1.0; MaliBridge needs Vulkan 1.1 or newer), so the session cannot start.</string>
     <string name="lowmem_notice">Android closed %1$s while a game was running because the phone ran low on memory. It was not a crash. Close other apps before playing, or lower the game\'s settings or resolution.</string>
     <string name="device_card_title">Your device</string>
@@ -4571,7 +4571,7 @@
     <string name="child_limit_start_anyway">Start anyway</string>
     <string name="session_end_child_limit">Android closed the session: its child-process limit stops apps that run many programs, and it is not turned off on this phone. %1$s</string>
     <string name="setup_diag_screenshots">Game screenshots in logs</string>
-    <string name="setup_diag_screenshots_hint">A small picture of the game screen every 2 minutes, when a game ends and when you send logs. Only the game, never the Steam window or the desktop.</string>
+    <string name="setup_diag_screenshots_hint">A small picture of the game screen every 2 minutes, when a game ends and when you share logs. Only the game, never the Steam window or the desktop.</string>
     <string name="logsend_shots_included">Small screenshots of the game screen are included. You can turn them off in Setup > Diagnostics.</string>
     <string name="metered_title">Download on mobile data?</string>
     <string name="metered_message">This start needs to download %1$s. That can be a few GB on mobile data.</string>

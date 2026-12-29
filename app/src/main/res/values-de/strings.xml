@@ -1424,7 +1424,7 @@
     <string name="load_desktop_detail">Desktop wird vorbereitet</string>
     <string name="load_opening">Wird geöffnet</string>
     <string name="load_opening_detail">Warte auf das erste Bild</string>
-    <string name="ff_stalled">Nach %1$d s noch kein Bild. %2$s Bleibt es so, brich ab und tippe dann auf Send logs to MaliBridge.</string>
+    <string name="ff_stalled">Nach %1$d s noch kein Bild. %2$s Bleibt es so, brich ab und tippe dann auf Logs teilen.</string>
     <string name="ff_gpu_call">%1$s hängt im GPU-Treiber des Geräts fest (%2$s, %3$d s).</string>
     <string name="ff_gpu_wait">%1$s wartet auf die GPU des Geräts (%2$s, %3$d s).</string>
     <string name="ff_gamescope">gamescope, das Steam auf den Bildschirm bringt, läuft nicht.</string>

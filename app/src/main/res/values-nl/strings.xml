@@ -1432,7 +1432,7 @@
     <string name="load_desktop_detail">Desktop wordt voorbereid</string>
     <string name="load_opening">Openen</string>
     <string name="load_opening_detail">Wachten op het eerste frame</string>
-    <string name="ff_stalled">Na %1$d s nog geen beeld. %2$s Blijft het zo, annuleer dan en tik op Send logs to MaliBridge.</string>
+    <string name="ff_stalled">Na %1$d s nog geen beeld. %2$s Blijft het zo, annuleer dan en tik op Logs delen.</string>
     <string name="ff_gpu_call">%1$s zit vast in het GPU-stuurprogramma van het apparaat (%2$s, %3$d s).</string>
     <string name="ff_gpu_wait">%1$s wacht op de GPU van het apparaat (%2$s, %3$d s).</string>
     <string name="ff_gamescope">gamescope, dat Steam op het scherm zet, draait niet.</string>

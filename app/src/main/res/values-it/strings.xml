@@ -1431,7 +1431,7 @@
     <string name="load_desktop_detail">Preparazione del desktop</string>
     <string name="load_opening">Apertura</string>
     <string name="load_opening_detail">In attesa del primo frame</string>
-    <string name="ff_stalled">Nessuna immagine dopo %1$d s. %2$s Se resta così, annulla e tocca Send logs to MaliBridge.</string>
+    <string name="ff_stalled">Nessuna immagine dopo %1$d s. %2$s Se resta così, annulla e tocca Condividi log.</string>
     <string name="ff_gpu_call">%1$s è bloccato nel driver GPU del dispositivo (%2$s, %3$d s).</string>
     <string name="ff_gpu_wait">%1$s sta aspettando la GPU del dispositivo (%2$s, %3$d s).</string>
     <string name="ff_gamescope">gamescope, che porta Steam sullo schermo, non è in esecuzione.</string>

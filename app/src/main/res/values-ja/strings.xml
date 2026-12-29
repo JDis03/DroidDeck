@@ -1425,7 +1425,7 @@
     <string name="load_desktop_detail">デスクトップを準備中</string>
     <string name="load_opening">起動中</string>
     <string name="load_opening_detail">最初のフレームを待機中</string>
-    <string name="ff_stalled">%1$d 秒たっても画面が出ません。%2$s このままなら、キャンセルしてから Send logs to MaliBridge をタップしてください。</string>
+    <string name="ff_stalled">%1$d 秒たっても画面が出ません。%2$s このままなら、キャンセルしてから ログを共有 をタップしてください。</string>
     <string name="ff_gpu_call">%1$s がデバイスの GPU ドライバー内で止まっています（%2$s、%3$d 秒）。</string>
     <string name="ff_gpu_wait">%1$s がデバイスの GPU を待っています（%2$s、%3$d 秒）。</string>
     <string name="ff_gamescope">Steam を画面に表示する gamescope が動いていません。</string>

@@ -1424,7 +1424,7 @@
     <string name="load_desktop_detail">Masaüstü hazırlanıyor</string>
     <string name="load_opening">Açılıyor</string>
     <string name="load_opening_detail">İlk kare bekleniyor</string>
-    <string name="ff_stalled">%1$d sn sonra hâlâ görüntü yok. %2$s Böyle kalırsa iptal edip Send logs to MaliBridge seçeneğine dokunun.</string>
+    <string name="ff_stalled">%1$d sn sonra hâlâ görüntü yok. %2$s Böyle kalırsa iptal edip Günlükleri paylaş seçeneğine dokunun.</string>
     <string name="ff_gpu_call">%1$s, cihazın GPU sürücüsünde takıldı (%2$s, %3$d sn).</string>
     <string name="ff_gpu_wait">%1$s, cihazın GPU’sunu bekliyor (%2$s, %3$d sn).</string>
     <string name="ff_gamescope">Steam’i ekrana getiren gamescope çalışmıyor.</string>

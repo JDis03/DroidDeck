@@ -119,6 +119,24 @@ class LogUploadTest {
         } finally { LogUpload.sendHook = null }
     }
 
+    @Test fun nexusNeverStartsAnUpload() {
+        val sent = mutableListOf<String>()
+        LogUpload.sendHook = { _, _, note -> sent += note }
+        com.droiddeck.launcher.core.WowOnly.on = true
+        try {
+            app.getSharedPreferences("log_upload", Context.MODE_PRIVATE).edit().putBoolean("consented", true).commit()
+            val act = resumed().get()
+            LogUpload.start(act, { null }, presetNote = "runs well")
+            LogUpload.start(act) { null }
+            shadowOf(Looper.getMainLooper()).idle()
+            assertTrue(sent.isEmpty())
+            assertNull(latestDialog())
+        } finally {
+            com.droiddeck.launcher.core.WowOnly.on = false
+            LogUpload.sendHook = null
+        }
+    }
+
     @Test fun theSendLogsButtonStillAsksForANote() {
         val sent = mutableListOf<String>()
         LogUpload.sendHook = { _, _, note -> sent += note }

@@ -51,7 +51,9 @@ Not checked: native sticks on an account that never had ConsolePort.
 2. Publish Nexus on GitHub Releases, launcher included (the owner's decision). `docs/nexus-release.md` says how, and
    `tools/nexus.sh publicar` prepares the APK. Publishing and tagging are the owner's own steps. The key exists on the owner's PC
    and its public fingerprint is in `keystore/nexus-signer.sha256`. Before the first version: the phone test of item 3, a full
-   `publicar` on the owner's PC (item 6), Google's developer registration, and "Send logs", which goes to MaliBridge's author.
+   `publicar` on the owner's PC (item 6) and Google's developer registration. Nexus sends nothing to MaliBridge's author (the
+   owner's decision, `LogUpload.offered`): no "Send logs", no score question after playing, no "Report result" link. Players use
+   Share logs. When a newer MaliBridge or DroidDeck is brought in, check that it adds no other upload.
 3. Battle.net's Proton, to test on the phone. It ignored the Proton picked in Nexus because only `steam-compatibility` applied the
    pick, and that runs in a Steam session or after a Proton install. `droiddeck-proton-run` (`app_picks`) now reads it at each
    launch. New installs get 11-11.10 first and 11-12.1 next to it for WoW Forever+. On a phone where 11-12.1 is the picked

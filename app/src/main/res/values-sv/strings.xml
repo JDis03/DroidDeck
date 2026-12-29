@@ -1432,7 +1432,7 @@
     <string name="load_desktop_detail">Förbereder skrivbordet</string>
     <string name="load_opening">Öppnar</string>
     <string name="load_opening_detail">Väntar på den första bildrutan</string>
-    <string name="ff_stalled">Ingen bild efter %1$d s. %2$s Om det förblir så, avbryt och tryck på Send logs to MaliBridge.</string>
+    <string name="ff_stalled">Ingen bild efter %1$d s. %2$s Om det förblir så, avbryt och tryck på Dela loggar.</string>
     <string name="ff_gpu_call">%1$s har fastnat i enhetens GPU-drivrutin (%2$s, %3$d s).</string>
     <string name="ff_gpu_wait">%1$s väntar på enhetens GPU (%2$s, %3$d s).</string>
     <string name="ff_gamescope">gamescope, som visar Steam på skärmen, körs inte.</string>
