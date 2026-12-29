@@ -8,8 +8,8 @@ internal object WowTouchPreset {
     const val ASPECT = 2.1656f
     const val TINT = 0xFFC79A4B.toInt()
 
-    private const val MOVE = "wow:move"
-    private const val CAMERA = "wow:camera"
+    private const val MOVE = "legacy:ls"
+    private const val CAMERA = "legacy:rs"
     private const val JUMP = "wow:jump"
     private const val INTERACT = "wow:interact"
     private const val AUTORUN = "wow:autorun"
@@ -17,8 +17,8 @@ internal object WowTouchPreset {
     private const val KEYBOARD = "builtin:keyboard"
 
     private val elementActions: Map<String, InputAction> = mapOf(
-        MOVE to InputAction.Directions(17, 32, 31, 30),
-        CAMERA to InputAction.Directions(103, 106, 108, 105),
+        MOVE to InputAction.Native(),
+        CAMERA to InputAction.Native(),
         JUMP to InputAction.Keys(listOf(57)),
         INTERACT to InputAction.Keys(listOf(33)),
         AUTORUN to InputAction.Keys(listOf(69)),
@@ -31,16 +31,17 @@ internal object WowTouchPreset {
         CAMERA to InputAction.Disabled,
     )
 
+    // The sticks are the game's own left and right stick, not W/A/S/D and arrows: WoW then walks in any direction, at any speed.
     fun elements(): List<InputSurfaceElement> = listOf(
         InputSurfaceElement(
-            InputElementKind.STICK.control, .043f, .616f, .119f, .258f,
-            id = MOVE, kind = InputElementKind.STICK, name = "Move",
-            floating = true, hideWhenIdle = true, buttonShape = InputButtonShape.CIRCLE, alwaysShown = false,
+            InputControl.LS, .049f, .645f, .104f, .213f,
+            id = MOVE, floating = true, hideWhenIdle = true, showLabel = false,
+            buttonShape = InputButtonShape.CIRCLE, alwaysShown = false,
         ),
         InputSurfaceElement(
-            InputElementKind.STICK.control, .853f, .487f, .104f, .225f,
-            id = CAMERA, kind = InputElementKind.STICK, name = "Camera",
-            floating = true, hideWhenIdle = true, buttonShape = InputButtonShape.CIRCLE, alwaysShown = false,
+            InputControl.RS, .843f, .538f, .104f, .213f,
+            id = CAMERA, floating = true, hideWhenIdle = true, showLabel = false,
+            buttonShape = InputButtonShape.CIRCLE, alwaysShown = false,
         ),
         InputSurfaceElement(
             InputElementKind.BUTTON.control, .874f, .798f, .062f, .134f,
@@ -70,14 +71,31 @@ internal object WowTouchPreset {
         ),
     )
 
-    /** Arrangements earlier builds stored; a player who never edited one gets the current [elements]. */
-    internal fun earlierElements(): List<List<InputSurfaceElement>> = listOf(
-        elements().map { if (it.id == ESC) it.copy(x = .437f, y = .036f, width = .036f, height = .078f, image = InputButtonImages.WOW_CLOSE) else it },
+    /** The arrangement test builds before 2026-12-29 stored: key sticks and a small Esc at the top. */
+    internal fun earlierElements(): List<InputSurfaceElement> = elements().map {
+        when (it.id) {
+            MOVE -> earlierStick("wow:move", "Move", .043f, .616f, .119f, .258f)
+            CAMERA -> earlierStick("wow:camera", "Camera", .853f, .487f, .104f, .225f)
+            ESC -> it.copy(x = .437f, y = .036f, width = .036f, height = .078f, image = InputButtonImages.WOW_CLOSE)
+            else -> it
+        }
+    }
+
+    internal fun earlierBindings(): SavedInputBindings = bindings().copy(
+        elements = elementActions - MOVE - CAMERA + mapOf(
+            "wow:move" to InputAction.Directions(17, 32, 31, 30), "wow:camera" to InputAction.Directions(103, 106, 108, 105)),
+        clicks = mapOf("wow:move" to InputAction.Disabled, "wow:camera" to InputAction.Disabled),
     )
 
+    private fun earlierStick(id: String, name: String, x: Float, y: Float, width: Float, height: Float) = InputSurfaceElement(
+        InputElementKind.STICK.control, x, y, width, height, id = id, kind = InputElementKind.STICK, name = name,
+        hideWhenIdle = true, buttonShape = InputButtonShape.CIRCLE)
+
+    /** Brings a player who changed neither the earlier arrangement nor its keys to the current one. */
     fun upgrade(library: InputLibrary): InputLibrary {
         val stored = library.layouts.firstOrNull { it.id == LAYOUT } ?: return library
-        return if (stored.elements in earlierElements()) library.withLayout(stored.copy(elements = elements())) else library
+        if (stored.elements != earlierElements() || library.bindings.firstOrNull { it.id == BINDINGS } != earlierBindings()) return library
+        return library.withLayout(stored.copy(elements = elements())).withPreset(bindings())
     }
 
     fun layout(): SavedInputLayout = SavedInputLayout(

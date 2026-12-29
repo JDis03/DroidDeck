@@ -47,21 +47,26 @@ class WowTouchPresetTest {
     }
 
     @Test fun anUneditedEarlierArrangementIsUpdatedAndAnEditedOneIsKept() {
-        fun stored(change: (List<InputSurfaceElement>) -> List<InputSurfaceElement>): InputLibrary {
+        fun stored(elements: List<InputSurfaceElement>, bindings: SavedInputBindings): InputLibrary {
             InputLibraries.update(context) { library ->
                 val layout = library.layouts.first { it.id == WowTouchPreset.LAYOUT }
-                library.withLayout(layout.copy(elements = change(WowTouchPreset.earlierElements().last())))
+                library.withLayout(layout.copy(elements = elements)).withPreset(bindings)
             }
             return InputLibraries.read(context)
         }
         fun elements(library: InputLibrary) = library.layouts.first { it.id == WowTouchPreset.LAYOUT }.elements
 
-        val updated = stored { it }
+        val earlier = WowTouchPreset.earlierElements()
+        val earlierBindings = WowTouchPreset.earlierBindings()
+        val updated = stored(earlier, earlierBindings)
         assertEquals(WowTouchPreset.elements(), elements(updated))
+        assertEquals(WowTouchPreset.bindings(), updated.preset(WowTouchPreset.BINDINGS))
         assertEquals(updated, InputLibraries.read(context))
 
-        val moved = WowTouchPreset.earlierElements().last().map { if (it.id == "wow:jump") it.copy(x = .7f) else it }
-        assertEquals(moved, elements(stored { moved }))
+        val moved = earlier.map { if (it.id == "wow:jump") it.copy(x = .7f) else it }
+        assertEquals(moved, elements(stored(moved, earlierBindings)))
+        val remapped = earlierBindings.copy(elements = earlierBindings.elements + ("wow:jump" to InputAction.Keys(listOf(42))))
+        assertEquals(remapped, stored(earlier, remapped).preset(WowTouchPreset.BINDINGS))
     }
 
     @Test fun freshLibraryActivatesWowTouchInGameModeAndHasEveryKey() {
@@ -94,11 +99,11 @@ class WowTouchPresetTest {
             val id: String, val kind: InputElementKind, val name: String,
             val x: Float, val y: Float, val width: Float, val height: Float,
             val shape: InputButtonShape, val action: InputAction,
-            val icon: Int = 0, val image: String = "",
+            val icon: Int = 0, val image: String = "", val control: InputControl = kind.control,
         )
         val expected = listOf(
-            Expected("wow:move", InputElementKind.STICK, "Move", .043f, .616f, .119f, .258f, InputButtonShape.CIRCLE, InputAction.Directions(17, 32, 31, 30)),
-            Expected("wow:camera", InputElementKind.STICK, "Camera", .853f, .487f, .104f, .225f, InputButtonShape.CIRCLE, InputAction.Directions(103, 106, 108, 105)),
+            Expected("legacy:ls", InputElementKind.STICK, "Left stick", .049f, .645f, .104f, .213f, InputButtonShape.CIRCLE, InputAction.Native(), control = InputControl.LS),
+            Expected("legacy:rs", InputElementKind.STICK, "Right stick", .843f, .538f, .104f, .213f, InputButtonShape.CIRCLE, InputAction.Native(), control = InputControl.RS),
             Expected("wow:jump", InputElementKind.BUTTON, "Jump", .874f, .798f, .062f, .134f, InputButtonShape.CIRCLE, InputAction.Keys(listOf(57)), image = "wow-jump"),
             Expected("wow:interact", InputElementKind.BUTTON, "Interact", .190f, .600f, .050f, .110f, InputButtonShape.CIRCLE, InputAction.Keys(listOf(33)), image = "wow-interact"),
             Expected("wow:autorun", InputElementKind.BUTTON, "Run", .193f, .788f, .044f, .094f, InputButtonShape.CIRCLE, InputAction.Keys(listOf(69)), image = "wow-run"),
@@ -109,7 +114,7 @@ class WowTouchPresetTest {
         for (item in expected) {
             val e = byId[item.id] ?: fail("Missing element ${item.id}") as Nothing
             assertEquals(item.id, item.kind, e.kind)
-            assertEquals(item.id, item.kind.control, e.control)
+            assertEquals(item.id, item.control, e.control)
             assertEquals(item.id, item.name, e.name)
             assertEquals(item.id, item.x, e.x, 0f)
             assertEquals(item.id, item.y, e.y, 0f)
@@ -183,8 +188,8 @@ class WowTouchPresetTest {
         val validated = decoded!!.validate()
         assertEquals(library, validated)
         val expectedImages = mapOf(
-            "wow:move" to "",
-            "wow:camera" to "",
+            "legacy:ls" to "",
+            "legacy:rs" to "",
             "wow:jump" to "wow-jump",
             "wow:interact" to "wow-interact",
             "wow:autorun" to "wow-run",
@@ -208,8 +213,8 @@ class WowTouchPresetTest {
         val layout = original.layout(WowTouchPreset.PROFILE, InputRole.PRIMARY)!!
 
         val modifiedBindings = original.withPreset(preset.copy(
-            elements = preset.elements + ("wow:jump" to InputAction.Keys(listOf(42))) + ("wow:move" to InputAction.Disabled),
-            clicks = mapOf("wow:move" to InputAction.Native(InputControl.L3), "wow:camera" to InputAction.Native(InputControl.R3)),
+            elements = preset.elements + ("wow:jump" to InputAction.Keys(listOf(42))) + ("legacy:ls" to InputAction.Disabled),
+            clicks = mapOf("legacy:ls" to InputAction.Native(InputControl.L3), "legacy:rs" to InputAction.Native(InputControl.R3)),
         )).validate()
         val resetProfile = modifiedBindings.resetProfile(WowTouchPreset.PROFILE).validate()
         assertEquals(preset.elements, resetProfile.preset(resetProfile.profile(WowTouchPreset.PROFILE).binding(InputRole.PRIMARY)).elements)
