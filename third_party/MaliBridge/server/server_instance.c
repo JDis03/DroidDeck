@@ -3,7 +3,9 @@
  * Instances, devices and the startup self-test.
  */
 #define _GNU_SOURCE
+#include "server_bxdst.h"
 #include "vkb_server.h"
+#include "server_c2a.h"
 #include "server_percall.h"
 #include "server_emu.h"
 #include "vkb_caps.h"
@@ -322,6 +324,17 @@ void vkb_selftest_all(void)
         const char *sgfake = vkb_srv_env_global("VKBRIDGE_TEST_SUBGROUP");
         if (sgfake && *sgfake) k->subgroup = (uint32_t)strtoul(sgfake, NULL, 10);
 #endif
+        {
+            VkPhysicalDeviceFeatures mvf;
+            memset(&mvf, 0, sizeof(mvf));
+            if (dt.vkGetPhysicalDeviceFeatures) dt.vkGetPhysicalDeviceFeatures(pds[i], &mvf);
+            k->no_multiviewport = !mvf.multiViewport;
+#ifndef __ANDROID__
+            /* host tests: a GPU with or without multiViewport for the built-in presets' gate */
+            const char *mvfake = vkb_srv_env_global("VKBRIDGE_TEST_MULTIVIEWPORT");
+            if (mvfake && *mvfake) k->no_multiviewport = !strcmp(mvfake, "0");
+#endif
+        }
         vkb_log_subgroups(k->name, k->subgroup, &sgp, v13 ? &sgc : NULL, v13 && dt.vkGetPhysicalDeviceFeatures2 ? &f13 : NULL);
         k->info.real_api_version = p2.properties.apiVersion;
         k->info.driver_id = vkb_driver_id(&dt, pds[i], api);
@@ -361,6 +374,10 @@ void vkb_sv_vkCreateInstance(vkb_srv_call *c)
         vkb_srv_bad_message(c);
         return;
     }
+    /* W2 S2: the create info as the client sent it (before the changes below), kept on the instance for the recipe's .dev */
+    vkb_enc inst_wire;
+    vkb_enc_init(&inst_wire);
+    vkb_enc_VkInstanceCreateInfo(&inst_wire, ci);
     VkInstance inst = VK_NULL_HANDLE;
     /* pv_zink_name (PV-08): PowerVR's driver profiles the engine name "mesa zink"; the driver is
      * asked under a neutral one where the startup probe saw it, the app's name stays everywhere else */
@@ -368,7 +385,14 @@ void vkb_sv_vkCreateInstance(vkb_srv_call *c)
     char engine_why[320];
     if ((engine_why_name = vkb_errata_zink_engine(app_engine, engine_why, sizeof(engine_why))))
         ((VkApplicationInfo *)ci->pApplicationInfo)->pEngineName = engine_why_name;
+    /* vkd3d-proton's share mark (VKB_VKD3D_SHARE_MARK): read here, not passed to the driver */
+    int vkd3d_share = 0;
+    if (ci->pApplicationInfo && app_engine && !strcmp(app_engine, "vkd3d") && (ci->pApplicationInfo->engineVersion & VKB_VKD3D_SHARE_MARK)) {
+        vkd3d_share = 1;
+        ((VkApplicationInfo *)ci->pApplicationInfo)->engineVersion &= ~VKB_VKD3D_SHARE_MARK;
+    }
     VkResult r = vkb_global_dt.vkCreateInstance(ci, NULL, &inst);
+    if (vkd3d_share) ((VkApplicationInfo *)ci->pApplicationInfo)->engineVersion |= VKB_VKD3D_SHARE_MARK;
     if (engine_why_name) {
         ((VkApplicationInfo *)ci->pApplicationInfo)->pEngineName = app_engine;
         VKB_INFO("errata: pv_zink_name: instance made under engine name \"%s\" instead of \"%s\" (%s) - PV-08", engine_why_name, app_engine,
@@ -380,10 +404,19 @@ void vkb_sv_vkCreateInstance(vkb_srv_call *c)
         pthread_mutex_init(&t->lock, NULL);
         t->instance = inst;
         t->proc = c->conn->proc;
+        if (!inst_wire.oom && inst_wire.len && (t->inst_wire = malloc(inst_wire.len))) {
+            memcpy(t->inst_wire, inst_wire.buf, inst_wire.len);
+            t->inst_wire_len = inst_wire.len;
+        }
         t->api_version = ci->pApplicationInfo ? ci->pApplicationInfo->apiVersion : VK_API_VERSION_1_0;
         t->zink = ci->pApplicationInfo && ci->pApplicationInfo->pEngineName && !strncmp(ci->pApplicationInfo->pEngineName, "mesa zink", 9);
+        const char *zapp = t->zink ? ci->pApplicationInfo->pApplicationName : NULL;
+        t->zink_steam = zapp && (!strcmp(zapp, "steam") || !strcmp(zapp, "steamwebhelper"));
         t->vkd3d = ci->pApplicationInfo && ci->pApplicationInfo->pEngineName && !strcmp(ci->pApplicationInfo->pEngineName, "vkd3d");
         t->dxvk = ci->pApplicationInfo && ci->pApplicationInfo->pEngineName && !strcmp(ci->pApplicationInfo->pEngineName, "DXVK");
+        if (t->dxvk && t->proc && VK_API_VERSION_MAJOR(ci->pApplicationInfo->engineVersion) == 1)
+            __atomic_store_n(&t->proc->dxvk1, 1, __ATOMIC_RELAXED); /* its heap cap (server_presets.c heap_follow_free) */
+        t->vkd3d_share = t->vkd3d && vkd3d_share;
         { /* the recipe's fingerprint (server_recipe_layer.c): the translator's name + release decide its SPIR-V and create infos */
             uint64_t h = 0xcbf29ce484222325ull;
             const char *en = ci->pApplicationInfo && ci->pApplicationInfo->pEngineName ? ci->pApplicationInfo->pEngineName : "";
@@ -409,7 +442,9 @@ void vkb_sv_vkCreateInstance(vkb_srv_call *c)
         vkb_mem_mutable_instance_install(t);      /* PR #31's mutable dma-buf retry, over PV-02's answer */
         vkb_promote_instance_install(t);
         vkb_vidyn_instance_install(t); /* over the promotion's feature query */
+        vkb_errata_msaa_instance_install(t); /* PR #35: 2x MSAA offered where the driver has 4x only */
         vkb_errata_gs_instance_install(t); /* issue #11: over all of them, its processes only */
+        vkb_semshare_instance_install(t); /* GitHub #109: OPAQUE_FD timeline export answered where the driver refuses it */
         t->zink_renamed = engine_why_name != NULL;
         vkb_errata_zink_instance_install(t); /* PV-08: over everything, renamed Zink instances only */
         vkb_ssbo_instance_install(t);      /* VKBRIDGE_SSBO_ALIGN: over every layer's property queries */
@@ -417,6 +452,7 @@ void vkb_sv_vkCreateInstance(vkb_srv_call *c)
         if (!id) {
             t->real.vkDestroyInstance(inst, NULL);
             vkb_ssbo_instance_destroy(t);
+            free(t->inst_wire);
             free(t);
             r = VK_ERROR_OUT_OF_HOST_MEMORY;
             inst = VK_NULL_HANDLE;
@@ -433,6 +469,7 @@ void vkb_sv_vkCreateInstance(vkb_srv_call *c)
     } else {
         VKB_ERR("vkCreateInstance failed: %d", r);
     }
+    vkb_enc_free(&inst_wire);
     vkb_enc_u32(&c->r, (uint32_t)r);
     vkb_enc_u64(&c->r, (uint64_t)(uintptr_t)inst);
     vkb_enc_u32(&c->r, id);
@@ -466,6 +503,7 @@ void vkb_sv_vkDestroyInstance(vkb_srv_call *c)
     t->real.vkDestroyInstance(inst, NULL);
     vkb_ssbo_instance_destroy(t);
     pthread_mutex_destroy(&t->lock);
+    free(t->inst_wire);
     free(t);
     c->table = NULL;
 }
@@ -502,6 +540,7 @@ void vkb_sv_vkbQueryServer(vkb_srv_call *c)
     info.latlog = vkb_lat_setting();               /* the latency log (server_latency.c), the same way */
     info.frame_queue = vkb_frame_queue_setting();  /* the frame queue cap (client/wsi.c), the same way */
     info.present_wait = vkb_present_wait_setting(); /* present ids and waits offered (client/wsi.c), the same way */
+    info.hud_tap = vkb_hudtap_setting();           /* server_hudtap.c: frame warp v2 route B (dev lw = 5): vkbHudSlot / vkbHudTap welcome */
     vkb_mem_cached_gate(&info, mode); /* server_memory.c: cached readback per VKBRIDGE_CACHED_READBACK and the mode */
     info.api_cap = vkb_steam_api_cap(c->table, pd); /* server_apicap.c: Steam mode's own processes at Vulkan 1.1 (the black screen) */
     if ((info.emu & (VKB_EMU_BGR10_VTX | VKB_EMU_UF11_VTX)) && !vkb_emu_bgr10_for(c->table, pd))
@@ -514,7 +553,11 @@ void vkb_sv_vkbQueryServer(vkb_srv_call *c)
     }
     /* the bridge's VK_EXT_memory_budget: DXVK and vkd3d-proton only; the instance remembers the device it answers for */
     if ((info.emu & VKB_EMU_MEM_BUDGET) && !vkb_emu_membudget_for(c->table)) info.emu &= ~VKB_EMU_MEM_BUDGET;
+    /* shaderInt64 reported to DXVK only; the others are told the driver's 0 (info.missing keeps the bit) */
+    if ((info.emu & VKB_EMU_INT64) && !vkb_emu_int64_for(c->table)) info.emu &= ~VKB_EMU_INT64;
     if (info.emu & VKB_EMU_MEM_BUDGET) __atomic_store_n(&c->table->membudget_pd, pd, __ATOMIC_RELEASE);
+    /* VKBRIDGE_EMU_ROBUSTNESS2=force: the client is shown the emulation's robustness2, not the driver's (server_emu.c) */
+    if (!(info.emu & VKB_EMU_ROBUSTNESS2) && vkb_emu_r2_forced()) info.emu |= VKB_EMU_ROBUSTNESS2;
     vkb_enc_raw(&c->r, &info, sizeof(info));
 }
 
@@ -525,6 +568,22 @@ static int list_has(const char *const *l, uint32_t n, const char *s)
     for (uint32_t i = 0; i < n; i++)
         if (l[i] && !strcmp(l[i], s)) return 1;
     return 0;
+}
+
+/* VKBRIDGE_TEST_FOREIGN_QUEUE_DEVICE=1 (host tests only, fqdev_test): the server's first vkGetDeviceQueue/2 is handed a device that
+ * is not its call table's, as a client could name one (GitHub #105 report) */
+VkDevice vkb_srv_test_foreign_device(VkDevice device)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = vkb_srv_env_global("VKBRIDGE_TEST_FOREIGN_QUEUE_DEVICE");
+        on = e && *e && strcmp(e, "0") ? 1 : 0;
+    }
+    if (on == 1 && __atomic_exchange_n(&on, 0, __ATOMIC_RELAXED) == 1) {
+        VKB_WARN("test: vkGetDeviceQueue is handed a device that is not its table's (VKBRIDGE_TEST_FOREIGN_QUEUE_DEVICE)");
+        return (VkDevice)(uintptr_t)0x10;
+    }
+    return device;
 }
 
 void vkb_sv_vkCreateDevice(vkb_srv_call *c)
@@ -541,6 +600,10 @@ void vkb_sv_vkCreateDevice(vkb_srv_call *c)
         vkb_srv_bad_message(c);
         return;
     }
+    /* W2 S2: the create info as the client sent it (before this function changes it for the driver), for the recipe's warm replay */
+    vkb_enc dev_wire;
+    vkb_enc_init(&dev_wire);
+    vkb_enc_VkDeviceCreateInfo(&dev_wire, ci);
     vkb_srv_env_reload(); /* <cache dir>/env: per-device test toggles without restarting the app */
     vkb_srv_stats_reload();
     vkb_pds_select_mode(); /* after the overrides: VKBRIDGE_MODE may be one */
@@ -550,6 +613,11 @@ void vkb_sv_vkCreateDevice(vkb_srv_call *c)
     if ((emu & (VKB_EMU_BGR10_VTX | VKB_EMU_UF11_VTX)) && !vkb_emu_bgr10_for(inst, pd)) emu &= ~(VKB_EMU_BGR10_VTX | VKB_EMU_UF11_VTX);
     emu &= ~vkb_emu_a1_not_for(inst); /* the driver's dynamic rendering outside the A1 fix */
     if (!vkb_emu_membudget_for(inst)) emu &= ~VKB_EMU_MEM_BUDGET;
+    if (!vkb_emu_int64_for(inst)) emu &= ~VKB_EMU_INT64;
+    if (!(emu & VKB_EMU_ROBUSTNESS2) && vkb_emu_r2_forced()) {
+        emu |= VKB_EMU_ROBUSTNESS2; /* the driver's robustness2 feature taken off below, null stand-ins on (server_nulldesc.c) */
+        vkb_emu_r2_forced_say(&inst->real, pd, "this device");
+    }
     {
         /* VKBRIDGE_EMU_OFF=<hex mask of VKB_EMU_* bits>: this device runs without those emulations
          * (the client still reports their features: for bisecting, not for games). */
@@ -571,7 +639,7 @@ void vkb_sv_vkCreateDevice(vkb_srv_call *c)
     uint32_t extra_n = 0;
     char not_passed[600] = "";
     const char *const *extra = vkb_mem_required_extensions(strategy, &extra_n);
-    uint32_t max_exts = ci->enabledExtensionCount + extra_n + 24;
+    uint32_t max_exts = ci->enabledExtensionCount + extra_n + 28;
     const char **exts = vkb_dec_alloc(&c->d, max_exts * sizeof(char *));
     /* What the driver actually gets:
      * 1. only the extensions it has,
@@ -598,6 +666,14 @@ void vkb_sv_vkCreateDevice(vkb_srv_call *c)
         if (has_ext(avail, avail_n, wsi_exts[i]) && !list_has(exts, n, wsi_exts[i])) exts[n++] = wsi_exts[i];
     /* dma-bufs over AHardwareBuffers (server_dmabuf_ahb.c): the driver's AHardwareBuffer import */
     if (emu & VKB_EMU_DMABUF_AHB) {
+        uint32_t dn;
+        const char *const *de = vkb_dab_driver_exts(&dn);
+        for (uint32_t i = 0; i < dn; i++)
+            if (has_ext(avail, avail_n, de[i]) && !list_has(exts, n, de[i])) exts[n++] = de[i];
+    }
+    /* The HUD tap (frame warp v2, dev: server_hudtap.c) imports AHardwareBuffers into this device: the same extensions (only when
+     * the tap is on and the driver lists them; other devices unchanged) */
+    if (vkb_hudtap_setting()) {
         uint32_t dn;
         const char *const *de = vkb_dab_driver_exts(&dn);
         for (uint32_t i = 0; i < dn; i++)
@@ -644,6 +720,31 @@ void vkb_sv_vkCreateDevice(vkb_srv_call *c)
     } else if (ll_test) {
         fault_state = 2; /* host tests: the driver offers it (imitated; lavapipe is not given it) */
     }
+    /* VK_EXT_device_memory_report (server_memreport.c): the driver's own GPU memory by kind, summed for the mem: lines (what
+     * the server's RSS holds beyond the VkDeviceMemory it tracks). Only with VKBRIDGE_MEMREPORT=1 (off by default), where the
+     * driver lists it AND its deviceMemoryReport feature says yes; a vkCreateDevice that fails with it is made again without
+     * it (below). The app never sees it (codegen). */
+    uint32_t mr_key = 0;
+    VkDeviceDeviceMemoryReportCreateInfoEXT *mr_cb = NULL;
+    if (vkb_memreport_wanted() && !list_has(exts, n, "VK_EXT_device_memory_report") && n < max_exts) {
+        int mr_has = has_ext(avail, avail_n, "VK_EXT_device_memory_report") ? -1 : 0;
+        VkPhysicalDeviceDeviceMemoryReportFeaturesEXT *mf = NULL;
+        VkDeviceDeviceMemoryReportCreateInfoEXT *mc = NULL;
+        if (mr_has && inst->real.vkGetPhysicalDeviceFeatures2) {
+            VkPhysicalDeviceDeviceMemoryReportFeaturesEXT have = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEVICE_MEMORY_REPORT_FEATURES_EXT};
+            VkPhysicalDeviceFeatures2 f2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &have};
+            inst->real.vkGetPhysicalDeviceFeatures2(pd, &f2);
+            if (have.deviceMemoryReport) {
+                mf = vkb_dec_alloc(&c->d, sizeof(*mf));
+                mc = vkb_dec_alloc(&c->d, sizeof(*mc));
+                mr_has = 1;
+            }
+        }
+        if ((mr_key = vkb_memreport_chain(mr_has, mf, mc, &ci->pNext))) {
+            exts[n++] = "VK_EXT_device_memory_report";
+            mr_cb = mc;
+        }
+    }
     /* robustness2 reported without the driver having it (VKB_EMU_ROBUSTNESS2): robustBufferAccess
      * is turned on for robustBufferAccess2 (server_emu.c), and image robustness, where the driver
      * has it, for robustImageAccess2: out-of-bounds texel accesses then read zero or an in-bounds
@@ -689,7 +790,8 @@ void vkb_sv_vkCreateDevice(vkb_srv_call *c)
     int nocomp = 0;
     /* Also for the GPU profiler, which asks each attachment image whether it got AFBC. */
     /* and for AFBC recovery (server_afbc.c), which reads back whether its stripped images got AFBC */
-    if ((vkb_nocomp_wanted() || vkb_gprof_wanted() || vkb_afbc_recover_wanted()) && has_ext(avail, avail_n, "VK_EXT_image_compression_control")) {
+    /* and for HALFTEX (server_halftex.c), which asks big textures of DXVK programs at a fixed rate on phones under 9 GB */
+    if ((vkb_nocomp_wanted() || vkb_gprof_wanted() || vkb_afbc_recover_wanted() || vkb_halftex_wanted()) && has_ext(avail, avail_n, "VK_EXT_image_compression_control")) {
         VkPhysicalDeviceImageCompressionControlFeaturesEXT *cf = vkb_dec_alloc(&c->d, sizeof(*cf));
         if (cf) {
             memset(cf, 0, sizeof(*cf));
@@ -861,6 +963,13 @@ void vkb_sv_vkCreateDevice(vkb_srv_call *c)
         VKB_INFO("vkCreateDevice: pEnabledFeatures %s, chain:%s", ci->pEnabledFeatures ? "set" : "null", chain);
     }
     VkDevice dev = VK_NULL_HANDLE;
+    /* the driver's event threads this create starts, noted as the device's (server_lost.c): Arm's driver only */
+    vkb_evsnap evs;
+    {
+        VkPhysicalDeviceProperties evp;
+        inst->real.vkGetPhysicalDeviceProperties(pd, &evp);
+        vkb_lost_evmap_begin(&evs, vkb_driver_is_arm(&evp, 0), c->conn->proc);
+    }
     VkResult r = fault_state == 2 && ll_test == 4 ? VK_ERROR_EXTENSION_NOT_PRESENT /* host tests: refused once */
                                                   : inst->real.vkCreateDevice(pd, ci, NULL, &dev);
     if (r != VK_SUCCESS && (fault_state == 1 || (fault_state == 2 && ll_test == 4))) {
@@ -882,7 +991,50 @@ void vkb_sv_vkCreateDevice(vkb_srv_call *c)
         dev = VK_NULL_HANDLE;
         r = inst->real.vkCreateDevice(pd, ci, NULL, &dev);
     }
+    if (r != VK_SUCCESS && mr_key) {
+        /* a driver that lists VK_EXT_device_memory_report and refuses it: the device without it */
+        VKB_WARN("vkCreateDevice refused VK_EXT_device_memory_report (%d): the device is made without it (no driver memory by kind)", r);
+        for (VkBaseOutStructure *b = (VkBaseOutStructure *)ci; b; b = b->pNext)
+            if (b->pNext == (VkBaseOutStructure *)mr_cb) {
+                b->pNext = ((VkBaseOutStructure *)mr_cb->pNext)->pNext; /* the callback's struct and its feature struct after it */
+                break;
+            }
+        for (uint32_t i = 0; i < n; i++)
+            if (exts[i] && !strcmp(exts[i], "VK_EXT_device_memory_report")) {
+                for (uint32_t k = i + 1; k < n; k++) exts[k - 1] = exts[k];
+                n--;
+                break;
+            }
+        ci->enabledExtensionCount = n;
+        vkb_memreport_device_gone(mr_key);
+        mr_key = 0;
+        dev = VK_NULL_HANDLE;
+        r = inst->real.vkCreateDevice(pd, ci, NULL, &dev);
+    }
+    /* VKBRIDGE_TEST_NULL_DEVICE=1 (host tests only, nulldev_test): the first create answers VK_SUCCESS without a device, as a
+     * driver did (the real device is left made: a test) */
+    static int test_null_dev = -1;
+    if (test_null_dev < 0) {
+        const char *e = vkb_srv_env_global("VKBRIDGE_TEST_NULL_DEVICE");
+        test_null_dev = e && *e && strcmp(e, "0") ? 1 : 0;
+    }
+    if (r == VK_SUCCESS && __atomic_exchange_n(&test_null_dev, 0, __ATOMIC_RELAXED) == 1) {
+        VKB_WARN("test: vkCreateDevice answers VK_SUCCESS without a device (VKBRIDGE_TEST_NULL_DEVICE)");
+        dev = VK_NULL_HANDLE;
+    }
+    if (r == VK_SUCCESS && dev == VK_NULL_HANDLE) {
+        /* a driver's VK_SUCCESS without a device (GitHub #105): a table with a NULL device would hand the program a device whose
+         * every call reaches the driver with NULL; the program gets the create's failure instead, nothing is registered */
+        VKB_WARN("vkCreateDevice: the driver answered VK_SUCCESS without a device: the program gets VK_ERROR_INITIALIZATION_FAILED, "
+                 "nothing registered");
+        r = VK_ERROR_INITIALIZATION_FAILED;
+    }
+    vkb_lost_evmap_end(&evs, inst->real.vkGetPhysicalDeviceQueueFamilyProperties, pd);
+    /* MediaTek leak tracker: its process-wide pointer reset by a throwaway device (server_mtkleak.c) */
+    if (r == VK_SUCCESS) vkb_mtkleak_after_create(inst, pd, dev);
     uint32_t id = 0;
+    if (r != VK_SUCCESS) vkb_lost_evmap_assign(NULL, &evs);
+    if (r != VK_SUCCESS && mr_key) vkb_memreport_device_gone(mr_key), mr_key = 0; /* no device: its key's counts go */
     if (r == VK_SUCCESS) {
         vkb_srv_table *t = test_table_get();
         pthread_mutex_init(&t->lock, NULL);
@@ -895,46 +1047,69 @@ void vkb_sv_vkCreateDevice(vkb_srv_call *c)
         t->pd = k;
         t->api_version = inst->api_version;
         t->device_fault = fault_state;
+        t->memreport = mr_key;
         t->pcc = pcc;
         t->real = inst->real;
         PFN_vkGetDeviceProcAddr gdpa = vkb_promote_gdpa((PFN_vkGetDeviceProcAddr)vkb_gipa(inst->instance, "vkGetDeviceProcAddr"));
         vkb_dispatch_load_device(&t->real, gdpa, dev);
+        vkb_mtkleak_device_init(t); /* host: the MediaTek leak tracker's fault imitated, beneath everything */
         vkb_promote_device_cmds(t, ci); /* first: a command the driver hands out for a device without it (Huawei's Maleoon) */
         vkb_promote_device_queues(t, ci); /* next: a queue the device was not made with never reaches the loader (Huawei) */
+        vkb_livecount_device_init(t); /* the driver's live objects per kind, beneath cbpool (log only, server_livecount.c) */
+        vkb_cbcount_device_init(t); /* host tests (VKBRIDGE_TEST_CBCOUNT=1): the driver's command buffers counted beneath cbpool (server_cbcount.c) */
+        vkb_cbpool_device_init(t); /* VKBRIDGE_CBPOOL=1: driver command buffers lent from a list, beneath every layer (server_cbpool.c) */
         vkb_children_fake_init(t); /* host: a PowerVR driver whose vkDestroyDevice never returns with live render objects */
         vkb_children_device_init(t); /* the very bottom: the driver's objects as it makes them (server_children.c) */
         vkb_cmdtrim_device_init(t); /* just above: command pools in use or idle, idle ones trimmed while memory is tight */
+        vkb_cbreuse_device_init(t); /* above that: how the client submits its recordings again (log only, server_cbreuse.c) */
         vkb_promote_device_init(t); /* beneath every layer: what reaches the driver is SPIR-V it takes */
         vkb_lazy_device_init(t, ci); /* above those: the driver's shader modules only while a pipeline is made (server_lazymod.c) */
         vkb_vacheck_device_init(t); /* VKBRIDGE_RE8VA probe B (off by default): beneath every layer, the bridge's own objects seen too */
         vkb_unboundmem_device_init(t); /* VKBRIDGE_UNBOUNDMEM (off by default): beneath every layer, the bridge's own objects seen too */
+        vkb_fastview_device_init(t); /* VKBRIDGE_FAST_VIEWS: which images' binds have run (server_fastview.c) */
         vkb_rwho_device_init(t); /* VKBRIDGE_RWHO (off by default): binds and pushes as the driver gets them, the bridge's re-pushes too */
+        vkb_bx_device_init(t, ci); /* server_bxdst.c: our barriers' exact destination, the census switch */
         t->dt = t->real;
         id = vkb_table_register(t);
+        if (id) vkb_bx_device_registered(t);
         if (!id) {
             vkb_lazy_device_destroy(t, 0);
             vkb_children_device_destroy(t, 0);
+            vkb_cbpool_device_destroy(t);
+            vkb_cbcount_device_destroy(t);
+            vkb_livecount_device_destroy(t);
             t->real.vkDestroyDevice(dev, NULL);
+            vkb_mtkleak_device_gone(dev);
+            vkb_memreport_device_gone(mr_key); /* after the driver's destroy: its frees are reported during it */
             vkb_unboundmem_device_destroy(t);
             vkb_vacheck_device_destroy(t);
             vkb_rwho_device_destroy(t);
             free(t);
             dev = VK_NULL_HANDLE;
             r = VK_ERROR_OUT_OF_HOST_MEMORY;
+            vkb_lost_evmap_assign(NULL, &evs);
         } else {
             vkb_crashctx_test_init(t); /* host tests: a client's call faults at the driver, beneath everything */
             vkb_barrierpin_device_init(t); /* next: a barrier's arrays live until its command buffer is recorded again (server_barrierpin.c) */
+            vkb_layersplit_device_init(t); /* next: barrier calls changing > 16 array layers cut for Arm's driver (server_layersplit.c) */
+            vkb_pooltrim_device_init(t); /* next: vkTrimCommandPool when a command pool's recorded size falls back (server_pooltrim.c) */
+            vkb_rprec_device_init(t); /* next: what a render pass begin hands the driver, for the crash line (server_rprec.c) */
+            vkb_viewguard_device_init(t); /* next: PowerVR, image views in template updates checked against the driver's (server_viewguard.c) */
             vkb_descrec_device_init(t); /* next: what template updates hand the driver, for the crash line (server_descrec.c) */
             vkb_qcopy_device_init(t); /* next: PowerVR, a replayed query copy checked against its pool and buffer (server_qcopy.c) */
             vkb_lost_device_init(t); /* beneath every layer: a lost device runs nothing more (server_lost.c) */
+            vkb_lost_evmap_assign(t, &evs); /* the driver event threads its create started are its own (server_lost.c) */
             vkb_fsrstrip_device_init(t); /* nearest the driver: null-view shading-rate structs dropped (server_fsrstrip.c) */
+            vkb_storecensus_device_init(t); /* the dead store census, what reaches the driver (off by default) */
             vkb_noattach_device_init(t); /* beneath pv_suspend (it sees whole passes): attachment-less renderings at their draws' size */
             vkb_relaxed_device_init(t); /* VKBRIDGE_STRIP_RELAXED=1: modules reach the driver without RelaxedPrecision (off by default) */
             vkb_pvsusp_device_init(t); /* PowerVR: suspended/resumed renderings reach the driver as whole passes (server_pvsusp.c) */
+            vkb_pvdepth_device_init(t); /* PowerVR: depth comparison samplers NEAREST where depth is not linearly filterable */
             vkb_qlock_device_init(t); /* beneath everything: every submit, the layers' own too, takes its queue's lock */
             vkb_mem_device_install(t); /* host: another driver's image requirements, beneath every layer */
             vkb_spvfix_fake_init(t); /* host: a driver refusing compute pipelines with YCbCr samplers */
             vkb_cores_device_made(); /* this connection thread and the driver's event threads on the fast cores (server_cores.c) */
+            vkb_memreport_device_made(t->memreport); /* the driver's own GPU memory by kind, said once (server_memreport.c) */
             vkb_srvcall_device_init(t); /* SRVCALL: read before the layers that pick their per-call paths from it */
             vkb_guard_device_init(t); /* first: every layer's compiles reach the driver through it */
             vkb_nocomp_device_init(t, nocomp);
@@ -954,19 +1129,26 @@ void vkb_sv_vkCreateDevice(vkb_srv_call *c)
             vkb_nulldesc_device_init(t); /* beneath the set names: it maps the driver's sets to their layouts */
             vkb_descgrow_device_init(t); /* VKBRIDGE_DESC_GROW (off by default): heap sets grown as written; over the nulls, beneath the names */
             vkb_cprobe_device_init(t); /* RE Village flicker (off by default): descriptors as the driver gets them, beneath the set names */
+            vkb_fcap_device_init(t);   /* DIAG frame capture (off by default; server_fcap.c): commands as the driver gets them, over the probe */
             vkb_dsmap_device_init(t);
             vkb_spvmemo_device_init(t); /* right beneath spvfix: every layer below finds what it works out from a module's code kept */
             vkb_spvfix_device_init(t);
+            vkb_c2a_device_init(t); /* right over spvfix: sees the game's module bytes; its twins go through the fixes beneath */
             vkb_trace_device_init(t);
             vkb_gprof_device_init(t); /* wraps what the client's calls reach, emulations included */
             vkb_afbc_device_init(t); /* over the profiler: the never-UAV audit sees the app's usage, the profiler the image the driver made */
+            vkb_halftex_device_init(t); /* VKBRIDGE_HALFTEX (automatic under 9 GB, DXVK): beneath TEXCOMPRESS (an image it makes ASTC is no candidate here) */
+            vkb_texcompress_device_init(t); /* VKBRIDGE_TEX_COMPRESS (off by default): over the AFBC audit, sees the app's own images and copies */
+            vkb_texcensus_device_init(t); /* VKBRIDGE_TEXCENSUS (off by default): texture working set, over TEXCOMPRESS (the app's images) */
+            vkb_texlazy_device_init(t); /* VKBRIDGE_TEXLAZY (off by default): textures' memory at their first use, over the census (the app's handles) */
             vkb_bufmap_device_init(t); /* the names of buffers the client made ahead: translated in the handlers, no layer */
             vkb_bvmap_device_init(t); /* last: client-named buffer views are driver views beneath */
             vkb_ssbo_device_init(t);  /* over the descriptor layers: binds the driver's alignment does not allow, counted */
             vkb_vidyn_device_init(t, vidyn); /* over every layer that makes pipelines: its variants go through them all */
             vkb_vpreplay_device_init(t); /* GitHub #72: over every pipeline-making layer and compat (it needs the app's viewports), beneath async */
-            vkb_recipe_device_init(t); /* over every layer that changes a create info, beneath async: its replay goes the game's way */
+            vkb_recipe_device_init(t, dev_wire.oom ? NULL : dev_wire.buf, dev_wire.len); /* over every layer that changes a create info, beneath async: its replay goes the game's way */
             vkb_async_device_init(t); /* over every layer that sees pipelines: the client's may be stand-ins */
+            vkb_vmawatch_device_init(t); /* just beneath the failed-begin layer: near the mapping limit, new driver objects refused (server_vmawatch.c) */
             vkb_cbfail_device_init(t); /* submits leave out command buffers the driver would not begin (server_conn.c) */
             vkb_syncfd_device_init(t); /* sync-fd exports answered within a deadline (server_syncfd.c) */
             vkb_syncfb_device_init(t); /* a fence the client's mirror saw done is signalled before it is reset (server_syncfb.c) */
@@ -977,6 +1159,10 @@ void vkb_sv_vkCreateDevice(vkb_srv_call *c)
             vkb_plib_device_install(t, plib_stub); /* outermost: library pipelines refused where VK_KHR_pipeline_library is the bridge's stub (server_plib.c) */
             vkb_twin_device_install(t); /* outermost: the client's LINEAR export images refused with storage get an OPTIMAL twin (server_twin.c) */
             vkb_cubefold_device_init(t, mv_on); /* outermost: cube-map geometry shaders drawn as multiview; the client's handles (server_cubefold.c) */
+            vkb_layer8_device_init(t); /* outermost: renderings of more than 8 layers drawn in 8-layer parts (server_layer8.c, VKBRIDGE_LAYER8=1) */
+            vkb_ramcensus_device_init(t); /* outermost, last: VKBRIDGE_RAM_CENSUS=1 (off by default), log only (server_ramcensus.c) */
+            vkb_semshare_device_init(t); /* over everything: an imported OPAQUE_FD timeline named as its exporter (server_semshare.c) */
+            vkb_fcap_device_init_outer(t); /* DIAG frame capture: modules and pipelines as the client made them (server_fcap.c) */
             vkb_recipe_device_start(t); /* the replay thread once every layer is in place (none changes beneath it after) */
             vkb_mem_device_test_hold(id, 1);
             VKB_INFO("device %u created on %s (pid %d, %u extensions, memory sharing %s)", id, k ? k->name : "?",
@@ -995,6 +1181,7 @@ void vkb_sv_vkCreateDevice(vkb_srv_call *c)
     vkb_enc_u32(&c->r, (uint32_t)r);
     vkb_enc_u64(&c->r, (uint64_t)(uintptr_t)dev);
     vkb_enc_u32(&c->r, id);
+    vkb_enc_free(&dev_wire);
 }
 
 void vkb_sv_vkDestroyDevice(vkb_srv_call *c)
@@ -1006,6 +1193,7 @@ void vkb_sv_vkDestroyDevice(vkb_srv_call *c)
         return;
     }
     vkb_recipe_device_stop(t); /* the recipe replay thread ends first (stop is idempotent; a device left alive below keeps none) */
+    vkb_hudtap_device_gone(dev); /* server_hudtap.c: the HUD-tap copies made on this device (dev only) */
     /* its loss record's driver query (server_lostlog.c) ends first; one that does not leaves the device stopped */
     if (vkb_lost_settle(t)) {
         vkb_guard_device_release(t, "its program destroyed it"); /* the app let go of it: its charge goes, as on the destroy below */
@@ -1019,6 +1207,7 @@ void vkb_sv_vkDestroyDevice(vkb_srv_call *c)
     }
     /* its compiles still in the driver past their callers end or stop first (server_guard.c); one still in the driver after
      * the bounded wait: the device is left as it is, its process's clean-up destroys it once that compile ended */
+    vkb_c2a_device_quiesce(t); /* C2a's background twin thread: its compile ends before the device's compiles settle */
     if (vkb_guard_device_settle(t, 0)) {
         vkb_guard_device_release(t, "its program destroyed it");
         return;
@@ -1027,6 +1216,7 @@ void vkb_sv_vkDestroyDevice(vkb_srv_call *c)
     vkb_gprof_auto_device_end(t); /* first: an armed self-arming profile out of the dispatch table (server_gpuprof.c) */
     vkb_mem_end me;
     vkb_mem_end_begin(&me);
+    vkb_ramcensus_device_destroy(t); /* first: its lines, then its hooks out (it is the outermost) */
     vkb_table_unregister(t);
     vkb_pldedup_device_destroy(t);
     vkb_timeline_device_quiesce(t); /* its queues' workers stop before anything of the device goes */
@@ -1041,21 +1231,27 @@ void vkb_sv_vkDestroyDevice(vkb_srv_call *c)
     vkb_ssbo_device_destroy(t);
     vkb_bvmap_device_destroy(t);
     vkb_bufmap_device_destroy(t);
+    vkb_texlazy_device_destroy(t); /* before the memory code frees what the app left (stand-in memory among it) */
+    vkb_texcompress_device_destroy(t);
+    vkb_halftex_device_destroy(t);
     vkb_afbc_device_destroy(t);
     vkb_gprof_device_destroy(t);
     vkb_trace_device_destroy(t);
+    vkb_c2a_device_destroy(t);
     vkb_spvfix_device_destroy(t);
     vkb_dsmap_device_destroy(t);
     vkb_descgrow_device_destroy(t); /* before the null descriptors: its pools go through them */
     vkb_twin_device_destroy(t);
     vkb_nulldesc_device_destroy(t);
     vkb_descrec_device_destroy(t);
+    vkb_viewguard_device_destroy(t);
     vkb_pools_device_destroy(t);
     vkb_lazypipe_device_destroy(t); /* before the cache: its stand-ins' kept create infos go, its bind history is written */
     vkb_pcache_device_destroy(t);
     vkb_emu_device_destroy(t);
     vkb_errata_device_destroy(t);
     vkb_timeline_device_destroy(t);
+    vkb_semshare_device_destroy(t); /* the semaphores it kept for importers, its records */
     vkb_promote_device_destroy(t);
     vkb_hang_device_destroy(t);
     vkb_guard_device_destroy(t);
@@ -1067,16 +1263,22 @@ void vkb_sv_vkDestroyDevice(vkb_srv_call *c)
     vkb_lazy_device_destroy(t, 0); /* the modules the app left alive let go of their code (none is the driver's) */
     /* the app's own destroy: nothing more destroyed than before; a lost device's under the crash guard (server_conn.c) */
     int faulted = vkb_srv_device_teardown(t, lost, 0);
+    vkb_memreport_device_gone(t->memreport); /* server_memreport.c: after the driver's destroy, what it did not report freed */
+    vkb_bx_device_destroy(t); /* server_bxdst.c: the census's end line */
     vkb_unboundmem_device_destroy(t); /* server_unboundmem.c: the end's line and tables */
     vkb_vacheck_device_destroy(t); /* server_vacheck.c: probe B's end line and tables */
     vkb_rwho_device_destroy(t); /* server_rwho.c: its device slot freed */
     vkb_qlock_device_destroy(t); /* server_qlock.c: the device's queue locks */
     vkb_pvsusp_device_destroy(t); /* server_pvsusp.c: its totals */
+    vkb_pvdepth_device_destroy(t); /* server_pvdepth.c: its total */
     vkb_noattach_device_destroy(t); /* server_noattach.c: its totals */
     vkb_cubefold_device_destroy(t); /* server_cubefold.c: its totals */
+    vkb_layer8_device_destroy(t);
     vkb_relaxed_device_destroy(t); /* server_relaxed.c: its totals */
     vkb_spvmemo_device_destroy(t); /* server_spvmemo.c: its count line */
     vkb_fsrstrip_device_destroy(t); /* server_fsrstrip.c: its totals */
+    vkb_storecensus_device_destroy(t); /* server_storecensus.c: its totals */
+    vkb_layersplit_device_destroy(t); /* server_layersplit.c: its totals */
     vkb_barrierpin_device_destroy(t); /* server_barrierpin.c: the kept arrays freed */
     if (faulted) VKB_WARN("device %u: left with the driver (its teardown faulted)", t->id);
     else VKB_INFO("device %u destroyed", t->id);

@@ -23,12 +23,15 @@ static VkImageMemoryBarrier ibar1(const vkb_pv3d_pair *p, VkImageLayout from, Vk
 }
 
 /* Everything before is done and visible, everything after waits: these run only for the views that need them,
- * and a barrier of the whole queue is what keeps them exact whatever the app synchronised against */
+ * and a barrier from the whole queue is what keeps them exact whatever the app synchronised against. What waits: f->dst
+ * (the stages that can touch an image: these barriers order only image contents) or, 0, the whole queue */
 static void bar(const vkb_pv3d_fns *f, VkCommandBuffer cb, const VkImageMemoryBarrier *b, uint32_t n)
 {
     VkMemoryBarrier mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_MEMORY_WRITE_BIT,
                           VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT};
-    f->barrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, NULL, n, b);
+    VkPipelineStageFlags dst = f->dst ? f->dst : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    f->barrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, dst, 0, 1, &mb, 0, NULL, n, b);
+    if (f->said) f->said(f->ctx, dst);
 }
 
 static uint32_t copied(const vkb_pv3d_pair *p)

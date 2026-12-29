@@ -24,19 +24,21 @@
  *
  * VKBRIDGE_EMU_SPARSE: auto (the default: on for vkd3d when the driver lacks sparseBinding), 1
  * (also where the driver has it, for host tests with VKBRIDGE_FAKE_MISSING=sparse), 0 (off).
- * VKBRIDGE_SPARSE_MAX_MB: the memory all of a device's reserved buffers may take (1024 by
- * default); past it a create fails with VK_ERROR_OUT_OF_DEVICE_MEMORY, said once.
+ * VKBRIDGE_SPARSE_MAX_MB: the memory all of a device's reserved buffers may take (1024 by default; with
+ * VKBRIDGE_SPARSE_BY_RAM=1, the Setup > Experimental UE5 switch, from the device's RAM: 1024 MB below 12 GB,
+ * RAM/4 up to 3072 MB from 12 GB, server_sparse_budget.h); past it a create fails with
+ * VK_ERROR_OUT_OF_DEVICE_MEMORY, said once.
  */
 #define _GNU_SOURCE
 #include "vkb_server.h"
 #include "server_emu.h"
+#include "server_sparse_budget.h"
 
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 
 #define SPARSE_ALIGN 65536u
-#define SPARSE_MAX_MB_DEFAULT 1024u
 #define SPARSE_FLAGS (VK_BUFFER_CREATE_SPARSE_BINDING_BIT | VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT | VK_BUFFER_CREATE_SPARSE_ALIASED_BIT)
 
 typedef struct sp_buf {
@@ -346,7 +348,10 @@ void vkb_sparse_device_init(vkb_srv_table *t)
     if (!s) return;
     pthread_mutex_init(&s->lock, NULL);
     const char *v = vkb_srv_env("VKBRIDGE_SPARSE_MAX_MB");
-    s->budget = (VkDeviceSize)(v && *v ? strtoull(v, NULL, 10) : SPARSE_MAX_MB_DEFAULT) << 20;
+    const char *byram = vkb_srv_env("VKBRIDGE_SPARSE_BY_RAM");
+    int by_ram = byram && *byram == '1';
+    uint64_t ram = vkb_memtotal_mb();
+    s->budget = (VkDeviceSize)(v && *v ? strtoull(v, NULL, 10) : by_ram ? sparse_default_budget_mb(ram) : SPARSE_MAX_MB_DEFAULT) << 20;
     s->create = t->dt.vkCreateBuffer, t->dt.vkCreateBuffer = sp_CreateBuffer;
     s->destroy = t->dt.vkDestroyBuffer, t->dt.vkDestroyBuffer = sp_DestroyBuffer;
     s->reqs = t->dt.vkGetBufferMemoryRequirements, t->dt.vkGetBufferMemoryRequirements = sp_GetBufferMemoryRequirements;
@@ -355,8 +360,10 @@ void vkb_sparse_device_init(vkb_srv_table *t)
     s->submit = t->dt.vkQueueSubmit;
     s->bind = t->dt.vkQueueBindSparse, t->dt.vkQueueBindSparse = sp_QueueBindSparse;
     devs[t->id] = s;
-    VKB_INFO("device %u: sparse emulation on (vkd3d-proton's reserved buffers backed in full, budget %llu MB)", t->id,
-             (unsigned long long)(s->budget >> 20));
+    VKB_INFO("device %u: sparse emulation on (vkd3d-proton's reserved buffers backed in full, budget %llu MB%s%llu MB)", t->id,
+             (unsigned long long)(s->budget >> 20),
+             v && *v ? ", VKBRIDGE_SPARSE_MAX_MB; RAM " : by_ram ? ", from RAM (VKBRIDGE_SPARSE_BY_RAM) " : ", flat; RAM ",
+             (unsigned long long)ram);
 }
 
 void vkb_sparse_device_destroy(vkb_srv_table *t)

@@ -119,7 +119,7 @@ uint32_t vkb_caps_compute_aliased_mask(const VkExtensionProperties *avail, uint3
     for (uint32_t i = 0; i < VKB_EXT_ALIAS_COUNT; i++) {
         int have_app    = ext_in_list(avail, avail_count, vkb_ext_aliases[i].app);
         int have_driver = ext_in_list(avail, avail_count, vkb_ext_aliases[i].driver);
-        if (!have_app && have_driver)
+        if (!have_app && have_driver && vkb_ext_alias_on(i))
             mask |= (1u << i);
     }
     return mask;
@@ -138,6 +138,20 @@ uint32_t vkb_caps_append_device_extensions(
                 !strcmp(exts[i].extensionName, "VK_EXT_shader_module_identifier"))
                 continue;
             exts[w++] = exts[i];
+        }
+        count = w;
+    }
+    /* Emulated depth clamp is a rewrite of the pipeline's last pre-rasterization stage: what would
+     * bypass it goes (shader objects: no pipeline; a module identifier: no SPIR-V), and so do the
+     * extensions that refine a clamp the driver does not have (zero-one range, clamp control). */
+    if (CAP_EMU(caps, VKB_EMU_DEPTH_CLAMP)) {
+        static const char *const gone[] = {"VK_EXT_shader_object", "VK_EXT_shader_module_identifier", "VK_EXT_depth_clamp_zero_one",
+                                           "VK_KHR_depth_clamp_zero_one", "VK_EXT_depth_clamp_control"};
+        uint32_t w = 0;
+        for (uint32_t i = 0; i < count; i++) {
+            int drop = 0;
+            for (size_t k = 0; k < sizeof(gone) / sizeof(gone[0]); k++) drop |= !strcmp(exts[i].extensionName, gone[k]);
+            if (!drop) exts[w++] = exts[i];
         }
         count = w;
     }
@@ -348,6 +362,7 @@ void vkb_caps_patch_features(const vkb_pd_caps *caps, VkPhysicalDeviceFeatures *
     set_feature(caps, VKB_EMU_MULTI_VIEWPORT, &f->multiViewport);
     set_feature(caps, VKB_EMU_MULTI_DRAW, &f->multiDrawIndirect);
     set_feature(caps, VKB_EMU_DEPTH_CLAMP, &f->depthClamp);
+    set_feature(caps, VKB_EMU_INT64, &f->shaderInt64);
 }
 
 void vkb_caps_patch_features_chain(const vkb_pd_caps *caps, VkBaseOutStructure *b,
@@ -382,6 +397,9 @@ void vkb_caps_patch_features_chain(const vkb_pd_caps *caps, VkBaseOutStructure *
          * this changes no device; a guest not offered it blends from the pipeline. */
         if ((caps->missing | caps->emu) & VKB_EMU_DUAL_SRC)
             ((VkPhysicalDeviceExtendedDynamicState3FeaturesEXT *)b)->extendedDynamicState3ColorBlendEquation = VK_FALSE;
+        /* the emulated clamp's range is fixed when the pipeline is made (server_emu_shader.c) */
+        if (CAP_EMU(caps, VKB_EMU_DEPTH_CLAMP))
+            ((VkPhysicalDeviceExtendedDynamicState3FeaturesEXT *)b)->extendedDynamicState3DepthClipNegativeOneToOne = VK_FALSE;
         break;
     case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT:
         if (CAP_EMU(caps, VKB_EMU_ROBUSTNESS2)) {

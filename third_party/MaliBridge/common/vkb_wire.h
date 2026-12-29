@@ -146,7 +146,7 @@ typedef struct vkb_msg_hdr {
  * vkCreateBuffer that may run ahead of the process's queued asynchronous requests: the barrier is sent as always; the server
  * runs the create at once where nothing queued can change what it makes, else waits for the barrier first, as without the bit
  * (server_conn.c vkb_srv_fast_create_pre). CREATE_REQS: vkCreateImage's reply ends with the image's requirements
- * (vkb_srv_fast_create_reply). */
+ * (vkb_srv_fast_create_reply); vkCreateBuffer's too, to a server that says VKB_KNOB_BUF_REQS_SHIFT ON. */
 #define VKB_F_FAST_CREATE 4u
 #define VKB_F_CREATE_REQS 8u
 

@@ -131,12 +131,12 @@
 #define PC_SAVE_BIG (32u << 20)
 #define PC_SAVE_PERIOD_MAX_S 60
 #define PC_WARM_SAVE_PERIOD_S 30
-#define PC_WARM_KINDS 2
+#define PC_WARM_KINDS 3
 /* Files of Steam's pre-caching a game takes in at one start (each replay device writes one of its own, below);
  * more wait for the next start. */
 #define PC_WARM_FILES 64
 
-static const char *const warm_kinds[PC_WARM_KINDS] = {"run", "dl"}; /* recorded here first */
+static const char *const warm_kinds[PC_WARM_KINDS] = {"run", "dl", "warm"}; /* recorded here first; "warm": the server's own (W2 S2) */
 
 /* A set of 64-bit pipeline keys (open addressing; 0 is never a key). */
 typedef struct pc_keyset {
@@ -164,6 +164,7 @@ typedef struct pc_app {
     VkPipelineCache cache;
     int extsync; /* VK_PIPELINE_CACHE_CREATE_EXTERNALLY_SYNCHRONIZED_BIT: never merged */
     int used;    /* compiled into since it was last merged */
+    int route;   /* made empty: pipelines made with it are made with the program's cache instead (see "app caches made empty") */
     struct pc_app *next;
 } pc_app;
 
@@ -202,10 +203,15 @@ typedef struct vkb_pcache {
     uint64_t max;         /* the per-program limit in bytes (file_limit at the device's start; raised to max_ext when the cache was over it with plenty of memory free) */
     uint64_t max_ext;     /* the most it may be raised to (PC_OVER_X times file_limit, within the total limit) */
     int save_err;         /* errno of the last failed save, said once (0: the last one worked) */
-    int warm_role;        /* Steam's shader pre-caching (key steam<id>.run/.dl) */
+    int warm_role;        /* Steam's shader pre-caching (key steam<id>.run/.dl), or the server's own warm replay (.warm) */
+    int warm_game;        /* W2 S2: the server's own warm replay with no game (key <game>.warm, server_warm.c) */
+    pc_keyset wkeys;      /* its game's file's keys (that file's .keys): what the replay need not make (under klock) */
     time_t last_save;     /* CLOCK_MONOTONIC seconds */
+    unsigned low_held;    /* background saves held in this low-memory spell (low_hold) */
+    time_t low_held_at;   /* CLOCK_MONOTONIC seconds of the first of them (0: none held now) */
     char (*warm)[512];    /* pre-caching files taken in, removed after the next save (PC_WARM_FILES at most) */
     pc_ident *warm_id;
+    uint64_t took_hash;   /* of the server's own warm files among them (vkb_pcache_took_warm) */
     int nwarm;
     char warm_base[512];  /* Steam's pre-caching: <dir>/<gpu>-<key> (steam<id>.dl / .run), the start of every file of its kind */
     unsigned warm_saves;  /* its saves that wrote */
@@ -215,6 +221,8 @@ typedef struct vkb_pcache {
     uint64_t imi_grow;    /* VKBRIDGE_TEST_PCACHE_GROW: pipelines made through it (atomic) */
     pc_app *apps;
     unsigned seeded;
+    unsigned routes;       /* app caches made empty, routed to this one (atomic; see "app caches made empty") */
+    uint64_t routed;       /* pipelines made with them (atomic) */
     int seed_logged;
     PFN_vkCreateGraphicsPipelines create_gfx;
     PFN_vkCreateComputePipelines create_compute;
@@ -232,6 +240,9 @@ typedef struct vkb_pcache {
                             * all the same (a subset of it), so a make of one is a find. Kept only with VKBRIDGE_LAZY_PIPES=1
                             * (lz_defer), for vkb_pcache_lazy_verdict/take and the list the next save writes; never in the
                             * generation counts (not listed = build times decide, as before) */
+    pc_keyset ckeys;       /* the count mode (VKBRIDGE_LAZY_PIPES not 1): the keys a PARTIAL list named, kept ONLY for the count line's
+                            * 'found' (in the file all the same); nothing else reads them ( 12-11: the count mode threw them
+                            * away, so 'found' was this session's repeats: ER on a warm cache 'found 89, new 8877') */
     int lz_defer;          /* VKBRIDGE_LAZY_PIPES=1 (or defer): the lazy layer may defer creates (server_lazypipe.c) */
     /* RELIST (VKBRIDGE_PCACHE_RELIST=1, with lz_defer): on a file with no complete list, the keys
      * first built this session under VKBRIDGE_PCACHE_SLOW_MS (found by the driver: in the file), not named by the list; a save
@@ -247,11 +258,15 @@ typedef struct vkb_pcache {
     int listed;            /* `keys` lists all of `cache` (its file had a complete list, or it started empty) */
     int route;             /* new pipelines go to `rc` (gen_on and listed) */
     const char *nolist;    /* why there is no complete list (for its line) */
+    int apps_in;           /* an app's own cache (not made empty) was merged into `cache`: pipelines without keys are in it, so the
+                            * list it saves is partial (see "a list naming none") */
     uint64_t gen;          /* the generation of the file it saves */
     unsigned gens;         /* generations started this session */
     unsigned folds;        /* times rc went into the program's cache */
     uint64_t at_load;      /* pipelines listed at the device's start */
     uint64_t n_hit, n_new, n_slow, n_fast, n_dropped; /* this session (under klock) */
+    uint64_t n_hit_slow;   /* found keys whose first build took the slow mark or more: the driver compiled them (a rewrite beneath this
+                            * layer changed what it gets, e.g. after an update; our key the same). Under klock */
     uint64_t n_warm;       /* made ahead by the recipe replay (vkb_bg_compile; under klock): never in n_hit/n_new or `seen`, so
                             * the game's own create of the same pipeline later counts as found */
     uint64_t imi_rc;       /* VKBRIDGE_TEST_PCACHE_GROW: pipelines made into rc */
@@ -280,6 +295,12 @@ typedef struct vkb_pcache {
     uint32_t lz_cap, lz_n;
     uint64_t lz_c, lz_keyed, lz_rep, lz_found, lz_new, lz_app, lz_bound, lz_bfound, lz_bnew, lz_told, lz_told_ns;
     int lazy_hold;         /* LAZYPIPE (server_lazypipe.c): stand-ins whose pipeline is not made yet (atomic); no park while any */
+    /* SAVEHOLD (, see saver): creates in flight / last create (atomic), held background save */
+    int inflight;
+    uint64_t last_create_ns;
+    time_t hold_since;     /* the saver's thread only */
+    unsigned holds, forced;
+    double hold_s_total, hold_s_max;
     size_t empty_size;     /* the data of an empty cache (its header) */
     size_t aux_size;       /* rc and side at the last save (vkb_pcache_stats) */
     /* Parking (see park()): while memory is low and no pipeline is made, `cache` is an empty one and its file holds
@@ -289,10 +310,33 @@ typedef struct vkb_pcache {
     int danger;            /* this program ran short of memory here (<file>.danger exists or was written now): never raised (atomic) */
     time_t last_make;      /* CLOCK_MONOTONIC seconds of the last pipeline creation through this device (atomic) */
     unsigned parks;        /* times parked (under park_mx) */
+    unsigned remade;       /* times made again after a park (atomic): each makes the next park wait longer (park_wait) */
     pthread_mutex_t park_mx;
     /* LAZYLOAD (see lazy_load_on): the device started parked, its file not handed to the driver until its first use */
     int lazy_start;        /* started parked (under park_mx) */
     uint64_t handed;       /* bytes of saved cache data handed to the driver this session: at the start, unparks (atomic) */
+    /* OVERFLOW (see "the overflow" below): a full file with no complete list keeps what it compiled past its limit apart */
+    int ov_on;             /* this device routes the noted misses to the overflow (cleared under the write lock of `use`) */
+    int ov_state;          /* 0: its data not handed to the driver yet, 1: ovc made (from <file>.over.vkpc or empty), -1: could not (off) */
+    int ov_full;           /* the overflow is over its cap: nothing new routed to it (atomic) */
+    int ov_dirty;          /* ovc holds pipelines its file lacks (atomic) */
+    int ov_miss_dirty;     /* misses noted, or wanted ones built, since the miss list was written (atomic) */
+    int ov_drop;           /* a new generation took the overflow in: its files go at that generation's first save */
+    char ov_path[520];     /* <file>.over.vkpc (its list: <file>.over.keys) */
+    char ov_miss[520];     /* <file>.over.miss */
+    VkPipelineCache ovc;
+    pc_ident ov_file;      /* the overflow file as ovc last read or wrote it */
+    pc_keyset ovkeys;      /* pipelines ovc holds (complete); under klock */
+    pc_keyset ovwant;      /* misses noted by earlier sessions, not in it yet: made with ovc when created; under klock */
+    pc_keyset ovpend;      /* first builds over the slow mark into `cache` since the last save; under klock */
+    pc_keyset ovmiss;      /* misses noted this session (a save refused for size, and `cache` grew): for the next start; under klock */
+    size_t ov_last;        /* `cache`'s size at the last save's look (0: since its file was loaded = saved_size) */
+    uint64_t ov_cap;       /* the overflow's own limit (bytes) */
+    uint64_t ov_imi;       /* VKBRIDGE_TEST_PCACHE_GROW: pipelines in ovc (atomic) */
+    uint64_t ov_found, ov_built, ov_noted; /* this session: creates found in it / built into it, misses noted (under klock) */
+    unsigned ov_saves;
+    size_t ov_size;        /* ovc at its last save (vkb_pcache_stats) */
+    pthread_mutex_t ov_mx;
     struct vkb_pcache *next;
 } vkb_pcache;
 
@@ -336,6 +380,19 @@ static void pc_imi_held_load(void)
     if (on) VKB_WARN("VKBRIDGE_TEST_PCACHE_HELD: %zu keys imitated as held by the driver in a file with no complete list (host tests)", imi_held.n);
     __atomic_store_n(&imi_held_on, on, __ATOMIC_RELEASE);
 }
+/* VKBRIDGE_TEST_PCACHE_SLOW_UNHELD=1 (host tests, with _GROW and _HELD): a build's time is imitated too, as on Mali: a pipeline the
+ * imitated driver holds (HELD) takes no time (found), any other one takes longer than VKBRIDGE_PCACHE_SLOW_MS (compiled). lavapipe
+ * builds every test pipeline in about the same time, so build times alone cannot tell a find from a compile there. */
+static int imi_slow_unheld(void)
+{
+    static int v = -1;
+    if (__atomic_load_n(&v, __ATOMIC_RELAXED) < 0) {
+        const char *e = getenv("VKBRIDGE_TEST_PCACHE_SLOW_UNHELD");
+        __atomic_store_n(&v, e && !strcmp(e, "1"), __ATOMIC_RELAXED);
+    }
+    return __atomic_load_n(&v, __ATOMIC_RELAXED) && __atomic_load_n(&imi_grow_on, __ATOMIC_RELAXED) > 0 &&
+           __atomic_load_n(&imi_held_on, __ATOMIC_RELAXED) > 0;
+}
 
 const char *vkb_pcache_dir(void) { return pc_dir; }
 
@@ -363,6 +420,7 @@ typedef struct env_stamp {
     struct timespec mtime, ctime;
 } env_stamp;
 static env_stamp env_read;
+static int env_loaded; /* env_lock: env_tab/env_read are from a read of the file (ENVKEEP) */
 
 static env_stamp env_stamp_of(const struct stat *st)
 {
@@ -394,6 +452,22 @@ void vkb_srv_env_reload(void)
     FILE *f = fopen(path, "r");
     struct stat st;
     env_stamp stamp = env_stamp_of(f && fstat(fileno(f), &st) == 0 ? &st : NULL);
+    /* ENVKEEP: the file unchanged since it was last read (identity, size, times): its table is kept, not read and allocated
+     * again (each device's vkCreateDevice comes here; a new table was ~1-4 KB the server kept for its life, as old tables
+     * are never freed). Its overrides are said again as before. A published table is never changed, so it is read unlocked. */
+    pthread_mutex_lock(&env_lock);
+    int keep = env_loaded && stamp.there && env_stamp_same(&stamp, &env_read);
+    const env_kv *kt = env_tab;
+    unsigned kn = env_n;
+    pthread_mutex_unlock(&env_lock);
+    if (keep) {
+        fclose(f);
+        for (unsigned i = 0; i < kn; i++) VKB_INFO("override from %s: %s=%s", path, kt[i].key, kt[i].val);
+        if (kn) VKB_INFO("%u override(s) from %s in effect (the file unchanged: its table kept)", kn, path);
+        vkb_lbcache_apply();
+        vkb_srv_running_seq_refresh();
+        return;
+    }
     env_kv *tab = NULL;
     unsigned n = 0, cap = 0;
     char line[512];
@@ -427,6 +501,7 @@ void vkb_srv_env_reload(void)
     env_tab = tab; /* the previous table is left allocated (see above) */
     env_n = n;
     env_read = stamp;
+    env_loaded = 1;
     pthread_mutex_unlock(&env_lock);
     vkb_lbcache_apply(); /* VKBRIDGE_LARGEBLOCK_CACHE may come from this file (droiddeck-env passthrough) */
     vkb_srv_running_seq_refresh(); /* VKBRIDGE_RUNNING_SEQ, the same */
@@ -670,6 +745,11 @@ static uint64_t total_limit(void)
  * eight times the base, so game caches stay while storage is plentiful; under PC_LOW_FREE_MB free, the base alone (as before).
  * VKBRIDGE_TEST_FREE_MB stands in for the free storage (host tests). */
 #define PC_LOW_FREE_MB 2048u
+/* A game's file started in the last PC_RECENT_DAYS is not removed by the trim while storage is not low: the limit is soft for them.
+ * The Ultra 12-04: the folder sat at its ~1.6 GB limit with 8 GB free, three games of 340-410 MB took 69 % of it, and every game last
+ * started before 11-30 had been removed - DMC5 (last started 11-25) began at '0 KB loaded' and compiled its 700 pipelines again.
+ * Under PC_LOW_FREE_MB free storage the old rule stays (oldest first, games last). */
+#define PC_RECENT_DAYS 14
 static uint64_t storage_limit(uint64_t base, uint64_t *free_mb, int *low)
 {
     const char *v = vkb_srv_env("VKBRIDGE_TEST_FREE_MB");
@@ -847,13 +927,17 @@ static void trim(const char *keep, int now)
     closedir(d);
     if (limit && total > limit) {
         qsort(e, n, sizeof(*e), entry_older);
-        uint64_t freed = 0;
-        unsigned gone = 0;
+        uint64_t freed = 0, kept_mb = 0;
+        unsigned gone = 0, kept = 0;
         for (size_t i = 0; i < n && total - freed > limit; i++) {
+            if (!low && e[i].cls == 2 && wall - e[i].mtime.tv_sec < (time_t)PC_RECENT_DAYS * 86400) {
+                kept++, kept_mb += e[i].size >> 20; /* a game started recently: kept past the limit while storage is not low */
+                continue;
+            }
             char path[600];
             snprintf(path, sizeof(path), "%s/%s", pc_dir, e[i].name);
             int busy = keep && !strcmp(path, keep);
-            for (vkb_pcache *p = pc_list; p && !busy; p = p->next) busy = !strcmp(p->path, path);
+            for (vkb_pcache *p = pc_list; p && !busy; p = p->next) busy = !strcmp(p->path, path) || (p->ov_path[0] && !strcmp(p->ov_path, path));
             if (busy || unlink(path) != 0) continue;
             char kp[600];
             keys_path(path, kp, sizeof(kp));
@@ -863,15 +947,19 @@ static void trim(const char *keep, int now)
             unlink(kp); /* its bind history (server_lazypipe.c) */
             snprintf(kp, sizeof(kp), "%.*s.good", (int)(pl > 5 ? pl - 5 : pl), path);
             unlink(kp); /* its made-good set (server_lazypipe.c) */
+            snprintf(kp, sizeof(kp), "%.*s.code", (int)(pl > 5 ? pl - 5 : pl), path);
+            unlink(kp); /* its deferred creates' shader code (server_codefile.c) */
             freed += (uint64_t)e[i].size;
             gone++;
             VKB_INFO("pipeline cache %s (%lld KB) removed: the least recently used", path, (long long)(e[i].size >> 10));
         }
         VKB_INFO("pipeline caches: %llu MB in %zu files, over the %llu MB limit (VKBRIDGE_PCACHE_TOTAL_MB %llu MB%s, %llu MB free); "
-                 "%u removed, %llu MB freed (Steam's pre-caching leftovers first, then system programs, games last)",
+                 "%u removed, %llu MB freed (Steam's pre-caching leftovers first, then system programs, games last); "
+                 "%u game(s) started in the last %d days kept past the limit (%llu MB)%s",
                  (unsigned long long)(total >> 20), n, (unsigned long long)(limit >> 20), (unsigned long long)(base >> 20),
                  low ? ": storage is low" : " + a tenth of the free storage", (unsigned long long)free_mb, gone,
-                 (unsigned long long)(freed >> 20));
+                 (unsigned long long)(freed >> 20), kept, PC_RECENT_DAYS, (unsigned long long)kept_mb,
+                 low ? "" : " (storage is not low)");
     }
     free(e);
 }
@@ -1264,8 +1352,12 @@ static const char *counts_str(vkb_pcache *p, char *out, size_t cap)
     char warm[64] = "";
     if (p->n_warm) snprintf(warm, sizeof(warm), " (+%llu made ahead by the recipe)", (unsigned long long)p->n_warm);
     if (p->listed || p->gens)
-        snprintf(out, cap, "this session: %llu listed at the start, %llu of them found, %llu new%s", (unsigned long long)p->at_load,
-                 (unsigned long long)p->n_hit, (unsigned long long)p->n_new, warm);
+    {
+        char hs[96] = ""; /* only when some: the line as before otherwise */
+        if (p->n_hit_slow) snprintf(hs, sizeof(hs), ", %llu found ones built slowly (the driver compiled them)", (unsigned long long)p->n_hit_slow);
+        snprintf(out, cap, "this session: %llu listed at the start, %llu of them found, %llu new%s%s", (unsigned long long)p->at_load,
+                 (unsigned long long)p->n_hit, (unsigned long long)p->n_new, hs, warm);
+    }
     else
         snprintf(out, cap, "this session: %llu built, %llu of them in under %.0f ms (no list of the file's pipelines)",
                  (unsigned long long)(p->n_slow + p->n_fast), (unsigned long long)p->n_fast, slow_ms());
@@ -1541,6 +1633,40 @@ static void warn_over(vkb_pcache *p, const char *path, off_t size)
 
 static int frozen(const vkb_pcache *p);
 
+/* The size of an empty cache's data (a header) on this device; (size_t)-1 when it cannot be read */
+static size_t empty_header(vkb_srv_table *t)
+{
+    VkPipelineCacheCreateInfo ci = {VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO, NULL, 0, 0, NULL};
+    VkPipelineCache c = VK_NULL_HANDLE;
+    size_t n = (size_t)-1;
+    if (t->real.vkCreatePipelineCache(t->device, &ci, NULL, &c) != VK_SUCCESS) return n;
+    if (t->real.vkGetPipelineCacheData(t->device, c, &n, NULL) != VK_SUCCESS) n = (size_t)-1;
+    t->real.vkDestroyPipelineCache(t->device, c, NULL);
+    return n;
+}
+
+/* VKBRIDGE_TEST_PCACHE_OLDLIST=1 (host tests): app-cache merges leave the list complete, as builds before this fix saved it */
+static int oldlist_imitated(void)
+{
+#ifdef __ANDROID__
+    return 0; /* host tests only */
+#endif
+    static int on = -1;
+    if (__atomic_load_n(&on, __ATOMIC_RELAXED) < 0) {
+        const char *e = vkb_srv_env("VKBRIDGE_TEST_PCACHE_OLDLIST");
+        __atomic_store_n(&on, e && !strcmp(e, "1"), __ATOMIC_RELAXED);
+    }
+    return __atomic_load_n(&on, __ATOMIC_RELAXED);
+}
+
+/* Before an app's own cache (not made empty) is merged into ours: 1 when it holds pipelines (more than an empty cache's
+ * header). Those have no keys here: once merged, the list no longer names all of ours (see "a list naming none"). */
+static int app_unkeyed(vkb_pcache *p, VkPipelineCache c)
+{
+    size_t n = 0;
+    return !oldlist_imitated() && p->t->real.vkGetPipelineCacheData(p->t->device, c, &n, NULL) == VK_SUCCESS && n > p->empty_size;
+}
+
 /* Merges the app's caches into ours: all of them (the device is going) or those compiled into
  * since the last time, but never the externally synchronized ones (see the top). */
 static int merge_apps(vkb_pcache *p, int all)
@@ -1556,8 +1682,12 @@ static int merge_apps(vkb_pcache *p, int all)
     for (pc_app *a = p->apps; a; a = a->next) {
         if (a->extsync || (!all && !a->used)) continue;
         a->used = 0;
+        int unkeyed = !a->route && app_unkeyed(p, a->cache);
         pthread_rwlock_wrlock(&p->use);
-        if (t->real.vkMergePipelineCaches(t->device, p->cache, 1, &a->cache) == VK_SUCCESS) n++;
+        if (t->real.vkMergePipelineCaches(t->device, p->cache, 1, &a->cache) == VK_SUCCESS) {
+            n++;
+            if (unkeyed) __atomic_store_n(&p->apps_in, 1, __ATOMIC_RELAXED);
+        }
         pthread_rwlock_unlock(&p->use);
     }
     pthread_mutex_unlock(&p->alock);
@@ -1601,7 +1731,75 @@ static int warm_files(const char *base, char (*out)[512], int cap, const char *s
     return n;
 }
 
+/* The list of what the warm files waiting for a game's start hold (server_recipe_layer.c, '<base>.<fp>.rcpdone') counts only while
+ * exactly these files are there: a hash of their names, sizes and times, whatever the order (0: none). base: vkb_pcache_warm_base's. */
+static uint64_t warm_file_hash(const char *path, off_t size, struct timespec mt)
+{
+    uint64_t h = 0xcbf29ce484222325ull, v[3] = {(uint64_t)size, (uint64_t)mt.tv_sec, (uint64_t)mt.tv_nsec};
+    for (const char *c = path; *c; c++) h = (h ^ (uint8_t)*c) * 0x100000001b3ull;
+    for (int k = 0; k < 3; k++) h = (h ^ v[k]) * 0x9e3779b97f4a7c15ull, h ^= h >> 29;
+    return h;
+}
+
+uint64_t vkb_pcache_warm_files_hash(const char *base)
+{
+    char (*wl)[512] = malloc(PC_WARM_FILES * sizeof(*wl));
+    int n = wl ? warm_files(base, wl, PC_WARM_FILES, NULL, NULL) : 0;
+    uint64_t sum = 0;
+    if (n > PC_WARM_FILES) n = 0; /* more than the game takes in at once: no list */
+    for (int i = 0; i < n; i++) {
+        struct stat st;
+        if (stat(wl[i], &st) != 0) {
+            n = 0;
+            break;
+        }
+        sum += warm_file_hash(wl[i], st.st_size, st.st_mtim);
+    }
+    free(wl);
+    return n > 0 ? (sum ? sum : 1) : 0;
+}
+
+/* a warm replay's device (no game): the start of its files' names, else NULL */
+const char *vkb_pcache_warm_base(vkb_srv_table *t)
+{
+    vkb_pcache *p = t ? t->pcache : NULL;
+    return p && p->warm_role && p->warm_game ? p->warm_base : NULL;
+}
+
+/* the game's own saved cache beside a warm replay's files (base: vkb_pcache_warm_base's, '<...><game key>.warm'): its path, 0 when there is none */
+int vkb_pcache_warm_game_file(const char *base, char *out, size_t cap)
+{
+    size_t n = strlen(base);
+    struct stat st;
+    if (n < 6 || strcmp(base + n - 5, ".warm")) return 0;
+    snprintf(out, cap, "%.*s.vkpc", (int)(n - 5), base);
+    return stat(out, &st) == 0 && st.st_size > 0;
+}
+
+/* a game's device: the hash (as vkb_pcache_warm_files_hash) of the server's own warm files it took in at its start, their base; 0: none */
+uint64_t vkb_pcache_took_warm(vkb_srv_table *t, char *base, size_t cap)
+{
+    vkb_pcache *p = t ? t->pcache : NULL;
+    size_t n = p && !p->warm_role ? strlen(p->path) : 0;
+    if (n < 6 || !p->took_hash) return 0;
+    snprintf(base, cap, "%.*s.warm", (int)(n - 5), p->path);
+    return p->took_hash;
+}
+
+/* 1: the last warm replay's device that ended has everything it made in its file */
+static int warm_all_saved;
+int vkb_pcache_warm_all_saved(void) { return __atomic_load_n(&warm_all_saved, __ATOMIC_ACQUIRE); }
+
+/* a warm file of key there, or the warm replay of key running (the line says why it is left) */
+static int warm_files_any(const char *base, const char *key)
+{
+    char wbase[512];
+    snprintf(wbase, sizeof(wbase), "%s%s.warm", base, key);
+    return warm_files(wbase, NULL, 0, NULL, NULL) > 0 || vkb_warm_running_key(key);
+}
+
 /* The pre-caching files this cache took in are in its file now. */
+
 static void consume_warm(vkb_pcache *p)
 {
     for (int i = 0; i < p->nwarm; i++) {
@@ -1671,6 +1869,19 @@ static void gen_start(vkb_pcache *p, uint64_t to_gen, const char *why, size_t wa
     p->cache = from_rc ? p->rc : nmain;
     VkPipelineCache old_rc = from_rc ? VK_NULL_HANDLE : p->rc;
     p->rc = nrc;
+    /* the overflow (see "the overflow"): what it holds goes into the new generation, whose first save removes its files */
+    VkPipelineCache old_ovc = VK_NULL_HANDLE;
+    int ov_in = 0;
+    uint64_t ov_n = 0;
+    if (p->ov_on) {
+        ov_in = p->ovc && __atomic_load_n(&p->ov_state, __ATOMIC_ACQUIRE) == 1 &&
+                t->real.vkMergePipelineCaches(t->device, p->cache, 1, &p->ovc) == VK_SUCCESS;
+        old_ovc = p->ovc;
+        p->ovc = VK_NULL_HANDLE;
+        __atomic_store_n(&p->ov_state, -1, __ATOMIC_RELEASE);
+        p->ov_on = 0;
+        p->ov_drop = 1;
+    }
     pthread_mutex_lock(&p->klock);
     uint64_t kept = from_rc ? p->fresh.n : 0, dropped = p->keys.n;
     ks_free(&p->sidekeys);
@@ -1686,15 +1897,21 @@ static void gen_start(vkb_pcache *p, uint64_t to_gen, const char *why, size_t wa
         ks_free(&p->fresh);
     }
     memset(&p->fresh, 0, sizeof(p->fresh));
+    if (ov_in) {
+        ov_n = p->ovkeys.n;
+        ks_take(&p->keys, &p->ovkeys);
+        kept += ov_n;
+    }
     p->n_dropped += dropped;
     p->listed = 1;
     p->route = 1;
     p->gen = to_gen;
     p->gens++;
     pthread_mutex_unlock(&p->klock);
-    p->imi_grow = from_rc ? p->imi_rc : 0;
+    p->imi_grow = (from_rc ? p->imi_rc : 0) + (ov_in ? __atomic_load_n(&p->ov_imi, __ATOMIC_RELAXED) : 0);
     p->imi_rc = 0;
     p->saved_size = 0;
+    p->ov_last = 0;
     p->covers = 1;    /* the file is replaced, not merged with (unless another process saved it since) */
     p->not_loaded = 0;
     __atomic_store_n(&p->full, 0, __ATOMIC_RELAXED);
@@ -1702,6 +1919,10 @@ static void gen_start(vkb_pcache *p, uint64_t to_gen, const char *why, size_t wa
     pthread_rwlock_unlock(&p->use);
     if (old_side) t->real.vkDestroyPipelineCache(t->device, old_side, NULL);
     if (old_rc) t->real.vkDestroyPipelineCache(t->device, old_rc, NULL);
+    if (old_ovc) t->real.vkDestroyPipelineCache(t->device, old_ovc, NULL);
+    if (p->ov_drop)
+        VKB_INFO("device %u: pipeline cache overflow %s: %s the new generation (%llu pipelines); its files go at that generation's first save",
+                 t->id, p->ov_path, ov_in ? "taken into" : "not loaded this session, not taken into", (unsigned long long)ov_n);
     char lim[32], cs[200], ws[48] = "";
     if (was) snprintf(ws, sizeof(ws), " (it would have been %zu KB)", was >> 10);
     VKB_INFO("device %u: pipeline cache %s: a new generation (%llu): %s%s; the file is replaced at the next save by %s (%llu, within "
@@ -1779,6 +2000,8 @@ static void fold(vkb_pcache *p)
         p->imi_rc = 0;
         pthread_rwlock_unlock(&p->use);
         t->real.vkDestroyPipelineCache(t->device, old, NULL);
+        /* what it holds now: before, the size from before the let-go stayed in the stats line until the next save */
+        p->aux_size = (p->side ? cache_size(p, p->side, 0) : 0);
         VKB_INFO("device %u: this session's new pipelines past the limit (%zu KB, never saved) let go", t->id, rcs >> 10);
     }
 }
@@ -1821,6 +2044,248 @@ static void relist_write(vkb_pcache *p, const char *why)
                  (unsigned long long)((uint64_t)p->file.size >> 10), why);
 }
 
+/* ------------------------------------------------------------------ the overflow
+ * A program's file with no complete list (Steam's pre-caching taken in, or an older build's) that is full keeps what it has, so
+ * everything compiled past its limit is compiled again at every start: a player log (Mali-G925 r49p1, an 11 GB phone, Overwatch 2)
+ * loaded a 360 MB file beside a 352 MB limit, mostly pipelines of an earlier Steam pre-caching and of older game builds; the session
+ * built 1785 pipelines, 1259 found (under 20 ms) and 526 compiled, none saved, and the next launch did the same. A new generation
+ * would drop what the file finds (finds outnumber compiles there, and other maps' pipelines are in it), and a bigger limit spends
+ * memory on dead weight. So what it misses is kept apart, in a small cache of its own:
+ *   - a first build of a key into the program's cache that takes VKBRIDGE_PCACHE_SLOW_MS or more is held as pending; a save takes the
+ *     pending keys, then reads the cache's size: when that save is refused for size and the cache grew since the last look (a driver's
+ *     cache grows only by what it compiles, a find adds nothing), they are noted as misses in <file>.over.miss; otherwise they are
+ *     dropped (saved with the file, or slow finds);
+ *   - at the next start a create whose key is noted, or listed in the overflow (<file>.over.vkpc, its complete list <file>.over.keys),
+ *     is made with the overflow's cache: a noted one is compiled there - it would be compiled anyway, the full file still lacks it -
+ *     and saved with the overflow, so from the start after that it is found. Nothing more is compiled than before, and nothing of
+ *     the file is dropped;
+ *   - the overflow's data goes to the driver at the first create made with it (a device that makes none, as explorer.exe, never
+ *     loads it), with twice its size free (else nothing goes to it this session: as before);
+ *   - its own limit (VKBRIDGE_PCACHE_OVERFLOW_MB): the plain limit / 8 within 4-32 MB; past it nothing new goes to it;
+ *   - a new generation of the program's file takes the overflow in (merged into the new cache, its keys listed there), and its
+ *     files go at that generation's first save.
+ * Only a program's own file with no complete list, loaded: a listed file never routes, reads or writes any of it, and a file that
+ * is never refused a save for size notes nothing. VKBRIDGE_PCACHE_OVERFLOW=0: off (as before). */
+#define PC_OV_MIN_MB 4u
+#define PC_OV_MAX_MB 32u
+#define PC_OV_DIV 8u
+#define PC_OV_MISS_MAX 16384u
+#define PC_OV_MISS_MAGIC "VKBMISS1"
+
+static int ov_enabled(void)
+{
+    const char *v = vkb_srv_env("VKBRIDGE_PCACHE_OVERFLOW");
+    return !(v && !strcmp(v, "0"));
+}
+
+static uint64_t ov_limit(void)
+{
+    const char *v = vkb_srv_env("VKBRIDGE_PCACHE_OVERFLOW_MB");
+    double set = v && *v ? strtod(v, NULL) : 0; /* fractions too (the host tests' caches are KB) */
+    if (set > 0) {
+        if (set > PC_MAX_MB_SET_MAX) set = PC_MAX_MB_SET_MAX;
+        return set * 1048576.0 < 1024 ? 1024 : (uint64_t)(set * 1048576.0);
+    }
+    uint64_t b = file_limit() / PC_OV_DIV;
+    if (b < ((uint64_t)PC_OV_MIN_MB << 20)) b = (uint64_t)PC_OV_MIN_MB << 20;
+    if (b > ((uint64_t)PC_OV_MAX_MB << 20)) b = (uint64_t)PC_OV_MAX_MB << 20;
+    return b;
+}
+
+typedef struct pc_misshdr {
+    char magic[8];
+    uint64_t n;
+} pc_misshdr;
+
+/* <file>.over.miss: its keys added into `into` (none, or cut short: nothing) */
+static void ov_miss_read(const char *path, pc_keyset *into)
+{
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return;
+    pc_misshdr h;
+    struct stat st;
+    if (pread(fd, &h, sizeof(h), 0) == (ssize_t)sizeof(h) && !memcmp(h.magic, PC_OV_MISS_MAGIC, 8) && h.n <= PC_OV_MISS_MAX &&
+        fstat(fd, &st) == 0 && (uint64_t)st.st_size == sizeof(h) + h.n * sizeof(uint64_t)) {
+        uint64_t buf[512];
+        for (uint64_t done = 0; done < h.n;) {
+            size_t want = h.n - done < 512 ? (size_t)(h.n - done) : 512;
+            if (pread(fd, buf, want * sizeof(uint64_t), (off_t)(sizeof(h) + done * sizeof(uint64_t))) != (ssize_t)(want * sizeof(uint64_t))) break;
+            for (size_t i = 0; i < want; i++) ks_add(into, buf[i]);
+            done += want;
+        }
+    }
+    close(fd);
+}
+
+/* The miss list written again (save_lock held): what it held (another process's too), the ones wanted at this start and the ones
+ * noted this session, less those the overflow holds now; none left: removed. */
+static void ov_miss_write(vkb_pcache *p)
+{
+    pc_keyset all = {0};
+    ov_miss_read(p->ov_miss, &all);
+    pthread_mutex_lock(&p->klock);
+    ks_take(&all, &p->ovwant);
+    ks_take(&all, &p->ovmiss);
+    uint64_t *buf = all.n ? malloc(all.n * sizeof(uint64_t)) : NULL;
+    size_t n = 0;
+    for (size_t i = 0; buf && i < all.cap && n < PC_OV_MISS_MAX; i++)
+        if (all.k[i] && !ks_has(&p->ovkeys, all.k[i])) buf[n++] = all.k[i];
+    pthread_mutex_unlock(&p->klock);
+    ks_free(&all);
+    if (!n) {
+        if (unlink(p->ov_miss) == 0) VKB_INFO("device %u: pipeline cache overflow: no misses left to build (%s removed)", p->t->id, p->ov_miss);
+        free(buf);
+        return;
+    }
+    char tmp[600];
+    snprintf(tmp, sizeof(tmp), "%s.%d.%u.tmp", p->ov_miss, (int)getpid(), __atomic_add_fetch(&tmp_seq, 1, __ATOMIC_RELAXED));
+    pc_misshdr h;
+    memcpy(h.magic, PC_OV_MISS_MAGIC, 8);
+    h.n = n;
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    int e = fd < 0;
+    if (!e && (write(fd, &h, sizeof(h)) != (ssize_t)sizeof(h) || write(fd, buf, n * sizeof(uint64_t)) != (ssize_t)(n * sizeof(uint64_t)))) e = 1;
+    if (fd >= 0 && close(fd) != 0) e = 1;
+    if (e || rename(tmp, p->ov_miss) != 0) {
+        unlink(tmp);
+        __atomic_store_n(&p->ov_miss_dirty, 1, __ATOMIC_RELAXED); /* tried again at the next save */
+    }
+    free(buf);
+}
+
+/* The overflow's data handed to the driver, at the first create made with it (pc_make, `use` read-locked; nothing here needs it):
+ * from its file, with twice its size free (else nothing more goes to it this session: as before), or an empty cache when there is
+ * no file (one that is not this GPU's or is over its limit: its pipelines are misses again, compiled into the empty one). */
+static void ov_load(vkb_pcache *p)
+{
+    vkb_srv_table *t = p->t;
+    pthread_mutex_lock(&p->ov_mx);
+    if (__atomic_load_n(&p->ov_state, __ATOMIC_ACQUIRE)) {
+        pthread_mutex_unlock(&p->ov_mx);
+        return;
+    }
+    uint64_t t0 = vkb_hitch_now();
+    pc_ident id;
+    pc_map m = map_file(p->ov_path, p->ov_cap, &id);
+    uint64_t avail = vkb_memavail_kb();
+    VkPipelineCache c = VK_NULL_HANDLE;
+    size_t from = 0;
+    const char *why = NULL;
+    if (m.data && avail && avail < ((uint64_t)m.size * 2 >> 10)) why = "the memory free is under twice its size";
+    else if (m.data && (c = cache_from(t, m.data, m.size))) from = m.size;
+    if (!why && !c) {
+        if (m.data || m.over) {
+            pthread_mutex_lock(&p->klock);
+            ks_take(&p->ovwant, &p->ovkeys);
+            ks_free(&p->ovkeys);
+            pthread_mutex_unlock(&p->klock);
+            __atomic_store_n(&p->ov_imi, 0, __ATOMIC_RELAXED);
+        }
+        VkPipelineCacheCreateInfo ci = {VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO, NULL, 0, 0, NULL};
+        if (t->real.vkCreatePipelineCache(t->device, &ci, NULL, &c) != VK_SUCCESS) {
+            c = VK_NULL_HANDLE;
+            why = "no cache could be made";
+        }
+    }
+    unmap_file(&m);
+    if (c) {
+        if (from) p->ov_file = id;
+        else memset(&p->ov_file, 0, sizeof(p->ov_file));
+        p->ovc = c;
+    }
+    __atomic_store_n(&p->ov_state, c ? 1 : -1, __ATOMIC_RELEASE);
+    uint64_t t1 = vkb_hitch_now();
+    if (c)
+        VKB_INFO("device %u: pipeline cache overflow %s handed to the driver at its first pipeline: %zu KB in %.1f ms", t->id, p->ov_path, from >> 10,
+                 (t1 - t0) / 1e6);
+    else
+        VKB_WARN("device %u: pipeline cache overflow %s not used this session (%s): its pipelines go with the program's cache, as before", t->id,
+                 p->ov_path, why);
+    vkb_hitch_note(t->proc, VKB_HITCH_PCACHE, t0, t1, 1, from);
+    pthread_mutex_unlock(&p->ov_mx);
+}
+
+/* The overflow saved (save_lock held): the miss list when it changed, and the data when its cache grew, within its own limit, merged
+ * with what another process of the program saved there since. */
+static void ov_save(vkb_pcache *p, const char *when)
+{
+    vkb_srv_table *t = p->t;
+    if (p->warm_role || frozen(p) || p->ov_drop || vkb_lost_is(t)) return;
+    if (__atomic_exchange_n(&p->ov_miss_dirty, 0, __ATOMIC_RELAXED)) ov_miss_write(p);
+    if (__atomic_load_n(&p->ov_state, __ATOMIC_ACQUIRE) != 1 || !__atomic_exchange_n(&p->ov_dirty, 0, __ATOMIC_RELAXED)) return;
+    uint64_t t0 = vkb_hitch_now();
+    size_t own = cache_size(p, p->ovc, __atomic_load_n(&p->ov_imi, __ATOMIC_RELAXED));
+    char lim[32];
+    if (!own) {
+        __atomic_store_n(&p->ov_dirty, 1, __ATOMIC_RELAXED);
+        return;
+    }
+    if (own > p->ov_cap) {
+        if (!__atomic_exchange_n(&p->ov_full, 1, __ATOMIC_RELAXED))
+            VKB_WARN("device %u: pipeline cache overflow %s would be %zu KB, over its %s limit (VKBRIDGE_PCACHE_OVERFLOW_MB): the file keeps "
+                     "what it has, nothing new goes into it", t->id, p->ov_path, own >> 10, limit_str(lim, p->ov_cap));
+        return;
+    }
+    pc_ident now;
+    int exists = ident_stat(p->ov_path, &now);
+    int changed = exists && (!p->ov_file.valid || !ident_eq(&now, &p->ov_file));
+    pc_keyset fk = {0};
+    pc_keyhdr fh;
+    int fk_ok = 0;
+    VkPipelineCache tmp = VK_NULL_HANDLE;
+    if (changed) {
+        /* another process saved it: ours goes on top of it (its list says what it holds) */
+        uint64_t avail = vkb_memavail_kb(), need = (((uint64_t)own + (uint64_t)now.size) * 3) >> 10;
+        if (avail && avail < need) {
+            __atomic_store_n(&p->ov_dirty, 1, __ATOMIC_RELAXED); /* the next save tries again */
+            return;
+        }
+        pc_map f = map_file(p->ov_path, p->ov_cap, NULL);
+        fk_ok = keys_read(p->ov_path, &now, &fh, &fk) && !(fh.flags & PC_KEYS_PARTIAL);
+        tmp = fk_ok ? cache_from(t, f.data, f.size) : VK_NULL_HANDLE;
+        unmap_file(&f);
+        if (tmp && t->real.vkMergePipelineCaches(t->device, tmp, 1, &p->ovc) != VK_SUCCESS) {
+            t->real.vkDestroyPipelineCache(t->device, tmp, NULL);
+            tmp = VK_NULL_HANDLE;
+        }
+    }
+    int merged = tmp != VK_NULL_HANDLE;
+    size_t size = 0;
+    int rc = save_to(&t->real, t->device, merged ? tmp : p->ovc, p->ov_path, p->ov_cap, &size);
+    int e = errno;
+    if (tmp) t->real.vkDestroyPipelineCache(t->device, tmp, NULL);
+    if (rc == 0) {
+        ident_stat(p->ov_path, &p->ov_file);
+        pthread_mutex_lock(&p->klock);
+        keys_write(p->ov_path, &p->ov_file, 0, 0, &p->ovkeys, merged ? &fk : NULL, NULL);
+        size_t nk = p->ovkeys.n;
+        pthread_mutex_unlock(&p->klock);
+        __atomic_store_n(&p->ov_size, size, __ATOMIC_RELAXED);
+        if (++p->ov_saves <= 3 || !(p->ov_saves % 10))
+            VKB_INFO("device %u: pipeline cache overflow saved (%zu KB%s, %zu pipelines of this device) in %.1f ms, %s; limit %s", t->id, size >> 10,
+                     merged ? ", with what another process saved" : "", nk, (vkb_hitch_now() - t0) / 1e6, when, limit_str(lim, p->ov_cap));
+    } else if (rc == 1) {
+        if (!__atomic_exchange_n(&p->ov_full, 1, __ATOMIC_RELAXED))
+            VKB_WARN("device %u: pipeline cache overflow %s would be %zu KB%s, over its %s limit (VKBRIDGE_PCACHE_OVERFLOW_MB): the file keeps "
+                     "what it has, nothing new goes into it", t->id, p->ov_path, size >> 10, merged ? " with what another process saved" : "",
+                     limit_str(lim, p->ov_cap));
+    } else {
+        if (e != EAGAIN && vkb_cache_write_failed("a pipeline cache", e) && e != p->save_err)
+            VKB_WARN("device %u: pipeline cache overflow not saved to %s: %s (tried again quietly)", t->id, p->ov_path, strerror(e));
+        __atomic_store_n(&p->ov_dirty, 1, __ATOMIC_RELAXED);
+    }
+    ks_free(&fk);
+}
+
+/* The overflow's files removed (a new generation took it in, or the program's file is gone): what they held is in the new file. */
+static int ov_remove(vkb_pcache *p)
+{
+    char kp[600];
+    keys_path(p->ov_path, kp, sizeof(kp));
+    int n = (unlink(p->ov_path) == 0) + (unlink(kp) == 0) + (unlink(p->ov_miss) == 0);
+    return n;
+}
+
 static int lost_skip(vkb_pcache *p, const char *when)
 {
     if (frozen(p)) return 1; /* said by vkb_pcache_wedged / at the device's start */
@@ -1844,38 +2309,40 @@ static void save(vkb_pcache *p, const char *when, int all)
     vkb_hitch_note(p->t->proc, VKB_HITCH_PCACHE, t0, vkb_hitch_now(), 1, 0);
 }
 
-static void save_body(vkb_pcache *p, uint64_t t0, const char *when)
+/* The program's cache saved; 1 when the save was refused for size (over the limit), else 0. *seen: its size as read (0: not read). */
+static int save_main(vkb_pcache *p, uint64_t t0, const char *when, size_t *seen)
 {
     vkb_srv_table *t = p->t;
     /* parked: `cache` is an empty stand-in and the file holds all of it; never written over the file (every caller
      * makes it again first, this is the last guard) */
-    if (__atomic_load_n(&p->parked, __ATOMIC_ACQUIRE)) return;
+    if (__atomic_load_n(&p->parked, __ATOMIC_ACQUIRE)) return 0;
     __atomic_store_n(&p->dirty, 0, __ATOMIC_RELAXED); /* pipelines from now on make it dirty again */
     size_t own = 0;
-    if (t->real.vkGetPipelineCacheData(t->device, p->cache, &own, NULL) != VK_SUCCESS || !own) return;
+    if (t->real.vkGetPipelineCacheData(t->device, p->cache, &own, NULL) != VK_SUCCESS || !own) return 0;
     if (__atomic_load_n(&imi_grow_on, __ATOMIC_RELAXED) > 0) own += (size_t)__atomic_load_n(&p->imi_grow, __ATOMIC_RELAXED) * (size_t)imi_grow_on;
     __atomic_store_n(&p->mem_size, own, __ATOMIC_RELAXED);
+    *seen = own;
     if (own == p->saved_size) {
         /* Nothing new was compiled (merges of what it already had leave the size alone). */
         if (p->nwarm && p->file.valid) consume_warm(p);
         relist_write(p, "nothing grew: the driver found what was made");
-        return;
+        return 0;
     }
     if (own > p->max && !raise_limit(p, own)) {
         if (gen_wanted(p)) {
             gen_start(p, p->gen + 1, p->listed ? "it is over the limit, and this session built more new pipelines than it found"
                                                : "it is over the limit, and most of this session's builds were compiles (it has no list)", own);
-            return;
+            return 0;
         }
         __atomic_store_n(&p->full, 1, __ATOMIC_RELAXED); /* caches only grow, and the limit stays: for good */
         warn_full(p, own, 0);
         relist_write(p, "past the limit: the data is not saved");
-        return;
+        return 1;
     }
     pc_ident now;
     int exists = ident_stat(p->path, &now);
     int changed = exists && !ident_eq(&now, &p->file);
-    if (changed && gen_follow(p, &now)) return; /* the next save adds ours to the newer generation */
+    if (changed && gen_follow(p, &now)) return 0; /* the next save adds ours to the newer generation */
     pc_keyset fk = {0};
     pc_keyhdr fh;
     int fk_ok = 0;
@@ -1901,7 +2368,7 @@ static void save_body(vkb_pcache *p, uint64_t t0, const char *when)
             VKB_INFO("device %u: pipeline cache %s not saved: the file was not loaded (memory) and a merge does not fit now; it is kept as it is",
                      t->id, p->path);
         }
-        return;
+        return 0;
     }
     if (want_merge) {
         /* Another process saved (or this one wrote a merge): ours goes on top of the file. */
@@ -1942,7 +2409,7 @@ static void save_body(vkb_pcache *p, uint64_t t0, const char *when)
         ks_free(&fk);
         warn_full(p, size, merged);
         relist_write(p, "past the limit: the data is not saved");
-        return;
+        return 1;
     }
     if (rc == 0) {
         char cs[200];
@@ -1951,7 +2418,7 @@ static void save_body(vkb_pcache *p, uint64_t t0, const char *when)
         ident_stat(p->path, &p->file);
         /* its list: ours, with the file's where it was merged in (no list of that: a partial one) */
         pthread_mutex_lock(&p->klock);
-        uint32_t kflags = !p->listed || (merged && !fk_ok) ? PC_KEYS_PARTIAL : 0;
+        uint32_t kflags = !p->listed || __atomic_load_n(&p->apps_in, __ATOMIC_RELAXED) || (merged && !fk_ok) ? PC_KEYS_PARTIAL : 0;
         uint64_t kgen = merged && fk_ok && fh.gen > p->gen ? fh.gen : p->gen;
         /* + the partial list's keys still in the cache (the partial-list fix; only with lz_defer, and only while not listed: still partial),
          * so the creates it deferred stay named in the next session's list */
@@ -1963,6 +2430,11 @@ static void save_body(vkb_pcache *p, uint64_t t0, const char *when)
         p->save_err = 0;
         vkb_cache_write_ok();
         consume_warm(p);
+        if (p->ov_drop) {
+            /* the new generation holds what the overflow held (gen_start) */
+            p->ov_drop = 0;
+            if (ov_remove(p)) VKB_INFO("device %u: pipeline cache overflow %s removed: the new generation of %s holds what it held", t->id, p->ov_path, p->path);
+        }
     } else {
         /* Said once per cause, not at every try (every 10 s while the app compiles). EAGAIN: it
          * grew faster than it was written (compiles on other threads); the next save tries again. */
@@ -1972,6 +2444,44 @@ static void save_body(vkb_pcache *p, uint64_t t0, const char *when)
         __atomic_store_n(&p->dirty, 1, __ATOMIC_RELAXED);
     }
     ks_free(&fk);
+    return 0;
+}
+
+/* A save of the program's cache, and the overflow's misses decided by it (see "the overflow"): the keys first built slow since the
+ * last save are taken before the cache's size is read, so each of them was in it when it was read. */
+static void save_body(vkb_pcache *p, uint64_t t0, const char *when)
+{
+    pc_keyset pend = {0};
+    int ov = __atomic_load_n(&p->ov_on, __ATOMIC_RELAXED) && !p->route;
+    if (ov) {
+        pthread_mutex_lock(&p->klock);
+        pend = p->ovpend;
+        memset(&p->ovpend, 0, sizeof(p->ovpend));
+        pthread_mutex_unlock(&p->klock);
+    }
+    size_t own = 0;
+    int refused = save_main(p, t0, when, &own);
+    if (ov && own) {
+        size_t base = p->ov_last ? p->ov_last : p->saved_size;
+        uint64_t added = 0;
+        if (refused && own > base && pend.n) {
+            pthread_mutex_lock(&p->klock);
+            for (size_t i = 0; i < pend.cap; i++)
+                if (pend.k[i] && !ks_has(&p->ovkeys, pend.k[i]) && ks_add(&p->ovmiss, pend.k[i])) added++;
+            p->ov_noted += added;
+            uint64_t total = p->ov_noted;
+            pthread_mutex_unlock(&p->klock);
+            if (added) {
+                __atomic_store_n(&p->ov_miss_dirty, 1, __ATOMIC_RELAXED);
+                if (total == added)
+                    VKB_INFO("device %u: pipeline cache overflow: %llu pipelines compiled past the full %s noted (%zu KB grew, not saved); the next start "
+                             "builds them into %s, kept apart, and they are found from the start after that (VKBRIDGE_PCACHE_OVERFLOW=0: off)",
+                             p->t->id, (unsigned long long)added, p->path, (own - base) >> 10, p->ov_path);
+            }
+        }
+        p->ov_last = own;
+    }
+    ks_free(&pend);
 }
 
 /* How long the saver tries for the write lock at a swap (compiles hold the read lock while the
@@ -2212,6 +2722,7 @@ static void reload(vkb_pcache *p)
     p->nolist = "it went back to its file past the limit";
     ks_free(&p->keys);
     ks_free(&p->pkeys);
+    ks_free(&p->ckeys);
     pthread_mutex_unlock(&p->klock);
     pthread_rwlock_unlock(&p->use);
     t->real.vkDestroyPipelineCache(t->device, old, NULL);
@@ -2219,6 +2730,7 @@ static void reload(vkb_pcache *p)
     t->real.vkGetPipelineCacheData(t->device, nc, &now, NULL);
     __atomic_store_n(&p->mem_size, now, __ATOMIC_RELAXED);
     p->saved_size = now;
+    p->ov_last = 0;
     if (short_mem) {
         p->not_loaded = 1;
         p->covers = 0;
@@ -2248,7 +2760,14 @@ static void reload(vkb_pcache *p)
  * makes or destroys, a save of what the app's own caches made, the device's end) makes it again from the file first,
  * in the time a load takes (RE Village's 117 MB: ~54 ms on a G925), before the pipeline is made: no pipeline that
  * was found before is compiled. Only the program's cache is parked (not rc / side: a cache with new pipelines of this
- * session or a previous generation is never parked), never Steam's pre-caching, a frozen or session-only cache. */
+ * session or a previous generation is never parked), never Steam's pre-caching, a frozen or session-only cache.
+ * Making it again stops whoever asked for the pipeline: 79 times in our device logs, 134 ms at the median and 595 ms at most (Lies of
+ * P 235 ms, Elden Ring 296 ms frames named for it), 60 of 76 within a minute of the park: an open-world game makes a few pipelines
+ * every minute or so and paid for the same cache again and again. So each time it is made again the next park waits four times as
+ * long without a pipeline (30 s, 2, 8, 32 minutes). A game that really stops making them still gives the memory back. Only with 14 GB
+ * of RAM and more (16 GB devices): on smaller ones Android ends games for memory, and the cache's 145-215 MB count more than a
+ * hitch. VKBRIDGE_PCACHE_PARK_BACKOFF=0: always the first wait, 1: the longer ones on any device. */
+#define PARK_BACKOFF_RAM_MB 14336u
 static int park_s(void)
 {
     static int v = -1;
@@ -2258,6 +2777,24 @@ static int park_s(void)
         __atomic_store_n(&v, s >= 0 && s <= 3600 ? s : 30, __ATOMIC_RELAXED);
     }
     return __atomic_load_n(&v, __ATOMIC_RELAXED);
+}
+
+static int park_backoff(void)
+{
+    static int v = -1;
+    if (__atomic_load_n(&v, __ATOMIC_RELAXED) < 0) {
+        const char *e = vkb_srv_env_global("VKBRIDGE_PCACHE_PARK_BACKOFF");
+        __atomic_store_n(&v, e && *e ? strcmp(e, "0") != 0 : vkb_memtotal_mb() >= PARK_BACKOFF_RAM_MB, __ATOMIC_RELAXED);
+    }
+    return __atomic_load_n(&v, __ATOMIC_RELAXED);
+}
+
+/* Seconds without a pipeline before this cache is parked (0: never). */
+static int park_wait(vkb_pcache *p)
+{
+    int s = park_s();
+    unsigned n = park_backoff() ? __atomic_load_n(&p->remade, __ATOMIC_RELAXED) : 0;
+    return s << (2 * (n < 3 ? n : 3));
 }
 
 static size_t park_min(void)
@@ -2282,11 +2819,20 @@ static size_t park_min(void)
  * merged into it, a save of the app's caches, Steam's pre-caching taken in - through unpark, as after a park: the same
  * data, before that pipeline is made (nothing found is compiled), its memory check (twice the file free) made then. A
  * device that never makes a pipeline never takes the file. Only mapped files (16 MB and more, local storage): a smaller
- * one costs little. 0 (the default until a device A/B): handed at the start, as before. */
+ * one costs little. =0: handed at the start, as before. */
 /* 1: the switch, 2: unset on a phone under 14 GB of RAM (the default there: a player's 12 GB Poco, RE Village's probe devices
- * 47/49 each copied the 164 MB file into ~190 MB of server heap before the game's own device, a player log: 'device 47 gone
- * (destroyed): the server's heap -191 MB'); 0: off (=0, or 14 GB and more: 16 GB tablets keep the start hand-over). */
+ * 47/49 each copied the 164 MB file into ~190 MB of server heap before the game's own device, 'device 47 gone (destroyed): the
+ * server's heap -191 MB'); 0: off (=0, or 14 GB and more: handed at the start). Every RAM size for a day (12-10, s8h4x): a
+ * Mali-G925 tablet ABBA showed no RAM saved there (PSS the same, only address space), and the hand-over moved from the start, when the most
+ * memory is free, to the first pipeline, where its memory check can leave the session's cache empty (below) - so back to 14 GB. */
 #define LAZY_LOAD_RAM_MB 14336u
+
+/* 3: Wine's explorer.exe on every RAM size, the switch unset. It says hello under the game's key, so its Zink device (the
+ * desktop window: no pipeline all session, alive all session) shared the game's file and, handed at its start, kept the
+ * driver's copy of all of it in the server's heap for the whole session (a 16 GB tablet's RE4 start: the 486780 KB file
+ * read and handed for its device, the server's anon 129 -> 688 MB in 3 s before the game's own device; its device never
+ * went). Parked from the start like the lazy default: a pipeline it ever makes still gets the file first. */
+static int lazy_helper_prog(const char *comm) { return comm && !strcmp(comm, "explorer.exe"); }
 static int lazy_load_on(void)
 {
     /* read at each device's start (the device's process; the env file as it is then) */
@@ -2294,6 +2840,13 @@ static int lazy_load_on(void)
     if (e && *e) return strcmp(e, "0") ? 1 : 0;
     uint64_t ram = vkb_memtotal_mb();
     return ram && ram < LAZY_LOAD_RAM_MB ? 2 : 0;
+}
+
+/* <file>.atstart: a lazy hand-over of this program's file once found too little memory free at its first use (that session
+ * compiled without its cache); from then on the default hands the file at the start, when the most memory is free */
+static void atstart_path(const char *vkpc, char *out, size_t cap)
+{
+    snprintf(out, cap, "%s.atstart", vkpc);
 }
 
 /* Whether the app has a cache whose pipelines merge_apps takes in (Zink's EXTERNALLY_SYNCHRONIZED ones are never merged). */
@@ -2322,9 +2875,26 @@ static void unpark(vkb_pcache *p, const char *why)
     pc_ident id = {0};
     pc_map fm = map_file(p->path, p->max, &id);
     uint64_t avail = vkb_memavail_kb();
-    int short_mem = fm.data && avail && avail < ((uint64_t)fm.size * 2 >> 10);
+    { /* host tests: memory free at this check only, in KB (pcachelazy_test step 9: plenty at the start, short at the first use) */
+        const char *k = getenv("VKBRIDGE_TEST_UNPARK_MEMAVAIL_KB");
+        if (k && *k) avail = strtoull(k, NULL, 10);
+    }
+    /* LAZYLOAD's first hand-over: the driver copies ~1.15x the file (the 2x of a re-load after a park is for a second copy beside the
+     * old one, which a first hand-over does not have) */
+    int lazy_first = p->lazy_start && !p->parks;
+    uint64_t need_kb = lazy_first ? ((uint64_t)fm.size * 5 / 4) >> 10 : ((uint64_t)fm.size * 2) >> 10;
+    int short_mem = fm.data && avail && avail < need_kb;
     VkPipelineCache nc = fm.data && !short_mem ? cache_from(t, fm.data, fm.size) : VK_NULL_HANDLE;
     size_t from = nc ? fm.size : 0;
+    if (lazy_first && short_mem) { /* never twice: the next start of this program hands its file at the start */
+        char ap[600];
+        atstart_path(p->path, ap, sizeof(ap));
+        int fd = open(ap, O_WRONLY | O_CREAT | O_CLOEXEC, 0600);
+        if (fd >= 0) close(fd);
+        VKB_WARN("device %u: pipeline cache %s: its first-use hand-over found %llu MB free, under 1.25 times the file (%zu KB): this session "
+                 "compiles without it; the next start of this program hands it at the start (%s)",
+                 t->id, p->path, (unsigned long long)(avail >> 10), fm.size >> 10, fd >= 0 ? "<file>.atstart written" : "the marker could not be written");
+    }
     unmap_file(&fm);
     int same = nc && ident_same_content(&id, &p->file);
     pthread_rwlock_wrlock(&p->use);
@@ -2341,6 +2911,7 @@ static void unpark(vkb_pcache *p, const char *why)
         p->nolist = nc ? "it was made again from a file another process wrote while it was parked" : "it was parked and its file could not be loaded again";
         ks_free(&p->keys);
         ks_free(&p->pkeys);
+        ks_free(&p->ckeys);
         ks_free(&p->relist); /* RELIST: found in the file before; not known for this one */
         p->relist_told = 0;
         pthread_mutex_unlock(&p->klock);
@@ -2352,6 +2923,7 @@ static void unpark(vkb_pcache *p, const char *why)
     t->real.vkGetPipelineCacheData(t->device, p->cache, &now, NULL);
     __atomic_store_n(&p->mem_size, now, __ATOMIC_RELAXED);
     p->saved_size = now;
+    p->ov_last = 0;
     if (nc) {
         p->file = id;
         p->covers = 1;
@@ -2373,6 +2945,12 @@ static void unpark(vkb_pcache *p, const char *why)
         VKB_WARN("device %u: pipeline cache %s NOT made again from its file %s (%s): it stays empty and the file is kept as it is; %.1f ms", t->id,
                  p->path, why, short_mem ? "the memory free is under twice the file's size" : "the file could not be read", ms);
     vkb_hitch_note(t->proc, VKB_HITCH_PCACHE, t0, vkb_hitch_now(), 1, 0);
+    if (nc && !first) {
+        __atomic_add_fetch(&p->remade, 1, __ATOMIC_RELAXED);
+        if (park_s() && park_backoff())
+            VKB_INFO("device %u: pipeline cache %s: the next park waits for %d s without a new pipeline (made again %u time%s)", t->id, p->path,
+                     park_wait(p), p->remade, p->remade == 1 ? "" : "s");
+    }
     pthread_mutex_unlock(&p->park_mx);
 }
 
@@ -2403,7 +2981,7 @@ static void made_now(vkb_pcache *p) { __atomic_store_n(&p->last_make, mono_s(), 
 static void park(vkb_pcache *p, time_t now)
 {
     vkb_srv_table *t = p->t;
-    int s = park_s();
+    int s = park_wait(p);
     if (!s || __atomic_load_n(&p->parked, __ATOMIC_ACQUIRE) || p->warm_role || frozen(p) || p->no_session || p->not_loaded ||
         __atomic_load_n(&p->full, __ATOMIC_RELAXED) || __atomic_load_n(&p->dirty, __ATOMIC_RELAXED) || p->side || !p->file.valid)
         return;
@@ -2458,13 +3036,152 @@ static void park(vkb_pcache *p, time_t now)
     pthread_mutex_unlock(&p->park_mx);
 }
 
+/* SAVEHOLD (): a background save copies the whole cache out of the driver (vkGetPipelineCacheData, 1-1.6 s for
+ * 220 MB on the G720 at low memory), and a create with that cache waits for it in the driver: Lies of P on the X826B
+ * (p85 L1 07:59:54-55) waited 1421 ms in one first-bind make that a save of 224 MB spanned; across 193 of our device
+ * sessions, creates over 100 ms ended at a background save's end ~10x as often as chance (ER, SH2, RE3, CP, LoP, W3).
+ * So the saver starts a due save only in a quiet spell (no create of the device in flight, none in the last
+ * VKBRIDGE_PCACHE_SAVE_QUIET_MS = 2000 ms), looks again every 0.25 s, and after VKBRIDGE_PCACHE_SAVE_HOLD_S = 30 s held saves
+ * anyway (0: off, as before). A kill loses at most what the normal period and the hold made (compiled again next time).
+ * The bound also holds for memory: a full cache's trims (fold's let-go of this session's new pipelines, reload() back to the
+ * file) run only in a save, so while creates never stop a cache past its limit grows for one period plus one hold (10 + 30 s;
+ * up to 60 + 30 s for caches over PC_SAVE_BIG) before the forced save trims it. The forced save runs in the same pass that ends
+ * the hold (save_held clears hold_since and returns 0; nothing else arms it), so the hold cannot start again before it.
+ * Worst seen growth 0.8 MB/s (p99 0.52, 479 device logs): ~24 MB more than without the hold, for at most 30 s.
+ * VKBRIDGE_TEST_SAVE_LOCK_MS (host tests): a background save holds an imitated driver cache lock that long, and every
+ * create waits for it ('test save lock: a create waited N ms'). */
+extern unsigned vkb_pcache_save_seq;
+static int imi_save_lock_ms = -1;
+static pthread_mutex_t imi_save_mx = PTHREAD_MUTEX_INITIALIZER;
+static int imi_save_lock(void)
+{
+    if (__atomic_load_n(&imi_save_lock_ms, __ATOMIC_RELAXED) < 0) {
+        const char *e = getenv("VKBRIDGE_TEST_SAVE_LOCK_MS");
+        __atomic_store_n(&imi_save_lock_ms, e && *e ? atoi(e) : 0, __ATOMIC_RELAXED);
+    }
+    return __atomic_load_n(&imi_save_lock_ms, __ATOMIC_RELAXED);
+}
+static void create_begin(vkb_pcache *p)
+{
+    __atomic_add_fetch(&p->inflight, 1, __ATOMIC_RELAXED);
+    __atomic_store_n(&p->last_create_ns, vkb_hitch_now(), __ATOMIC_RELAXED);
+    if (__builtin_expect(imi_save_lock() > 0, 0)) {
+        uint64_t t0 = vkb_hitch_now();
+        pthread_mutex_lock(&imi_save_mx);
+        pthread_mutex_unlock(&imi_save_mx);
+        double w = (vkb_hitch_now() - t0) / 1e6;
+        if (w >= 20) VKB_INFO("test save lock: a create waited %.0f ms", w);
+    }
+}
+static void create_end(vkb_pcache *p)
+{
+    __atomic_store_n(&p->last_create_ns, vkb_hitch_now(), __ATOMIC_RELAXED);
+    __atomic_sub_fetch(&p->inflight, 1, __ATOMIC_RELAXED);
+}
+
+static int save_hold_s(void)
+{
+    static int v = -2;
+    if (__atomic_load_n(&v, __ATOMIC_RELAXED) == -2) {
+        const char *e = vkb_srv_env_global("VKBRIDGE_PCACHE_SAVE_HOLD_S");
+        __atomic_store_n(&v, e && *e ? atoi(e) : 30, __ATOMIC_RELAXED);
+    }
+    return __atomic_load_n(&v, __ATOMIC_RELAXED);
+}
+static uint64_t save_quiet_ns(void)
+{
+    static int64_t v = -1;
+    if (__atomic_load_n(&v, __ATOMIC_RELAXED) < 0) {
+        const char *e = vkb_srv_env_global("VKBRIDGE_PCACHE_SAVE_QUIET_MS");
+        int ms = e && *e ? atoi(e) : 2000;
+        __atomic_store_n(&v, (int64_t)(ms > 0 ? ms : 0) * 1000000, __ATOMIC_RELAXED);
+    }
+    return (uint64_t)__atomic_load_n(&v, __ATOMIC_RELAXED);
+}
+/* SAVEHOLD: 1 = do not start this due background save now (creates in flight or recent), the saver looks again soon */
+static int save_held(vkb_pcache *p, time_t now)
+{
+    int hs = save_hold_s();
+    if (hs <= 0 || p->warm_role) return 0;
+    uint64_t ns = vkb_hitch_now(), last = __atomic_load_n(&p->last_create_ns, __ATOMIC_RELAXED);
+    int busy = __atomic_load_n(&p->inflight, __ATOMIC_RELAXED) > 0 || (last && ns - last < save_quiet_ns());
+    if (busy && !p->hold_since) p->hold_since = now, p->holds++;
+    if (busy && now - p->hold_since < hs) return 1;
+    if (p->hold_since) {
+        double s = (double)(now - p->hold_since);
+        p->hold_s_total += s;
+        if (s > p->hold_s_max) p->hold_s_max = s;
+        if (busy) {
+            p->forced++;
+            VKB_INFO("device %u: pipeline cache save held %d s while pipelines were made, saved now (forced %u time%s)", p->t->id, hs,
+                     p->forced, p->forced == 1 ? "" : "s");
+        }
+        if (p->holds <= 3 || !(p->holds % 10))
+            VKB_INFO("device %u: pipeline cache save waited %.0f s for a quiet spell (no pipeline made for %.1f s; %u hold%s, longest %.0f s)",
+                     p->t->id, s, save_quiet_ns() / 1e9, p->holds, p->holds == 1 ? "" : "s", p->hold_s_max);
+        p->hold_since = 0;
+    }
+    return 0;
+}
+
+/* VKBRIDGE_PCACHE_LOW_HOLD=<s> (default off; 1 = 300): while the server's own memory-low state is on (vkb_mem_low) and
+ * pipelines are still being made through a device (one within park_s()), its background save is held, for at most <s>
+ * seconds after its last save. A background save copies the whole cache out of the driver and, merged with what another
+ * process saved, holds about three copies of it for a moment (a player's 12 GB phone, Elden Ring: 11 saves of 6-68 MB
+ * every ~10 s, all inside the low state, 24 ms -> 1.4 s each as it thrashed, swap 0 free, then the game was killed).
+ * The cache stays dirty, so it is saved when the low state ends, when the compiles stop (and park() may then give it
+ * back), at the cap, and at the device's end as before. A kill while held loses the pipelines made since the last save
+ * (compiled again at the next start). Read once. */
+static int low_hold_s(void)
+{
+    static int v = -1;
+    if (__atomic_load_n(&v, __ATOMIC_RELAXED) < 0) {
+        const char *e = vkb_srv_env_global("VKBRIDGE_PCACHE_LOW_HOLD");
+        int s = e && *e ? atoi(e) : 0;
+        if (s == 1) s = 300;
+        if (s < 0 || s > 3600) s = 0;
+        __atomic_store_n(&v, s, __ATOMIC_RELAXED);
+        if (s) VKB_INFO("pipeline caches: background saves held while memory is low and pipelines are being made, at most %d s (VKBRIDGE_PCACHE_LOW_HOLD)", s);
+    }
+    return __atomic_load_n(&v, __ATOMIC_RELAXED);
+}
+
+/* 1: hold this due background save (see low_hold_s), said once per spell; 0: save, and say what was held before. */
+static int low_hold(vkb_pcache *p, time_t now)
+{
+    if (save_held(p, now)) return 1; /* SAVEHOLD (): any memory state, a create in flight or within the quiet spell */
+    int max = low_hold_s(), quiet = park_s() ? park_s() : 30;
+    int hold = max && !p->warm_role && vkb_mem_low() && now - __atomic_load_n(&p->last_make, __ATOMIC_RELAXED) < quiet &&
+               now - p->last_save < max;
+    if (hold) {
+        if (!p->low_held++) {
+            p->low_held_at = now;
+            VKB_INFO("device %u: pipeline cache %s: background saves held while memory is low and pipelines are being made "
+                     "(saved again when memory recovers, the compiles stop, after %d s, or at the device's end)", p->t->id, p->path, max);
+        }
+        return 1;
+    }
+    if (p->low_held) {
+        VKB_INFO("device %u: pipeline cache %s saved again after %u held save%s over %ld s (%s)", p->t->id, p->path, p->low_held,
+                 p->low_held == 1 ? "" : "s", (long)(now - p->low_held_at),
+                 !vkb_mem_low() ? "memory is no longer low" : now - p->last_save >= max ? "the hold's limit" : "no pipeline made lately");
+        p->low_held = 0, p->low_held_at = 0;
+    }
+    return 0;
+}
+
 static void *saver(void *arg)
 {
     (void)arg;
     vkb_cores_plain_thread();
+    (void)low_hold_s(); /* its line at the start, when on */
+    int held_any = 0;
     for (;;) {
         struct timespec ts = {(time_t)save_period(), 0};
+        if (held_any) ts.tv_sec = 0, ts.tv_nsec = 250000000; /* SAVEHOLD: a held save looks again soon */
         nanosleep(&ts, NULL);
+        int was_held = held_any;
+        held_any = 0;
         /* A cache is unlinked under pc_lock but freed only under save_lock (device_destroy), so
          * with save_lock held every cache reached through the list stays valid; pc_lock is taken
          * only to step, and a new device does not wait for a save. */
@@ -2474,11 +3191,25 @@ static void *saver(void *arg)
         vkb_pcache *p = pc_list;
         pthread_mutex_unlock(&pc_lock);
         while (p) {
-            if (__atomic_load_n(&p->dirty, __ATOMIC_RELAXED) && save_due(p, now) && !lost_skip(p, "in the background")) {
+            if (was_held && !p->hold_since) { /* a quick look: only the held saves */
+                pthread_mutex_lock(&pc_lock);
+                p = p->next;
+                pthread_mutex_unlock(&pc_lock);
+                continue;
+            }
+            if (__atomic_load_n(&p->dirty, __ATOMIC_RELAXED) && save_due(p, now) && low_hold(p, now)) {
+                /* held (low_hold, SAVEHOLD inside it): stays dirty; not parked either (park() never parks a dirty cache) */
+                if (p->hold_since) held_any = 1;
+            } else if (__atomic_load_n(&p->dirty, __ATOMIC_RELAXED) && save_due(p, now) && !lost_skip(p, "in the background")) {
+                if (imi_save_lock() > 0) pthread_mutex_lock(&imi_save_mx);
+                if (imi_save_lock() > 0) { struct timespec im = {imi_save_lock() / 1000, (imi_save_lock() % 1000) * 1000000L}; nanosleep(&im, NULL); }
                 unpark(p, "to save what the app's own caches made"); /* (parked caches are never dirty from our pipelines) */
                 if (!p->warm_role) fold(p); /* this session's new pipelines: beside the file's, or a new generation */
                 if (!p->warm_role) merge_apps(p, 0); /* a pre-caching device's go into what it saves (save_warm) */
+                __atomic_add_fetch(&vkb_pcache_save_seq, 1, __ATOMIC_RELEASE);
                 save(p, "in the background", 0);
+                __atomic_add_fetch(&vkb_pcache_save_seq, 1, __ATOMIC_RELEASE);
+                if (imi_save_lock() > 0) pthread_mutex_unlock(&imi_save_mx);
                 p->last_save = now;
                 if (__atomic_load_n(&p->full, __ATOMIC_RELAXED) && full_reload_on() &&
                     __atomic_load_n(&p->mem_size, __ATOMIC_RELAXED) > full_ceiling(p))
@@ -2486,6 +3217,9 @@ static void *saver(void *arg)
             } else {
                 park(p, now);
             }
+            if (p->ov_on && (__atomic_load_n(&p->ov_dirty, __ATOMIC_RELAXED) || __atomic_load_n(&p->ov_miss_dirty, __ATOMIC_RELAXED)) &&
+                !lost_skip(p, "in the background"))
+                ov_save(p, "in the background");
             if (p->conv && __atomic_load_n(&p->conv_dirty, __ATOMIC_RELAXED)) conv_save(p, "in the background");
             danger_check(p);
             pthread_mutex_lock(&pc_lock);
@@ -2675,6 +3409,20 @@ static uint64_t ex_hash(vkb_pcache *p, int compute, const void *ci)
 #define LZ_FOUND 1u
 #define LZ_NEW 2u
 #define LZ_BOUND 4u
+/* RAMCENSUS (server_ramcensus.c, VKBRIDGE_RAM_CENSUS=1): the app's create seen as graphics / compute, destroyed, and an entry the
+ * census put itself (a create the count did not record: its binds are marked, never counted on the line) */
+#define LZ_CGFX 8u
+#define LZ_CCOMP 16u
+#define LZ_GONE 32u
+#define LZ_CONLY 64u
+_Static_assert(LZ_BOUND == VKB_PCC_BOUND && LZ_CGFX == VKB_PCC_GRAPHICS && LZ_CCOMP == VKB_PCC_COMPUTE, "census flags");
+static int64_t lz_find(const vkb_pcache *p, uint64_t h) /* lzlock held; -1: not there */
+{
+    if (!p->lz_cap || !h) return -1;
+    uint32_t j = (uint32_t)((h * 0x9E3779B97F4A7C15ull) >> 32) & (p->lz_cap - 1);
+    while (p->lz_h[j] && p->lz_h[j] != h) j = (j + 1) & (p->lz_cap - 1);
+    return p->lz_h[j] == h ? (int64_t)j : -1;
+}
 static void lz_put(vkb_pcache *p, uint64_t h, uint8_t f) /* lzlock held */
 {
     if (!h) return;
@@ -2756,9 +3504,11 @@ static void lz_bind(vkb_pcache *p, uint64_t h)
         while (p->lz_h[j] && p->lz_h[j] != h) j = (j + 1) & (p->lz_cap - 1);
         if (p->lz_h[j] == h && !(p->lz_f[j] & LZ_BOUND)) {
             p->lz_f[j] |= LZ_BOUND;
-            p->lz_bound++;
-            if (p->lz_f[j] & LZ_FOUND) p->lz_bfound++;
-            if (p->lz_f[j] & LZ_NEW) p->lz_bnew++;
+            if (!(p->lz_f[j] & LZ_CONLY)) { /* one the census put (RAMCENSUS) leaves the count line as it was */
+                p->lz_bound++;
+                if (p->lz_f[j] & LZ_FOUND) p->lz_bfound++;
+                if (p->lz_f[j] & LZ_NEW) p->lz_bnew++;
+            }
         }
         bound = p->lz_h[j] == h && (p->lz_f[j] & LZ_BOUND);
     }
@@ -2838,7 +3588,7 @@ static VkResult pc_make(vkb_pcache *p, int compute, VkDevice device, uint32_t n,
     }
     uint64_t t0 = vkb_hitch_now();
     use_rdlock(p, "for a new pipeline");
-    int where = 0; /* 0: the program's cache, 1: rc, 2: side */
+    int where = 0; /* 0: the program's cache, 1: rc, 2: side, 3: the overflow */
     if (keys && p->route && p->rc) {
         pthread_mutex_lock(&p->klock);
         for (uint32_t i = 0; i < n; i++) {
@@ -2851,11 +3601,28 @@ static VkResult pc_make(vkb_pcache *p, int compute, VkDevice device, uint32_t n,
             where = w;
         }
         pthread_mutex_unlock(&p->klock);
+    } else if (keys && p->ov_on && __atomic_load_n(&p->ov_state, __ATOMIC_ACQUIRE) >= 0) {
+        /* the overflow (see "the overflow"): a key it holds, or one noted as compiled past the full file at an earlier start */
+        int ofull = __atomic_load_n(&p->ov_full, __ATOMIC_RELAXED);
+        pthread_mutex_lock(&p->klock);
+        for (uint32_t i = 0; i < n; i++) {
+            uint64_t k = keys[i];
+            int w = k && (ks_has(&p->ovkeys, k) || (!ofull && ks_has(&p->ovwant, k))) ? 3 : 0;
+            if (i && w != where) {
+                where = 0; /* a batch of mixed ones goes as before */
+                break;
+            }
+            where = w;
+        }
+        pthread_mutex_unlock(&p->klock);
+        if (where == 3 && !__atomic_load_n(&p->ov_state, __ATOMIC_ACQUIRE)) ov_load(p);
+        if (where == 3 && __atomic_load_n(&p->ov_state, __ATOMIC_ACQUIRE) != 1) where = 0;
     }
-    VkPipelineCache c = where == 1 ? p->rc : where == 2 ? p->side : p->cache;
+    VkPipelineCache c = where == 3 ? p->ovc : where == 1 ? p->rc : where == 2 ? p->side : p->cache;
     int imi = __builtin_expect(__atomic_load_n(&imi_grow_on, __ATOMIC_RELAXED) > 0, 0);
     if (imi && !keys && where != 2) __atomic_add_fetch(&p->imi_grow, n, __ATOMIC_RELAXED);
-    if (where != 2) __atomic_store_n(&p->dirty, 1, __ATOMIC_RELAXED);
+    if (where == 3) __atomic_store_n(&p->ov_dirty, 1, __ATOMIC_RELAXED);
+    else if (where != 2) __atomic_store_n(&p->dirty, 1, __ATOMIC_RELAXED);
     /* a derivative whose base is a stand-in: the base given down is the real pipeline */
     void *bcopy = NULL;
     if (p->sp_on)
@@ -2890,12 +3657,14 @@ static VkResult pc_make(vkb_pcache *p, int compute, VkDevice device, uint32_t n,
                                                                            * recipe replay's are not the game's */
     uint8_t lzk[8], *lzc = lz_count && keys && r == VK_SUCCESS ? (n <= 8 ? lzk : calloc(n, 1)) : NULL;
     if (r == VK_SUCCESS && keys) {
-        double ms = (vkb_hitch_now() - t0) / 1e6 / (n ? n : 1), slow = slow_ms();
+        double ms0 = (vkb_hitch_now() - t0) / 1e6 / (n ? n : 1), slow = slow_ms();
+        int imi_slow = imi_slow_unheld();
         pthread_mutex_lock(&p->klock);
         for (uint32_t i = 0; i < n; i++) {
             uint64_t k = keys[i];
+            double ms = !imi_slow ? ms0 : k && (ks_has(&imi_held, k) || (where == 3 && ks_has(&p->ovkeys, k))) ? 0 : slow + 1e6; /* (host tests) */
             /* count mode: found = a cache already held it at this create (no compile); a repeat = its key made before here */
-            if (lzc) lzc[i] = !k ? 0 : (ks_has(&p->keys, k) || ks_has(&p->fresh, k) || ks_has(&p->sidekeys, k) || ks_has(&p->pkeys, k) ? LZ_FOUND : LZ_NEW) | (k && ks_has(&p->seen, k) ? 0x80 : 0);
+            if (lzc) lzc[i] = !k ? 0 : (ks_has(&p->keys, k) || ks_has(&p->fresh, k) || ks_has(&p->sidekeys, k) || ks_has(&p->pkeys, k) || ks_has(&p->ckeys, k) || ks_has(&p->ovkeys, k) ? LZ_FOUND : LZ_NEW) | (k && ks_has(&p->seen, k) ? 0x80 : 0);
             if (lzc && k && p->lz_exact) { /* exact: the whole create info made before here */
                 uint64_t xh = ex_hash(p, compute, compute ? (const void *)&((const VkComputePipelineCreateInfo *)ci)[i] : (const void *)&((const VkGraphicsPipelineCreateInfo *)ci)[i]);
                 if (xh && !ks_add(&p->lz_xseen, xh)) lzc[i] |= 0x40;
@@ -2907,13 +3676,24 @@ static VkResult pc_make(vkb_pcache *p, int compute, VkDevice device, uint32_t n,
                 else p->n_fast++;
                 /* RELIST: a first build of the key under the slow mark is a find (in the file); a compile never is */
                 if (p->relist_on && !p->listed && ms < slow && !ks_has(&p->pkeys, k)) ks_add(&p->relist, k);
-                if (ks_has(&p->keys, k) || ks_has(&p->fresh, k) || ks_has(&p->sidekeys, k)) p->n_hit++;
-                else p->n_new++;
+                /* the overflow: found in it or built into it; a slow first build into the program's cache is pending (save_body) */
+                if (where == 3) {
+                    if (ks_has(&p->ovkeys, k)) p->ov_found++;
+                    else p->ov_built++;
+                } else if (where == 0 && p->ov_on && !p->route && ms >= slow) {
+                    ks_add(&p->ovpend, k);
+                }
+                if (ks_has(&p->keys, k) || ks_has(&p->fresh, k) || ks_has(&p->sidekeys, k)) {
+                    p->n_hit++;
+                    if (ms >= slow) p->n_hit_slow++;
+                } else
+                    p->n_new++;
             }
             /* the imitated growth: only what is new to the cache it went into (a found one adds nothing, as in a driver) */
-            int grew = where == 1 ? ks_add(&p->fresh, k) || !k : where == 0 ? ks_add(&p->keys, k) || !k : 0;
-            if (grew && imi && k && !p->listed && __atomic_load_n(&imi_held_on, __ATOMIC_RELAXED) > 0 && ks_has(&imi_held, k)) grew = 0;
-            if (imi && grew) __atomic_add_fetch(where ? &p->imi_rc : &p->imi_grow, 1, __ATOMIC_RELAXED);
+            int grew = where == 1 ? ks_add(&p->fresh, k) || !k : where == 0 ? ks_add(&p->keys, k) || !k : where == 3 ? ks_add(&p->ovkeys, k) : 0;
+            if (grew && where == 3) __atomic_store_n(&p->ov_miss_dirty, 1, __ATOMIC_RELAXED); /* a wanted one is in it now */
+            if (grew && imi && k && where != 3 && !p->listed && __atomic_load_n(&imi_held_on, __ATOMIC_RELAXED) > 0 && ks_has(&imi_held, k)) grew = 0;
+            if (imi && grew) __atomic_add_fetch(where == 3 ? &p->ov_imi : where ? &p->imi_rc : &p->imi_grow, 1, __ATOMIC_RELAXED);
         }
         pthread_mutex_unlock(&p->klock);
     }
@@ -2940,7 +3720,45 @@ static VkResult pc_make(vkb_pcache *p, int compute, VkDevice device, uint32_t n,
     return r;
 }
 
-static VkResult VKAPI_CALL pc_CreateGraphicsPipelines(VkDevice device, VkPipelineCache cache, uint32_t n,
+/* ------------------------------------------------------------------ app caches made empty
+ * An app cache made empty used to be seeded with the program's cache, but only the first PC_SEED_CACHES and only while the
+ * program's data was at most PC_SEED_MAX (8 MB), and the driver looks only in the cache a create names. No Man's Sky (native
+ * Vulkan) makes every pipeline with an empty cache of its own and keeps no file of its own (its GAMEDATA/SHADERCACHE stays
+ * empty): its program file was 26-35 MB, so its cache started empty at every launch, and each load compiled the same ~800
+ * pipelines again (X820, Mali-G720 r44p1, creation feedback: '803 not found (compiled), driver 26313.3 ms in all') while what
+ * they compiled was merged into the program's file and saved, never to be found by it (the file grew ~0.3 MB a load).
+ * Now pipelines made with an app cache that was made empty (no data, or no more than an empty cache's header: what such a
+ * cache gives back to an app that keeps its own file) are made as those made without a cache: with the program's cache, keyed,
+ * found or kept and saved like DXVK's. The app's cache itself stays as made (empty): its data, merges and destroy work on it as
+ * before. Not routed: EXTERNALLY_SYNCHRONIZED ones (Zink, its own disk cache), caches made with data of the app's own (that
+ * data is what the app keeps; those creates use it as before), Steam's pre-caching devices (save_warm), a device with no
+ * session cache (no_session). The creates come from any thread at once as DXVK's do (pc_make: `use` read-locked, its sets
+ * under klock). VKBRIDGE_PCACHE_ROUTE=0: as before. */
+static int route_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *v = vkb_srv_env("VKBRIDGE_PCACHE_ROUTE");
+        on = !(v && !strcmp(v, "0"));
+    }
+    return on;
+}
+
+/* 1: the app cache is one made empty, routed to the program's cache */
+static int app_routed(vkb_pcache *p, VkPipelineCache cache)
+{
+    int r = 0;
+    pthread_mutex_lock(&p->alock);
+    for (pc_app *a = p->apps; a; a = a->next)
+        if (a->cache == cache) {
+            r = a->route;
+            break;
+        }
+    pthread_mutex_unlock(&p->alock);
+    return r;
+}
+
+static VkResult VKAPI_CALL pc_CreateGraphicsPipelines_in(VkDevice device, VkPipelineCache cache, uint32_t n,
                                                       const VkGraphicsPipelineCreateInfo *ci, const VkAllocationCallbacks *a,
                                                       VkPipeline *out)
 {
@@ -2950,6 +3768,10 @@ static VkResult VKAPI_CALL pc_CreateGraphicsPipelines(VkDevice device, VkPipelin
     /* (pc_make counts its own: into rc or the program's cache) */
     if (__builtin_expect(__atomic_load_n(&imi_grow_on, __ATOMIC_RELAXED) > 0, 0) && (cache || p->warm_role || frozen(p)))
         __atomic_add_fetch(&p->imi_grow, n, __ATOMIC_RELAXED);
+    if (cache && __atomic_load_n(&p->routes, __ATOMIC_RELAXED) && app_routed(p, cache)) {
+        __atomic_add_fetch(&p->routed, n, __ATOMIC_RELAXED);
+        cache = VK_NULL_HANDLE; /* app caches made empty: the program's cache instead (see there) */
+    }
     if (cache) {
         if (p->warm_role) __atomic_add_fetch(&p->with_app, n, __ATOMIC_RELAXED);
         app_used(p, cache);
@@ -2972,7 +3794,7 @@ static VkResult VKAPI_CALL pc_CreateGraphicsPipelines(VkDevice device, VkPipelin
     return r;
 }
 
-static VkResult VKAPI_CALL pc_CreateComputePipelines(VkDevice device, VkPipelineCache cache, uint32_t n,
+static VkResult VKAPI_CALL pc_CreateComputePipelines_in(VkDevice device, VkPipelineCache cache, uint32_t n,
                                                      const VkComputePipelineCreateInfo *ci, const VkAllocationCallbacks *a,
                                                      VkPipeline *out)
 {
@@ -2982,6 +3804,10 @@ static VkResult VKAPI_CALL pc_CreateComputePipelines(VkDevice device, VkPipeline
     /* (pc_make counts its own: into rc or the program's cache) */
     if (__builtin_expect(__atomic_load_n(&imi_grow_on, __ATOMIC_RELAXED) > 0, 0) && (cache || p->warm_role || frozen(p)))
         __atomic_add_fetch(&p->imi_grow, n, __ATOMIC_RELAXED);
+    if (cache && __atomic_load_n(&p->routes, __ATOMIC_RELAXED) && app_routed(p, cache)) {
+        __atomic_add_fetch(&p->routed, n, __ATOMIC_RELAXED);
+        cache = VK_NULL_HANDLE; /* app caches made empty: the program's cache instead (see there) */
+    }
     if (cache) {
         if (p->warm_role) __atomic_add_fetch(&p->with_app, n, __ATOMIC_RELAXED);
         app_used(p, cache);
@@ -3004,6 +3830,28 @@ static VkResult VKAPI_CALL pc_CreateComputePipelines(VkDevice device, VkPipeline
     return r;
 }
 
+static VkResult VKAPI_CALL pc_CreateGraphicsPipelines(VkDevice device, VkPipelineCache cache, uint32_t n,
+                                                      const VkGraphicsPipelineCreateInfo *ci, const VkAllocationCallbacks *a,
+                                                      VkPipeline *out)
+{
+    vkb_pcache *p = cur();
+    create_begin(p);
+    VkResult r = pc_CreateGraphicsPipelines_in(device, cache, n, ci, a, out);
+    create_end(p);
+    return r;
+}
+
+static VkResult VKAPI_CALL pc_CreateComputePipelines(VkDevice device, VkPipelineCache cache, uint32_t n,
+                                                     const VkComputePipelineCreateInfo *ci, const VkAllocationCallbacks *a,
+                                                     VkPipeline *out)
+{
+    vkb_pcache *p = cur();
+    create_begin(p);
+    VkResult r = pc_CreateComputePipelines_in(device, cache, n, ci, a, out);
+    create_end(p);
+    return r;
+}
+
 static VkResult VKAPI_CALL pc_CreatePipelineCache(VkDevice device, const VkPipelineCacheCreateInfo *ci,
                                                   const VkAllocationCallbacks *a, VkPipelineCache *out)
 {
@@ -3011,8 +3859,16 @@ static VkResult VKAPI_CALL pc_CreatePipelineCache(VkDevice device, const VkPipel
     pc_app *app = calloc(1, sizeof(*app));
     if (!app) return VK_ERROR_OUT_OF_HOST_MEMORY;
     app->extsync = (ci->flags & VK_PIPELINE_CACHE_CREATE_EXTERNALLY_SYNCHRONIZED_BIT) != 0;
+    app->route = route_on() && !app->extsync && !p->warm_role && !p->no_session &&
+                 (!ci->initialDataSize || (p->empty_size && ci->initialDataSize <= p->empty_size));
     VkResult r;
-    if (ci->initialDataSize || app->extsync || frozen(p) || p->warm_role /* holds only what is not saved yet: nothing to seed */ ||
+    if (app->route) {
+        /* made as the app asks: what it holds is never used (see "app caches made empty") */
+        r = p->create_cache(device, ci, a, out);
+        if (r == VK_SUCCESS && !__atomic_fetch_add(&p->routes, 1, __ATOMIC_RELAXED))
+            VKB_INFO("device %u: the app's pipeline caches made empty are served by the program's cache %s: pipelines made with them "
+                     "are found in it and kept in it (VKBRIDGE_PCACHE_ROUTE=0: as before)", p->t->id, p->path);
+    } else if (ci->initialDataSize || app->extsync || frozen(p) || p->warm_role /* holds only what is not saved yet: nothing to seed */ ||
         __atomic_fetch_add(&p->seeded, 1, __ATOMIC_RELAXED) >= PC_SEED_CACHES) {
         if (!ci->initialDataSize && !p->warm_role && !__atomic_exchange_n(&p->seed_logged, 1, __ATOMIC_RELAXED))
             VKB_INFO("device %u: the app makes several pipeline caches; further empty ones start empty", p->t->id);
@@ -3057,11 +3913,14 @@ static void VKAPI_CALL pc_DestroyPipelineCache(VkDevice device, VkPipelineCache 
             break;
         }
     }
-    if (cache != p->cache && !(app && app->extsync) && !__atomic_load_n(&p->full, __ATOMIC_RELAXED) && !vkb_lost_is(p->t) && !frozen(p)) {
+    if (cache != p->cache && !(app && (app->extsync || app->route)) && !__atomic_load_n(&p->full, __ATOMIC_RELAXED) && !vkb_lost_is(p->t) && !frozen(p)) {
         made_now(p);
+        int unkeyed = app_unkeyed(p, cache);
         use_wrlock(p, "to keep what a cache the app destroyed holds");
-        if (p->t->real.vkMergePipelineCaches(device, p->cache, 1, &cache) == VK_SUCCESS)
+        if (p->t->real.vkMergePipelineCaches(device, p->cache, 1, &cache) == VK_SUCCESS) {
             __atomic_store_n(&p->dirty, 1, __ATOMIC_RELAXED);
+            if (unkeyed) __atomic_store_n(&p->apps_in, 1, __ATOMIC_RELAXED);
+        }
         pthread_rwlock_unlock(&p->use);
     }
     pthread_mutex_unlock(&p->alock);
@@ -3154,7 +4013,17 @@ void vkb_pcache_device_init(vkb_srv_table *t)
     if (t->proc && t->proc->comm[0]) file_name(prog, sizeof(prog), t->proc->comm);
     if (t->proc && t->proc->pkey[0]) file_name(key, sizeof(key), t->proc->pkey);
     snprintf(p->path, sizeof(p->path), "%s%s.vkpc", base, key[0] ? key : prog);
-    p->warm_role = strchr(key, '.') != NULL;
+    size_t game_len = vkb_pkey_warm_len(key);
+    p->warm_role = game_len > 0;
+    int warm_mine = 1; /* the warm file and the hand-over are the warm fingerprint's program's only (not explorer.exe's) */
+    if (!p->warm_role && key[0]) {
+        uint64_t dfp = vkb_recipe_dev_fp(t), wfp = 0;
+        warm_mine = vkb_warm_fp_ok(pc_dir, key, dfp, &wfp);
+        if (warm_mine) vkb_warm_handover(key, t->id, dfp); /* its own warm replay running: saved first, taken in now */
+        else if (warm_files_any(base, key))
+            VKB_INFO("device %u: the warm file of %s left for its own program (warm fp %016llx, this device's fp %016llx)", t->id, key,
+                     (unsigned long long)wfp, (unsigned long long)dfp);
+    }
     {
         char dp[540];
         snprintf(dp, sizeof(dp), "%s.danger", p->path);
@@ -3165,7 +4034,7 @@ void vkb_pcache_device_init(vkb_srv_table *t)
         /* Room left beside the game's own file, so that the game can take this one in. */
         char game[512];
         struct stat gs;
-        snprintf(game, sizeof(game), "%s%.*s.vkpc", base, (int)(strrchr(key, '.') - key), key);
+        snprintf(game, sizeof(game), "%s%.*s.vkpc", base, (int)game_len, key);
         if (stat(game, &gs) == 0 && gs.st_size > 0) p->beside = (uint64_t)gs.st_size;
         p->max = p->beside < p->max ? p->max - p->beside : 0;
         p->max_ext = p->max; /* a replay's file is what is left beside the game's */
@@ -3173,6 +4042,17 @@ void vkb_pcache_device_init(vkb_srv_table *t)
          * later session) finds its file there and adds to it */
         snprintf(p->warm_base, sizeof(p->warm_base), "%s%s", base, key);
         snprintf(p->path, sizeof(p->path), "%s.%d.vkpc", p->warm_base, t->proc && t->proc->pid > 0 ? (int)t->proc->pid : (int)t->id);
+        if (vkb_pkey_warm_game_len(key)) {
+            /* W2 S2: the server's own warm replay (no game): one file per run (the server's pid is the same every time: the
+             * start time and device id make it its own), and the game's file's keys, so that only what the game's cache lacks is made */
+            snprintf(p->path, sizeof(p->path), "%s.%lld%04u.vkpc", p->warm_base, (long long)time(NULL), t->id % 10000); /* digits only (warm_files) */
+            p->warm_game = 1;
+            pc_ident gid;
+            pc_keyhdr gkh;
+            int kn = ident_stat(game, &gid) && keys_read(game, &gid, &gkh, &p->wkeys);
+            VKB_INFO("device %u: warm replay for %s: %s", t->id, game,
+                     kn ? "its keys read (pipelines it has are not made again)" : "no list of its keys (every pipeline is made)");
+        }
     }
     p->last_save = mono_s();
     pthread_mutex_lock(&pc_lock);
@@ -3270,6 +4150,16 @@ void vkb_pcache_device_init(vkb_srv_table *t)
     size_t size = fm.size;
     /* LAZYLOAD: a file handed in full, mapped, of the program's own: the driver gets it at the first use (see lazy_load_on) */
     int lazy_why = lazy_load_on();
+    int lazy_marked = 0;
+    if (!lazy_why && t->proc && lazy_helper_prog(t->proc->comm)) {
+        const char *le = vkb_srv_env("VKBRIDGE_PCACHE_LAZY_LOAD");
+        if (!le || !*le) lazy_why = 3; /* an explicit =0 keeps its word */
+    }
+    if (lazy_why == 2) { /* the default only: an explicit switch keeps its word */
+        char ap[600];
+        atstart_path(p->path, ap, sizeof(ap));
+        if (!access(ap, F_OK)) lazy_why = 0, lazy_marked = 1;
+    }
     int lazy = data && fm.mapped && from == p->path && lazy_why && !p->no_session && size >= park_min() && p->file.valid;
     VkPipelineCacheCreateInfo ci = {VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO, NULL, 0, data && !lazy ? size : 0, lazy ? NULL : data};
     VkResult r = t->real.vkCreatePipelineCache(t->device, &ci, NULL, &p->cache);
@@ -3344,15 +4234,27 @@ void vkb_pcache_device_init(vkb_srv_table *t)
             p->nolist = "saved by an older build, or its list is another file's";
             ks_free(&p->keys);
         } else if (kh.flags & PC_KEYS_PARTIAL) {
-            p->nolist = "its list is partial (Steam's pre-caching or another file's pipelines were added to it)";
+            p->nolist = "its list is partial (Steam's pre-caching, an app's own caches or another file's pipelines were added to it)";
             p->gen = kh.gen;
             if (p->lz_defer) {
                 /* the partial-list fix: the keys it names are in the file all the same: kept for the lazy layer's verdict (not counted) */
                 p->pkeys = p->keys;
                 memset(&p->keys, 0, sizeof(p->keys));
+            } else if (p->lz_on) {
+                /* the count mode: kept for the count line only (what the file holds), not for any verdict, list or save */
+                p->ckeys = p->keys;
+                memset(&p->keys, 0, sizeof(p->keys));
             } else {
                 ks_free(&p->keys);
             }
+        } else if (!p->keys.n && size > empty_header(t)) {
+            /* A list naming none: a complete list of 0 keys beside a file with pipelines in it = what builds before this fix
+             * saved after merging an app's own caches (their pipelines have no keys). Trusted, every keyed create went into
+             * the empty `rc` and the driver never looked in the file: No Man's Sky on the X820, 'lists 0 pipelines
+             * (generation 0)' with a 35670 KB file, '747 not found (compiled)', its save after 897 'new' 38 KB bigger. */
+            p->nolist = "its list names none of its pipelines (an app's own caches were merged into it)";
+            p->gen = kh.gen;
+            ks_free(&p->keys);
         } else {
             p->listed = 1;
             p->gen = kh.gen;
@@ -3399,10 +4301,13 @@ void vkb_pcache_device_init(vkb_srv_table *t)
     if (lazy) {
         VKB_INFO("device %u: pipeline cache of %zu KB not handed to the driver at the start: at its first use (a pipeline, an app's "
                  "cache; %s)", t->id, size >> 10,
-                 lazy_why == 2 ? "by default on a device under 14 GB of RAM; VKBRIDGE_PCACHE_LAZY_LOAD=0 hands it at the start" : "VKBRIDGE_PCACHE_LAZY_LOAD");
+                 lazy_why == 2   ? "by default under 14 GB of RAM; VKBRIDGE_PCACHE_LAZY_LOAD=0 hands it at the start"
+                : lazy_why == 3 ? "Wine's explorer.exe makes no pipelines: by default on every RAM size; VKBRIDGE_PCACHE_LAZY_LOAD=0 hands it at the start"
+                                : "VKBRIDGE_PCACHE_LAZY_LOAD");
     } else if (size) {
         uint64_t load_t1 = vkb_hitch_now();
-        VKB_INFO("device %u: pipeline cache of %zu KB read and handed to the driver in %.1f ms", t->id, size >> 10, (load_t1 - load_t0) / 1e6);
+        VKB_INFO("device %u: pipeline cache of %zu KB read and handed to the driver in %.1f ms%s", t->id, size >> 10, (load_t1 - load_t0) / 1e6,
+                 lazy_marked ? " (at the start: its first-use hand-over once found too little memory free, <file>.atstart)" : "");
         vkb_hitch_note(t->proc, VKB_HITCH_PCACHE, load_t0, load_t1, 1, size);
     }
 
@@ -3412,6 +4317,7 @@ void vkb_pcache_device_init(vkb_srv_table *t)
     char (*wlist)[512] = NULL;
     int wn = 0;
     for (int i = 0; key[0] && !p->warm_role && !p->memonly && i < PC_WARM_KINDS; i++) {
+        if (!warm_mine && !strcmp(warm_kinds[i], "warm")) continue; /* another program's device of the game */
         char wbase[512];
         snprintf(wbase, sizeof(wbase), "%s%s.%s", base, key, warm_kinds[i]);
         if (!wlist && !(wlist = malloc(PC_WARM_FILES * sizeof(*wlist)))) break;
@@ -3452,6 +4358,7 @@ void vkb_pcache_device_init(vkb_srv_table *t)
                 p->route = 0;
                 p->nolist = "Steam's shader pre-caching was taken in";
                 if (p->lz_defer) ks_take(&p->pkeys, &p->keys); /* the partial-list fix: still in the cache, now beside unknown ones */
+                else if (p->lz_on) ks_take(&p->ckeys, &p->keys); /* count mode: as a partial list's (the count line; LAZYAUTO's listed count) */
                 ks_free(&p->keys);
                 p->at_load = 0;
                 VKB_INFO("device %u: %s has no complete list of its pipelines now (%s)", t->id, p->path, p->nolist);
@@ -3461,6 +4368,39 @@ void vkb_pcache_device_init(vkb_srv_table *t)
         unmap_file(&wm);
     }
     free(wlist);
+    if (!p->warm_role && p->nwarm) {
+        char wb[520];
+        size_t pl = strlen(p->path);
+        snprintf(wb, sizeof(wb), "%.*s.warm", (int)(pl > 5 ? pl - 5 : pl), p->path);
+        size_t wn = strlen(wb);
+        for (int i = 0; i < p->nwarm; i++)
+            if (!strncmp(p->warm[i], wb, wn) && p->warm[i][wn] == '.')
+                p->took_hash += warm_file_hash(p->warm[i], p->warm_id[i].size, p->warm_id[i].mtime);
+    }
+
+    /* The overflow (see "the overflow"): a program's own file, loaded, with no complete list (now that Steam's pre-caching is in) */
+    pthread_mutex_init(&p->ov_mx, NULL);
+    if (!p->warm_role && !p->memonly && !p->no_session && ov_enabled()) {
+        size_t pl = strlen(p->path);
+        snprintf(p->ov_path, sizeof(p->ov_path), "%.*s.over.vkpc", (int)(pl > 5 ? pl - 5 : pl), p->path);
+        snprintf(p->ov_miss, sizeof(p->ov_miss), "%.*s.over.miss", (int)(pl > 5 ? pl - 5 : pl), p->path);
+        if (!p->listed && p->loaded) {
+            p->ov_cap = ov_limit();
+            pc_ident oid;
+            pc_keyhdr okh;
+            if (!ident_stat(p->ov_path, &oid) || !keys_read(p->ov_path, &oid, &okh, &p->ovkeys) || (okh.flags & PC_KEYS_PARTIAL)) ks_free(&p->ovkeys);
+            ov_miss_read(p->ov_miss, &p->ovwant);
+            p->ov_imi = p->ovkeys.n; /* the imitated growth of what it holds (host tests) */
+            p->ov_on = 1;
+            if (p->ovkeys.n || p->ovwant.n)
+                VKB_INFO("device %u: pipeline cache overflow %s: %zu pipelines listed in it, %zu noted as compiled past the full file at earlier starts: "
+                         "these are made with it (its data goes to the driver at the first of them; limit %s; VKBRIDGE_PCACHE_OVERFLOW=0: off)",
+                         t->id, p->ov_path, p->ovkeys.n, p->ovwant.n, limit_str(lim, p->ov_cap));
+        } else if (!p->started && !p->not_loaded && ov_remove(p)) {
+            /* the program's file is gone (or was refused): the overflow of the file that was is of no use */
+            VKB_INFO("device %u: pipeline cache overflow %s removed: %s starts empty", t->id, p->ov_path, p->path);
+        }
+    }
 
     p->last_make = mono_s();
 
@@ -3546,6 +4486,8 @@ const char *vkb_pcache_warmable(vkb_srv_table *t)
 {
     vkb_pcache *p = t ? t->pcache : NULL;
     if (!p) return "no pipeline cache";
+    if (p->warm_game && p->memonly) return "saved pipeline caches are off on this driver";
+    if (p->warm_game) return __atomic_load_n(&p->full, __ATOMIC_RELAXED) ? "its warm file is full" : NULL;
     if (p->warm_role) return "Steam's shader pre-caching";
     if (p->no_session) return "no session cache on this driver";
     if (__atomic_load_n(&p->wedged, __ATOMIC_RELAXED)) return "its cache wedged the driver";
@@ -3557,19 +4499,64 @@ const char *vkb_pcache_warmable(vkb_srv_table *t)
 int vkb_pcache_known(vkb_srv_table *t, const VkGraphicsPipelineCreateInfo *ci)
 {
     vkb_pcache *p = t ? t->pcache : NULL;
-    if (!p || p->warm_role || frozen(p) || p->no_session) return -1;
+    if (!p || (p->warm_role && !p->warm_game) || frozen(p) || p->no_session) return -1;
     uint64_t k = key_gfx(p, ci);
     if (!k) return -1;
     pthread_mutex_lock(&p->klock);
-    int found = ks_has(&p->keys, k) || ks_has(&p->fresh, k) || ks_has(&p->sidekeys, k) || ks_has(&p->pkeys, k);
+    int found = ks_has(&p->wkeys, k) || ks_has(&p->keys, k) || ks_has(&p->fresh, k) || ks_has(&p->sidekeys, k) || ks_has(&p->pkeys, k);
     pthread_mutex_unlock(&p->klock);
     return found;
+}
+
+int vkb_pcache_known_comp(vkb_srv_table *t, const VkComputePipelineCreateInfo *ci)
+{
+    vkb_pcache *p = t ? t->pcache : NULL;
+    if (!p || (p->warm_role && !p->warm_game) || frozen(p) || p->no_session) return -1;
+    uint64_t k = key_comp(p, ci);
+    if (!k) return -1;
+    pthread_mutex_lock(&p->klock);
+    int found = ks_has(&p->wkeys, k) || ks_has(&p->keys, k) || ks_has(&p->fresh, k) || ks_has(&p->sidekeys, k) || ks_has(&p->pkeys, k);
+    pthread_mutex_unlock(&p->klock);
+    return found;
+}
+
+int vkb_pcache_warm_game(vkb_srv_table *t)
+{
+    vkb_pcache *p = t ? t->pcache : NULL;
+    return p && p->warm_game;
 }
 
 int vkb_pcache_started_empty(vkb_srv_table *t)
 {
     vkb_pcache *p = t ? t->pcache : NULL;
     return !p || !p->started;
+}
+
+/* LAZYAUTO (server_lazypipe.c): the pipelines the device's cache file named at its start: a complete list's, or the keys of a
+ * list that is partial (Steam's pre-caching, an app's own caches) */
+uint64_t vkb_pcache_listed(vkb_srv_table *t)
+{
+    vkb_pcache *p = t ? t->pcache : NULL;
+    if (!p) return 0;
+    pthread_mutex_lock(&p->klock);
+    uint64_t n = p->at_load + p->pkeys.n + p->ckeys.n;
+    pthread_mutex_unlock(&p->klock);
+    return n;
+}
+
+/* LAZYAUTO turned the lazy layer on at the device's start (VKBRIDGE_LAZY_PIPES unset): as with VKBRIDGE_LAZY_PIPES=1, a partial
+ * list's keys (kept for the count line) are kept for the layer's verdicts and for the next list */
+void vkb_pcache_lazy_defer_on(vkb_srv_table *t)
+{
+    vkb_pcache *p = t ? t->pcache : NULL;
+    if (!p) return;
+    pthread_mutex_lock(&p->klock);
+    p->lz_defer = 1;
+    if (p->ckeys.n) {
+        ks_take(&p->pkeys, &p->ckeys);
+        ks_free(&p->ckeys);
+    }
+    pthread_mutex_unlock(&p->klock);
 }
 
 const char *vkb_pcache_file(vkb_srv_table *t)
@@ -3614,6 +4601,63 @@ uint64_t vkb_pcache_bound_count(int *full)
     return __atomic_load_n(&pb_n, __ATOMIC_RELAXED);
 }
 
+/* RAMCENSUS (server_ramcensus.c, log only): the lazy pipelines count's table is the census's pipeline list. The census marks the
+ * app's creates by kind (its own entry for a handle the count did not record), its destroys, and counts the live ones. */
+static vkb_pcache *census_cache(vkb_srv_table *t)
+{
+    vkb_pcache *p = t ? t->pcache : NULL;
+    return p && p->lz_on ? p : NULL;
+}
+
+uint32_t vkb_pcache_census_kind(vkb_srv_table *t, const VkPipeline *h, uint32_t n, int compute)
+{
+    vkb_pcache *p = census_cache(t);
+    uint32_t miss = 0;
+    for (uint32_t i = 0; !p && i < n; i++) miss += h[i] != VK_NULL_HANDLE;
+    if (!p) return miss;
+    pthread_mutex_lock(&p->lzlock);
+    for (uint32_t i = 0; i < n; i++) {
+        uint64_t k = (uint64_t)h[i];
+        if (!k) continue;
+        int64_t j = lz_find(p, k);
+        if (j >= 0 && (p->lz_f[j] & LZ_GONE)) p->lz_f[j] = LZ_CONLY; /* a handle given again that the count did not record */
+        if (j < 0) {
+            lz_put(p, k, LZ_CONLY);
+            j = lz_find(p, k);
+        }
+        if (j < 0) miss++;
+        else p->lz_f[j] |= compute ? LZ_CCOMP : LZ_CGFX;
+    }
+    pthread_mutex_unlock(&p->lzlock);
+    return miss;
+}
+
+int vkb_pcache_census_gone(vkb_srv_table *t, VkPipeline h)
+{
+    vkb_pcache *p = census_cache(t);
+    if (!p || !h) return -1;
+    pthread_mutex_lock(&p->lzlock);
+    int64_t j = lz_find(p, (uint64_t)h);
+    int f = j >= 0 && !(p->lz_f[j] & LZ_GONE) ? p->lz_f[j] : -1;
+    if (f >= 0) p->lz_f[j] |= LZ_GONE;
+    pthread_mutex_unlock(&p->lzlock);
+    return f;
+}
+
+int vkb_pcache_census_pipes(vkb_srv_table *t, uint64_t live[3][2])
+{
+    vkb_pcache *p = census_cache(t);
+    if (!p) return 0;
+    pthread_mutex_lock(&p->lzlock);
+    for (uint32_t j = 0; j < p->lz_cap; j++) {
+        uint8_t f = p->lz_f[j];
+        if (!p->lz_h[j] || (f & LZ_GONE)) continue;
+        live[f & LZ_CCOMP ? 1 : f & LZ_CGFX ? 0 : 2][!!(f & LZ_BOUND)]++;
+    }
+    pthread_mutex_unlock(&p->lzlock);
+    return 1;
+}
+
 /* ------------------------------------------------------------------ LAZYPIPE (server_lazypipe.c, the layer right above this one)
  * A create whose key a cache of the device holds may be deferred to its first bind. Deferral changes none of this layer's counts:
  * a deferred create counts as found now (n_hit, once per key as pc_make counts), so the new-generation rule (gen_wanted: new > found)
@@ -3621,6 +4665,7 @@ uint64_t vkb_pcache_bound_count(int *full)
  * leave the file: compiled again at the next start); its key stays in `keys` (the file's list). Its make at
  * the first bind comes back through pc_make with vkb_pcache_lazy_making set: counted once (seen), not again in the count mode. */
 __thread int vkb_pcache_lazy_making;
+unsigned vkb_pcache_save_seq;
 
 int vkb_pcache_lazy_verdict(vkb_srv_table *t, int compute, const void *ci, uint64_t *key)
 {
@@ -3661,6 +4706,29 @@ int vkb_pcache_lazy_take(vkb_srv_table *t, uint64_t key, uint64_t standin)
     return 1;
 }
 
+/* LAZYNEW (server_lazypipe.c VKBRIDGE_LAZY_NEW): a create whose key no cache of the device lists is deferred too. A lazy hold is
+ * taken (no park while it waits) and the count mode sees it as what it is, a new create; nothing is marked seen or counted found:
+ * its make at the first bind goes through pc_make, which counts it (found by build time or a compile) as any create. 1: taken. */
+int vkb_pcache_lazy_take_new(vkb_srv_table *t, uint64_t key, uint64_t standin)
+{
+    vkb_pcache *p = t ? t->pcache : NULL;
+    if (!p || !key || p->warm_role || frozen(p) || p->no_session || __atomic_load_n(&p->parked, __ATOMIC_ACQUIRE)) return 0;
+    __atomic_add_fetch(&p->lazy_hold, 1, __ATOMIC_RELAXED);
+    made_now(p);
+    if (p->lz_on) {
+        pthread_mutex_lock(&p->klock);
+        int rep = ks_has(&p->seen, key);
+        pthread_mutex_unlock(&p->klock);
+        pthread_mutex_lock(&p->lzlock);
+        p->lz_c++, p->lz_keyed++, p->lz_new++;
+        if (rep) p->lz_rep++;
+        lz_put(p, standin, LZ_NEW);
+        lz_line(p, 0);
+        pthread_mutex_unlock(&p->lzlock);
+    }
+    return 1;
+}
+
 /* PIPEEVICT (server_lazypipe.c VKBRIDGE_PIPE_EVICT=1): a pipeline of this key is to be destroyed and made again at its bind. 1 when a cache of the
  * device holds the key (the make later is a find: no compile) and is not parked; then a lazy hold is taken (no park while evicted pipelines wait; the
  * caller gives it back with vkb_pcache_lazy_unhold when the pipeline is made again or destroyed). 0: nothing taken. The hold is taken first, the parked
@@ -3691,7 +4759,8 @@ void vkb_pcache_stats(uint64_t *pipelines, uint64_t *bytes)
     *pipelines = __atomic_load_n(&pc_made, __ATOMIC_RELAXED);
     *bytes = 0;
     pthread_mutex_lock(&pc_lock);
-    for (vkb_pcache *p = pc_list; p; p = p->next) *bytes += __atomic_load_n(&p->mem_size, __ATOMIC_RELAXED) + __atomic_load_n(&p->aux_size, __ATOMIC_RELAXED);
+    for (vkb_pcache *p = pc_list; p; p = p->next)
+        *bytes += __atomic_load_n(&p->mem_size, __ATOMIC_RELAXED) + __atomic_load_n(&p->aux_size, __ATOMIC_RELAXED) + __atomic_load_n(&p->ov_size, __ATOMIC_RELAXED);
     pthread_mutex_unlock(&pc_lock);
 }
 
@@ -3960,7 +5029,11 @@ void vkb_pcache_device_destroy(vkb_srv_table *t)
         if (!p->warm_role) fold(p);
         if (p->warm_role ? p->apps != NULL : merge_apps(p, 1) > 0) p->dirty = 1;
         if (p->dirty) save(p, "at the device's end", 1);
+        if (p->ov_on) ov_save(p, "at the device's end");
     }
+    if (p->warm_game) /* full, dropped for memory, not written, or the device lost: the file lacks some */
+        __atomic_store_n(&warm_all_saved, !p->dirty && !p->nomerge_warned && !p->save_err && !__atomic_load_n(&p->full, __ATOMIC_RELAXED) &&
+                         !vkb_lost_is(t) && !__atomic_load_n(&p->aside, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
     pthread_mutex_unlock(&save_lock);
     if (p->warm_role)
         VKB_INFO("device %u: Steam's shader pre-caching made %llu pipelines with caches of its own and %llu with ours; %u saves to %s%s", t->id,
@@ -3971,6 +5044,16 @@ void vkb_pcache_device_destroy(vkb_srv_table *t)
         VKB_INFO("device %u: pipeline cache %s %s; %u new generation(s)%s; %llu KB of saved cache handed to the driver this session", t->id,
                  p->path, counts_str(p, cs, sizeof(cs)), p->gens, __atomic_load_n(&p->full, __ATOMIC_RELAXED) ? " (full)" : "",
                  (unsigned long long)(__atomic_load_n(&p->handed, __ATOMIC_RELAXED) >> 10));
+        if (__atomic_load_n(&p->routes, __ATOMIC_RELAXED))
+            VKB_INFO("device %u: %llu pipelines made with %u of the app's caches made empty were made with the program's cache", t->id,
+                     (unsigned long long)__atomic_load_n(&p->routed, __ATOMIC_RELAXED), __atomic_load_n(&p->routes, __ATOMIC_RELAXED));
+        pthread_mutex_lock(&p->klock);
+        uint64_t of = p->ov_found, ob = p->ov_built, on = p->ov_noted;
+        pthread_mutex_unlock(&p->klock);
+        if (of || ob || on)
+            VKB_INFO("device %u: pipeline cache overflow %s: this session %llu found in it, %llu built into it, %llu compiled past the full file noted "
+                     "for the next start; %u save(s)%s", t->id, p->ov_path, (unsigned long long)of, (unsigned long long)ob, (unsigned long long)on,
+                     p->ov_saves, __atomic_load_n(&p->ov_full, __ATOMIC_RELAXED) ? " (full)" : "");
     }
     t->dt.vkCreateGraphicsPipelines = p->create_gfx;
     t->dt.vkCreateComputePipelines = p->create_compute;
@@ -4001,14 +5084,22 @@ void vkb_pcache_device_destroy(vkb_srv_table *t)
         t->real.vkDestroyPipelineCache(t->device, p->cache, NULL);
         if (p->rc) t->real.vkDestroyPipelineCache(t->device, p->rc, NULL);
         if (p->side) t->real.vkDestroyPipelineCache(t->device, p->side, NULL);
+        if (p->ovc) t->real.vkDestroyPipelineCache(t->device, p->ovc, NULL);
     }
     ks_free(&p->keys);
     ks_free(&p->fresh);
     ks_free(&p->sidekeys);
     ks_free(&p->pkeys);
+    ks_free(&p->ckeys);
     ks_free(&p->relist);
     ks_free(&p->seen);
+    ks_free(&p->wkeys);
     ks_free(&p->lz_xseen);
+    ks_free(&p->ovkeys);
+    ks_free(&p->ovwant);
+    ks_free(&p->ovpend);
+    ks_free(&p->ovmiss);
+    pthread_mutex_destroy(&p->ov_mx);
     pthread_mutex_lock(&p->lzlock);
     if (p->lz_on) lz_line(p, 1);
     free(p->lz_h), free(p->lz_f);

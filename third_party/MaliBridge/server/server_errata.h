@@ -29,6 +29,7 @@ typedef struct vkb_errata_dev {
     struct vkb_errata_clampzero *clampzero; /* server_errata_clampzero.c (MK-32) */
     struct vkb_errata_splitvary *splitvary; /* server_errata_splitvary.c (MK-47) */
     struct vkb_errata_fragdepth *fragdepth; /* server_errata_fragdepth.c (MK-49) */
+    struct vkb_errata_unwrit *unwrit;       /* server_errata_unwrit.c (MK-53) */
     struct vkb_errata_mem *mem;     /* server_errata_mem.c (MK-39) */
     PFN_vkCreateShaderModule fp16_imi_next; /* server_errata_fp16.c (MK-20): beneath its imitation */
     struct vkb_errata_ds *ds;       /* server_errata_ds.c (MK-11) */
@@ -40,6 +41,8 @@ typedef struct vkb_errata_dev {
     struct vkb_errata_fmt4444 *fmt4444;       /* server_errata_fmt4444.c: the fix's */
     PFN_vkCreateImageView fmt4444_imi_next;   /* server_errata_fmt4444.c: beneath its imitation */
     int pvr;   /* PowerVR's driver (driverID IMAGINATION_PROPRIETARY, or vendor 0x1010): pv_view3d_base's static multiview rule */
+    struct vkb_errata_ahb *ahb;     /* server_errata_ahb.c (ahb_twin, PR #35) */
+    struct vkb_errata_msaa *msaa;   /* server_errata_msaa.c (msaa2_as_4, PR #35) */
     int probe; /* the startup probe's: an imitation only, for one probe (vkb_errata_probe_begin);
                   it publishes nothing a server thread without a table would fall back to, and logs
                   no totals */
@@ -215,4 +218,25 @@ void vkb_errata_zink_install(vkb_srv_table *t, vkb_errata_dev *e);
 void vkb_errata_vpindex_install(vkb_srv_table *t, vkb_errata_dev *e);
 /* vp_replay (MK-51): the install logs; the replay itself is server_vpreplay.c (it asks vkb_errata_on) */
 void vkb_errata_vpreplay_install(vkb_srv_table *t, vkb_errata_dev *e);
+/* server_errata_unwrit.c: unwritten_rt (MK-53), colour attachments with no fragment output get write mask 0 + blend off at
+ * pipeline creation; the imitation (host) gives such attachments 0 from the shader, beneath the fix */
+void vkb_errata_unwrit_install(vkb_srv_table *t, vkb_errata_dev *e);
+void vkb_errata_unwrit_imitate(vkb_srv_table *t, vkb_errata_dev *e);
+void vkb_errata_unwrit_destroy(vkb_srv_table *t, vkb_errata_dev *e);
+/* server_errata_ahb.c: ahb_twin (PR #35). A LINEAR image made with the AHardwareBuffer handle type
+ * has its memory requirements and subresource layouts answered from a twin made without it while
+ * nothing is bound (the driver has none then, and r32p1 faults asking); the imitation answers
+ * size 0, logs the fault and, once bound, rowPitch 0 */
+void vkb_errata_ahb_install(vkb_srv_table *t, vkb_errata_dev *e);
+void vkb_errata_ahb_imitate(vkb_srv_table *t, vkb_errata_dev *e);
+void vkb_errata_ahb_destroy(vkb_srv_table *t, vkb_errata_dev *e);
+
+/* server_errata_msaa.c: msaa2_as_4 (PR #35). 2x MSAA is offered where the driver has 4x and not 2x
+ * and made as 4x at the driver; the imitation is a driver with 1x and 4x only */
+void vkb_errata_msaa_install(vkb_srv_table *t, vkb_errata_dev *e);
+void vkb_errata_msaa_imitate(vkb_srv_table *t, vkb_errata_dev *e);
+void vkb_errata_msaa_destroy(vkb_srv_table *t, vkb_errata_dev *e);
+/* The sample counts a driver with 1x/4x only would report (the imitation, host builds) */
+#define VKB_MSAA_IMITATED_COUNTS (VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT)
+
 #endif

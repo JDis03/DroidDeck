@@ -253,6 +253,20 @@ static void call_end(lz_dev *d, lz_call *c)
     free(c->s);
 }
 
+/* VKBRIDGE_TEST_DRIVER_PIPELINE_FAIL=<VkResult> (host tests, host/failleak_test.sh): the driver's pipeline call answers that
+ * result at the very bottom (its modules made and destroyed as for a real call), as Imagination's driver answers
+ * VK_ERROR_UNKNOWN for some of No Man's Sky's pipelines; every layer above runs its failure path.
+ * VKBRIDGE_TEST_DRIVER_FAIL_KEEP_KB=<KB>: each refusal also keeps that much memory for good (Imagination's driver: ~2 MB). */
+static VkResult test_driver_fail(void)
+{
+    static int v = 1;
+    if (v == 1) {
+        const char *e = getenv("VKBRIDGE_TEST_DRIVER_PIPELINE_FAIL");
+        v = e && *e ? atoi(e) : 0;
+    }
+    return v < 0 ? (VkResult)v : VK_SUCCESS;
+}
+
 static VKAPI_ATTR VkResult VKAPI_CALL lz_CreateGraphicsPipelines(VkDevice device, VkPipelineCache cache, uint32_t n,
                                                                 const VkGraphicsPipelineCreateInfo *infos, const VkAllocationCallbacks *a,
                                                                 VkPipeline *out)
@@ -283,7 +297,24 @@ static VKAPI_ATTR VkResult VKAPI_CALL lz_CreateGraphicsPipelines(VkDevice device
         st += infos[i].stageCount;
     }
     VkResult r = call.r;
-    if (r == VK_SUCCESS) r = d->create_gfx(device, cache, n, c, a, out);
+    if (r == VK_SUCCESS && test_driver_fail()) {
+        r = test_driver_fail();
+        static long keep_kb = -1; /* VKBRIDGE_TEST_DRIVER_FAIL_KEEP_KB: the driver keeps that much per refusal, as Imagination's ~2 MB */
+        if (keep_kb < 0) {
+            const char *e = getenv("VKBRIDGE_TEST_DRIVER_FAIL_KEEP_KB");
+            keep_kb = e && *e ? atol(e) : 0;
+        }
+        if (keep_kb > 0) {
+            static void *volatile kept;
+            char *k = malloc((size_t)keep_kb << 10);
+            if (k) {
+                memset(k, 0x5a, (size_t)keep_kb << 10); /* resident; never freed (the driver's leak) */
+                *(void **)k = kept;
+                kept = k;
+            }
+        }
+        for (uint32_t i = 0; out && i < n; i++) out[i] = VK_NULL_HANDLE;
+    } else if (r == VK_SUCCESS) r = d->create_gfx(device, cache, n, c, a, out);
     else
         for (uint32_t i = 0; out && i < n; i++) out[i] = VK_NULL_HANDLE;
     call_end(d, &call);

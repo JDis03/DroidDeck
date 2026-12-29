@@ -31,12 +31,23 @@ keep_symbols() {
 # the build named in the startup probe's device profile and the session report: the nearest release
 # tag (lightweight ones count too, so a tag put on the built commit names it exactly)
 git=$(git -C "$root" describe --tags --match 'v[0-9]*' --always --dirty 2>/dev/null || echo unknown)
+# The NMS encoder fix (server/server_nmsenc.c) rewrites with SPIRV-Tools' optimizer (and links C2a's fused twins with its linker), built once from the NDK's own copy
+# (scripts/build-spvtools.sh; kept in VKB_SPVTOOLS_CACHE) and linked statically with libc++. VKB_SPVTOOLS=none: built without
+# it (the server then keeps the game's modules).
+spvlink=()
+if [ "${VKB_SPVTOOLS:-}" != none ]; then
+  spv=${VKB_SPVTOOLS_CACHE:-$HOME/.cache/malibridge-spvtools-android}
+  "$root/scripts/build-spvtools.sh" "$ndk" "$spv" android
+  spvo=$(mktemp -d)/nmsenc_xform.o
+  "$cc++" -O2 -g0 -fPIC -std=c++17 -fno-exceptions -fno-rtti -ffile-prefix-map="$ndk"=/ndk -ffile-prefix-map="$HOME"=/build -I"$spv/include" -I"$srv" -c "$srv/nmsenc_xform.cpp" -o "$spvo"
+  spvlink=(-DVKB_HAVE_SPVTOOLS "$spvo" "$spv/lib/libSPIRV-Tools-link.a" "$spv/lib/libSPIRV-Tools-opt.a" "$spv/lib/libSPIRV-Tools.a" -lc++_static -lc++abi)
+fi
 "$cc" -O2 -g0 -fPIE -pie -Wall -Wno-unused-parameter -Wno-missing-field-initializers \
     -I"$root/third_party/Vulkan-Headers-1.4.341/include" -I"$root/common" -I"$root/common/gen" -I"$srv" \
     -Wl,-z,max-page-size=16384 -Wl,--build-id=sha1 -DVKB_GIT="\"$git\"" \
     -o "$out/libvkbridge_server.so" \
     "$srv"/*.c "$root/common/vkb_wire.c" "$root/common/vkb_caps.c" "$root/common/gen/vkb_gen_structs.c" "$root/common/gen/vkb_gen_server.c" \
-    -ldl -llog -lm
+    "${spvlink[@]}" -ldl -llog -lm
 keep_symbols "$out/libvkbridge_server.so"
 "$(dirname "$cc")/llvm-strip" --strip-unneeded "$out/libvkbridge_server.so"
 # In-process is the default on the device: only there does Android hand the server the same
@@ -46,7 +57,7 @@ keep_symbols "$out/libvkbridge_server.so"
     -Wl,-z,max-page-size=16384 -Wl,--build-id=sha1 -Wl,--no-undefined -Wl,-soname,libvkbridge_jni.so -DVKB_GIT="\"$git\"" \
     -o "$out/libvkbridge_jni.so" \
     "$srv"/*.c "$root/common/vkb_wire.c" "$root/common/vkb_caps.c" "$root/common/gen/vkb_gen_structs.c" "$root/common/gen/vkb_gen_server.c" \
-    -ldl -llog -lm
+    "${spvlink[@]}" -ldl -llog -lm
 keep_symbols "$out/libvkbridge_jni.so"
 "$(dirname "$cc")/llvm-strip" --strip-unneeded "$out/libvkbridge_jni.so"
 echo "built $out/libvkbridge_server.so and libvkbridge_jni.so"

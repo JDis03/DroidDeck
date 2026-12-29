@@ -1683,6 +1683,17 @@ static const char *stage_name(VkShaderStageFlagBits s)
     }
 }
 
+/* The u32 at o is half of an 8-byte value that lies in the device's buffer address window (a root descriptor address: SH2's
+ * h-1075 pushed 0x5F_02910000 at 0, whose high word 95 was listed as a heap index, 12-06 shhdlog). */
+static int pc_word_in_addr(const vkb_hang *h, const uint8_t *pc, uint32_t size, uint32_t o)
+{
+    uint32_t a8 = o & ~7u;
+    if (!h->lo || a8 + 8 > size) return 0;
+    uint64_t v;
+    memcpy(&v, pc + a8, 8);
+    return v >= h->lo && v < h->hi + (1ull << 30);
+}
+
 /* Called with the lock held: the buffer an address falls in, if it is one of ours. */
 static void describe_addr(vkb_hang *h, VkDeviceAddress v, uint32_t off)
 {
@@ -1694,7 +1705,10 @@ static void describe_addr(vkb_hang *h, VkDeviceAddress v, uint32_t off)
                     (unsigned long long)(h->live[i].a + h->live[i].size - v));
             return;
         }
-    VKB_ERR("HANG       offset %u: %llx is in no live buffer", off, (unsigned long long)v);
+    /* vkd3d-proton packs 32-bit root constants after its root addresses: two of them can read as an address in the window
+     * (SH2 12-06 s34 '56: 5d0004e283' = heap index 320131 at 56 and 93 at 60), so both readings are given */
+    VKB_ERR("HANG       offset %u: %llx is in no live buffer (as two u32: %u at %u, %u at %u)", off, (unsigned long long)v, (uint32_t)v, off,
+            (uint32_t)(v >> 32), off + 4);
 }
 
 /* Called with the lock held, once the device is lost: what the driver says faulted. */
@@ -1881,6 +1895,7 @@ static void tell(vkb_hang *h, uint32_t qi, hg_entry *en, uint32_t behind, double
                 for (uint32_t o = 0; o + 4 <= d->pc_size && o < 32 && lines < 32; o += 4) {
                     uint32_t base;
                     memcpy(&base, d->pc + o, 4);
+                    if (pc_word_in_addr(h, d->pc, d->pc_size, o)) continue; /* half of a root address, not a heap index */
                     for (uint32_t k = 0; k < 16 && lines < 32; k++) {
                         uint64_t idx = (uint64_t)base + k;
                         if (idx >= be->n || !be->d[idx].buf) continue;

@@ -2,7 +2,7 @@
  *
  * vkbridge server entry point.
  *
- *   libvkbridge_server.so --socket <path> [--log <file>] [--vulkan <libvulkan>] [--cache-dir <dir>] [--selftest]
+ *   libvkbridge_server.so --socket <path> [--log <file>] [--vulkan <libvulkan>] [--cache-dir <dir>] [--selftest] [--warm-only]
  *
  * Packaged as a "library" so Android extracts it into the native library directory, from where
  * the app executes it like proot. It loads the system Vulkan loader (on the device: the vendor's
@@ -22,6 +22,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <link.h>
+#include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -99,7 +101,13 @@ static void on_crash(int sig, siginfo_t *si, void *uc)
 #elif defined(__x86_64__) && defined(REG_RIP)
     if (uc) pc = (uintptr_t)((ucontext_t *)uc)->uc_mcontext.gregs[REG_RIP];
 #endif
+    /* An abort the GPU driver called inside a compile (its assertion; player logs, Mali-G2-Ultra r56p0): that driver's fault, as a
+     * SIGSEGV in it is (server_guard.c vkb_guard_driver_abort). libc's own aborts (heap checks, Scudo) are not. */
+    char abort_by[256] = "";
+    int drv_abort = sig == SIGABRT && vkb_guard_driver_abort_may() && vkb_crash_abort_caller(uc, abort_by, sizeof(abort_by)) &&
+                    vkb_guard_driver_abort(abort_by);
     if (sig != SIGABRT) vkb_guard_fault(sig, si ? si->si_addr : NULL, si ? si->si_code : 0, pc, uc);
+    else if (drv_abort) vkb_guard_abort_fault(sig, si ? si->si_addr : NULL, si ? si->si_code : 0, pc, uc);
     vkb_probe_mark_end(sig, 1); /* a startup probe in flight died of it (server_probe.c) */
     char buf[2048];
     const char *cmd = vkb_srv_current_cmd ? vkb_srv_current_cmd : "(no Vulkan call)";
@@ -117,11 +125,11 @@ static void on_crash(int sig, siginfo_t *si, void *uc)
                    found ? (unsigned long)(pc - (uintptr_t)di.dli_fbase) : 0ul);
     /* Dying: the pipeline compiles in flight are written down as suspects first, so the next start gives them
      * the stand-in (server_guard.c; a player log: the driver's "mali-compiler" thread, which no arm covers). */
-    vkb_guard_crash_suspects(sig, found ? di.dli_fname : NULL, vkb_srv_current_cmd != NULL);
+    vkb_guard_crash_suspects(sig, found ? di.dli_fname : NULL, vkb_srv_current_cmd != NULL, drv_abort);
     /* The driver's own compiler thread (a player log: Forza Horizon 4 on a Mali-G925, the session ended): stopped where it is,
      * the server goes on; returns when that does not apply, or when the driver needed the thread after all (server_guard.c). */
     vkb_guard_compiler_park(sig, si ? si->si_addr : NULL, pc, found ? di.dli_fname : NULL, found ? (lib ? lib + 1 : di.dli_fname) : NULL,
-                            found ? (unsigned long)(pc - (uintptr_t)di.dli_fbase) : 0ul);
+                            found ? (unsigned long)(pc - (uintptr_t)di.dli_fbase) : 0ul, drv_abort);
     /* Whose call it was: the one server serves every program, and asynchronous calls (binds,
      * submits) carry no reply that would tie the death to a program (a player log). */
     const vkb_srv_proc *client = vkb_srv_crash_client();
@@ -243,7 +251,7 @@ static void catch_crash(int sig)
     if (sig > 0 && sig < 32) sigaction(sig, &sa, &crash_prev[sig]);
 }
 
-static void *load_vulkan(const char *override)
+static void *load_vulkan(const char *override, const char **name)
 {
     const char *names[] = {
         override,
@@ -259,6 +267,7 @@ static void *load_vulkan(const char *override)
         void *h = dlopen(names[i], RTLD_NOW | RTLD_LOCAL);
         if (h) {
             VKB_INFO("Vulkan loader: %s", names[i]);
+            *name = names[i];
             return h;
         }
         VKB_WARN("cannot open %s: %s", names[i], dlerror());
@@ -336,8 +345,75 @@ static void driver_env_from_file(const char *cache_dir)
 #ifndef VKB_GIT
 #define VKB_GIT "unknown"
 #endif
+/* BSSTHP (a lead, default off): the server's static tables (.bss, ~278 MB virtual, ~3 MB of it written) kept off transparent huge
+ * pages. Phones whose kernel has THP "always" (X826B, Ultra: /sys/kernel/mm/transparent_hugepage/enabled) give a 2 MB page to the
+ * first write into each 2 MB of it: the X826B's server (9f3f5183, Big Picture, 12-07) had .bss Rss 58.0 MB, AnonHugePages 56.0 MB
+ * of it, while the host's same build writes 3-4 MB (bssdirty_test). Predicted -54 MB resident per server there; no device row yet,
+ * so only with VKBRIDGE_BSS_NOTHP=1: MADV_NOHUGEPAGE on the .bss, asked at the start of main / nativeStart (the environment) and
+ * again once <cache dir>/env is read (server_init); a 2 MB page already given stays. Default: no advice, as before.
+ * VKBRIDGE_TEST_BSS_THP=1 (host tests): the .bss is first asked FOR huge pages (MADV_HUGEPAGE), as THP "always" gives them on the
+ * phone, so that a host in "madvise" mode shows it. */
+static int bss_marker; /* in this object's .bss: finds our own segment (the executable's or libvkbridge_jni.so's) */
+struct bss_range { uintptr_t lo, hi; };
+static int bss_find(struct dl_phdr_info *info, size_t size, void *arg)
+{
+    (void)size;
+    struct bss_range *r = arg;
+    uintptr_t me = (uintptr_t)&bss_marker;
+    for (int i = 0; i < info->dlpi_phnum; i++) {
+        const ElfW(Phdr) *ph = &info->dlpi_phdr[i];
+        if (ph->p_type != PT_LOAD || !(ph->p_flags & PF_W) || ph->p_memsz <= ph->p_filesz) continue;
+        uintptr_t lo = (uintptr_t)info->dlpi_addr + ph->p_vaddr + ph->p_filesz, hi = (uintptr_t)info->dlpi_addr + ph->p_vaddr + ph->p_memsz;
+        if (me >= lo && me < hi) {
+            r->lo = lo, r->hi = hi;
+            return 1;
+        }
+    }
+    return 0;
+}
+static int bss_test_rc = -2, bss_rc = -2, bss_errno, bss_test_errno; /* -2: not asked */
+static uintptr_t bss_lo, bss_hi;
+static double bss_mb = -1;
+static void bss_no_thp(void)
+{
+    static int done;
+    if (done) return;
+    struct bss_range r = {0, 0};
+    dl_iterate_phdr(bss_find, &r);
+    long pg = sysconf(_SC_PAGESIZE);
+    uintptr_t lo = pg > 0 ? (r.lo + (uintptr_t)pg - 1) & ~((uintptr_t)pg - 1) : 0, hi = pg > 0 ? (r.hi + (uintptr_t)pg - 1) & ~((uintptr_t)pg - 1) : 0;
+    int trc = -2, rc = -2, te = 0, e = 0;
+    if (r.hi && hi > lo) {
+        const char *t = getenv("VKBRIDGE_TEST_BSS_THP"), *v = getenv("VKBRIDGE_BSS_NOTHP");
+        if (t && !strcmp(t, "1")) trc = madvise((void *)lo, hi - lo, MADV_HUGEPAGE), te = errno;
+        if (v && !strcmp(v, "1")) rc = madvise((void *)lo, hi - lo, MADV_NOHUGEPAGE), e = errno;
+    }
+    /* the statics below are written only now: after the advice */
+    done = 1;
+    bss_test_rc = trc, bss_rc = rc, bss_errno = e, bss_test_errno = te, bss_lo = lo, bss_hi = hi, bss_mb = r.hi ? (hi - lo) / 1048576.0 : -1;
+}
+/* after <cache dir>/env is read: the switch from there too (not asked yet), then the line */
+static void bss_no_thp_say(void)
+{
+    if (bss_mb < 0) {
+        VKB_INFO("memory: the server's static tables were not found (no huge-page advice)");
+        return;
+    }
+    if (bss_rc == -2) {
+        const char *v = vkb_srv_env_global("VKBRIDGE_BSS_NOTHP");
+        if (v && !strcmp(v, "1")) bss_rc = madvise((void *)bss_lo, bss_hi - bss_lo, MADV_NOHUGEPAGE), bss_errno = errno;
+    }
+    if (bss_test_rc != -2)
+        VKB_INFO("test: the server's static tables (%.0f MB) asked for huge pages first, as THP \"always\" gives them (VKBRIDGE_TEST_BSS_THP): %s",
+                 bss_mb, bss_test_rc ? strerror(bss_test_errno) : "ok");
+    if (bss_rc == -2) VKB_INFO("memory: the server's static tables may get huge pages (VKBRIDGE_BSS_NOTHP=1 asks for none)");
+    else if (bss_rc) VKB_INFO("memory: no huge pages for the server's static tables (%.0f MB): not taken (%s)", bss_mb, strerror(bss_errno));
+    else VKB_INFO("memory: no huge pages for the server's static tables (%.0f MB, VKBRIDGE_BSS_NOTHP=1)", bss_mb);
+}
+
 static int server_init(const char *vk_lib, const char *cache_dir)
 {
+    bss_no_thp(); /* BSSTHP (asked at the start of main / nativeStart; once) */
     /* the build and which of the two servers (libvkbridge_jni.so in the app's process, or the executable): a device run whose
      * override did not load shows it here (a G925 test device 11-11: the jni override without files/vkbridge/inapp ran the APK's own
      * executable, and nothing in the log said which build that was) */
@@ -348,19 +424,24 @@ static int server_init(const char *vk_lib, const char *cache_dir)
 #endif
     VKB_INFO("starting (pid %d, protocol %016llx, build %s, %s)", getpid(), (unsigned long long)VKB_PROTOCOL_HASH, VKB_GIT, kind);
     driver_env_from_file(cache_dir); /* ARM M: MALI_* driver switches, off unless such a line exists */
-    void *lib = load_vulkan(vk_lib);
+    const char *lib_name = NULL;
+    void *lib = load_vulkan(vk_lib, &lib_name);
     if (!lib) {
         VKB_ERR("no Vulkan loader; nothing to serve");
         return 0;
     }
     vkb_gipa = (PFN_vkGetInstanceProcAddr)dlsym(lib, "vkGetInstanceProcAddr");
+    /* A driver library itself, not a loader (an adrenotools package such as FristOneRR PanVK v4: only vk_icd* entries; a Galaxy
+     * A25 run ended here 12-14; every Android ICD, PR #48's idea): the loader's part done here (server_icd.c). */
+    if (!vkb_gipa) vkb_gipa = vkb_icd_entry(lib, lib_name);
     if (!vkb_gipa) {
-        VKB_ERR("the Vulkan loader exports no vkGetInstanceProcAddr");
+        VKB_ERR("%s exports neither vkGetInstanceProcAddr nor vk_icdGetInstanceProcAddr; nothing to serve", lib_name);
         return 0;
     }
     vkb_dispatch_load_instance(&vkb_global_dt, vkb_gipa, VK_NULL_HANDLE);
     vkb_pcache_set_dir(cache_dir);
     vkb_srv_env_reload(); /* <cache dir>/env: VKBRIDGE_FAKE_MISSING and the like reach the self-test */
+    bss_no_thp_say(); /* BSSTHP: VKBRIDGE_BSS_NOTHP from <cache dir>/env too, and the line */
     vkb_hk_init(); /* VKBRIDGE_HEAPKIND: read once the env file is in */
     if (!vkb_verbose && vkb_srv_env_global("VKBRIDGE_DEBUG")) { /* DEBUG in the env file (the early getenv read could not see it) */
         vkb_verbose = 1;
@@ -372,6 +453,7 @@ static int server_init(const char *vk_lib, const char *cache_dir)
     vkb_gipa = vkb_mem_imitate_gipa(vkb_gipa); /* host tests: another Mali's memory table (server_memory.c) */
     vkb_gipa = vkb_emu_imitate_gipa(vkb_gipa); /* host tests: the G715 r54p3's robustness2 (server_emu.c) */
     vkb_gipa = vkb_driverid_imitate_gipa(vkb_gipa); /* host tests: PanVK or Arm's driver by driverID (server_driverid.c) */
+    vkb_gipa = vkb_dab_imitate_gipa(vkb_gipa); /* host tests: a dma-buf export that fails as claimed (server_dmabuf_ahb.c) */
     vkb_mode_refresh();   /* logged with its source; the probe decides for both modes */
     vkb_selftest_all();
     if (vkb_npds == 0 && vkb_selftest_too_old) { /* a player log: nothing to serve; ends here, not at a NULL call later */
@@ -414,6 +496,7 @@ static char *jstr(JNIEnv *env, jstring s)
 JNIEXPORT jint JNICALL Java_com_droiddeck_launcher_gpu_VkBridgeNative_nativeStart(JNIEnv *env, jclass cls, jstring jsocket,
                                                                                 jstring jlog, jstring jcache)
 {
+    bss_no_thp(); /* BSSTHP (VKBRIDGE_BSS_NOTHP=1): before any static table is written (once per process) */
     (void)cls;
     char *sock = jstr(env, jsocket), *logp = jstr(env, jlog), *cache = jstr(env, jcache);
     /* Opt-in (a file "inapp" beside the socket): a driver crash in-process takes the app down
@@ -469,6 +552,7 @@ JNIEXPORT jint JNICALL Java_com_droiddeck_launcher_gpu_VkBridgeNative_nativeStar
                 jni_state = 1;
                 ok = 1;
                 VKB_INFO("listening on %s (in the app's process)", sock);
+                vkb_warm_start(sock); /* W2 S2: '<cache dir>/warm' requests (server_warm.c) */
             }
         }
     }
@@ -481,7 +565,7 @@ JNIEXPORT jint JNICALL Java_com_droiddeck_launcher_gpu_VkBridgeNative_nativeStar
 #else
 static void usage(void)
 {
-    fprintf(stderr, "usage: vkbridge-server --socket PATH [--log FILE] [--vulkan LIB] [--cache-dir DIR] [--selftest] [--verbose]\n");
+    fprintf(stderr, "usage: vkbridge-server --socket PATH [--log FILE] [--vulkan LIB] [--cache-dir DIR] [--selftest] [--verbose] [--warm-only]\n");
 }
 
 static pid_t parent_pid;
@@ -502,6 +586,12 @@ static void *parent_watch(void *arg)
 
 /* A stop (the session's end, a shell's ^C): a startup probe in flight is run again at the next
  * start rather than taken for a crash (server_probe.c). */
+static void on_warm_stop(int sig)
+{
+    (void)sig;
+    vkb_warm_signal_stop();
+}
+
 static void on_stop(int sig)
 {
     vkb_probe_mark_end(sig, 0);
@@ -558,6 +648,7 @@ static int restart_clean(int abandoned)
 
 int main(int argc, char **argv)
 {
+    bss_no_thp(); /* BSSTHP (VKBRIDGE_BSS_NOTHP=1): the very first thing, before any static table is written */
     self_argv = argv;
     vkb_probe_restart_hook = restart_clean;
     const char *sock_path = getenv("VKBRIDGE_SOCKET");
@@ -572,6 +663,7 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--cache-dir") && i + 1 < argc) cache_dir = argv[++i];
         else if (!strcmp(argv[i], "--selftest")) selftest_only = 1;
         else if (!strcmp(argv[i], "--verbose")) vkb_verbose = 1;
+        else if (!strcmp(argv[i], "--warm-only")) vkb_warm_set_only(1); /* the page warm for players (server_warm.c) */
         else {
             usage();
             return 2;
@@ -588,6 +680,7 @@ int main(int argc, char **argv)
     catch_crash(SIGFPE);
     signal(SIGTERM, on_stop);
     signal(SIGINT, on_stop);
+    signal(SIGUSR1, on_warm_stop); /* the app's clean stop of a warm (its warm file saved first) */
     /* A hangup is not the session's end: the server has no terminal, and the app ends it itself
      * once the session's programs are gone (SIGKILL) or by going away (parent_watch). A hangup
      * reached the whole session at once - the server stopped with the session's programs, SIGHUP'd
@@ -612,6 +705,7 @@ int main(int argc, char **argv)
     int lfd = listen_on(sock_path);
     if (lfd < 0) return 1;
     VKB_INFO("listening on %s", sock_path);
+    vkb_warm_start(sock_path); /* W2 S2: '<cache dir>/warm' requests (server_warm.c) */
     vkb_srv_serve(lfd);
     return 0;
 }

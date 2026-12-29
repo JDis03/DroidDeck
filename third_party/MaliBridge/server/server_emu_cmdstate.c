@@ -52,12 +52,14 @@ typedef struct cb_state {
     void *dynrend;        /* the framebuffers of emulated renderings (server_emu_dynrend.c) */
     void *dual;           /* the bound dual-source pipeline (server_emu_dualsrc.c) */
     void *push;           /* the last set each emulated push made, per bind point and set (server_emu_push.c); plain data */
+    void *dclamp;         /* depth clamp set at record time (server_emu_depthclamp.c) */
     uint32_t begin_flags; /* VkCommandBufferUsageFlags of the last begin */
     int secondary;        /* allocated at VK_COMMAND_BUFFER_LEVEL_SECONDARY */
     uint32_t pushdesc;    /* compute push descriptors pushed without a template since begin (not replayed) */
     /* Descriptor sets emulations record with (no push descriptors), alive until the next begin. */
     VkDescriptorPool *scratch;
     uint32_t nscratch, cur_scratch, used_scratch;
+    uint32_t scr_n, scr_cur, scr_prev; /* resets in the open window; most pools one cycle used in the open / the last window */
     struct cb_state *next;
 } cb_state;
 
@@ -222,6 +224,14 @@ void *vkb_emu_cb_push(vkb_emu_device *e, VkCommandBuffer cb, size_t size)
     return c->push;
 }
 
+/* The depth clamp emulation's record of cb, made when `size` is not 0 and there is none. */
+void *vkb_emu_cb_dclamp(vkb_emu_device *e, VkCommandBuffer cb, size_t size)
+{
+    cb_state *c = get(e, cb);
+    if (!c->dclamp && size) c->dclamp = calloc(1, size);
+    return c->dclamp;
+}
+
 /* What the app made cb with and began it with: its pool (VK_NULL_HANDLE when unseen), its level. */
 VkCommandPool vkb_emu_cb_origin(vkb_emu_device *e, VkCommandBuffer cb, int *secondary, uint32_t *begin_flags)
 {
@@ -231,10 +241,33 @@ VkCommandPool vkb_emu_cb_origin(vkb_emu_device *e, VkCommandBuffer cb, int *seco
     return c->pool;
 }
 
+/* The scratch pools a buffer made for one spike (a load screen's BC decodes) were kept for good. Like the client's stream buffers
+ * (client/streamtrim.c): the most pools one cycle used in the last 2 windows of 32 resets; pools beyond twice that go back. Called
+ * where the buffer's work is known finished (begin, reset), on the thread that replays it. */
+static void scratch_trim(vkb_emu_device *e, cb_state *c, uint32_t used)
+{
+    if (used > c->scr_cur) c->scr_cur = used;
+    if (++c->scr_n < 32) return;
+    uint32_t recent = c->scr_cur > c->scr_prev ? c->scr_cur : c->scr_prev;
+    c->scr_prev = c->scr_cur;
+    c->scr_cur = 0;
+    c->scr_n = 0;
+    uint32_t keep = recent < 1 ? 1 : recent;
+    if (c->nscratch <= 2 * keep) return;
+    uint32_t gone = c->nscratch - keep;
+    for (uint32_t j = keep; j < c->nscratch; j++) e->dev->real.vkDestroyDescriptorPool(e->dev->device, c->scratch[j], NULL);
+    c->nscratch = keep;
+    static uint64_t total;
+    uint64_t n = __atomic_add_fetch(&total, gone, __ATOMIC_RELAXED);
+    if ((n & (n - 1)) == 0) VKB_INFO("scratch descriptor pools: %llu given back so far (a command buffer kept more than twice what its last 64 uses took)", (unsigned long long)n);
+}
+
 static void reset(vkb_emu_device *e, cb_state *c)
 {
+    uint32_t used = c->nscratch ? c->cur_scratch + (c->used_scratch ? 1 : 0) : 0;
     for (uint32_t i = 0; i < c->nscratch && i <= c->cur_scratch; i++)
         e->dev->real.vkResetDescriptorPool(e->dev->device, c->scratch[i], 0);
+    if (c->nscratch > 1 && vkb_pooltrim_on(e->dev)) scratch_trim(e, c, used);
     c->cur_scratch = 0;
     c->used_scratch = 0;
     c->compute_pipeline = VK_NULL_HANDLE;
@@ -251,6 +284,7 @@ static void reset(vkb_emu_device *e, cb_state *c)
     c->dual = NULL;
     free(c->push); /* its sets came from the scratch pools reset above */
     c->push = NULL;
+    vkb_emu_depth_clamp_cb_reset(c->dclamp);
 }
 
 static void destroy(vkb_emu_device *e, cb_state *c)
@@ -265,6 +299,7 @@ static void destroy(vkb_emu_device *e, cb_state *c)
     free(c->bcn);
     vkb_emu_polygon_cb_free(e, c->poly);
     vkb_emu_dynrend_cb_free(e, c->dynrend);
+    free(c->dclamp);
     free(c);
 }
 

@@ -28,10 +28,16 @@ void vkb_srv_missing(struct vkb_srv_call *c, const char *name);
 /* Physical-device commands of device extensions ("A|B": any of them): the driver is asked only
  * when the device has one; else the call is refused as missing, logged once (DroidDeck#165). */
 int vkb_srv_pd_has_ext(struct vkb_srv_call *c, VkPhysicalDevice pd, const char *list);
+/* server_instance.c: VKBRIDGE_TEST_FOREIGN_QUEUE_DEVICE (host tests only): a device that is not the call table's (fqdev_test) */
+VkDevice vkb_srv_test_foreign_device(VkDevice device);
+/* server_conn.c: 1 when device is the call table's device; else one line and 0 (vkGetDeviceQueue/2 answer no queue) */
+int vkb_srv_call_device_ok(struct vkb_srv_call *c, VkDevice device, const char *name);
 void vkb_srv_unsupported(struct vkb_srv_call *c, const char *name, const char *list);
 void vkb_srv_close_after_send(struct vkb_srv_call *c, int fd);
 /* VKBRIDGE_FAST_CREATE (server/server_conn.c): the create handlers' order decision before the driver, and vkCreateImage's reply tail */
 void vkb_srv_fast_create_pre(struct vkb_srv_call *c, const VkImageCreateInfo *ici, const VkBufferCreateInfo *bci);
+void vkb_srv_fast_view_pre(struct vkb_srv_call *c, const VkImageViewCreateInfo *ci); /* VKBRIDGE_FAST_VIEWS (server_conn.c) */
 void vkb_srv_fast_create_reply(struct vkb_srv_call *c, VkDevice device, VkResult r, const VkImage *image, const VkImageCreateInfo *ci);
+void vkb_srv_fast_create_reply_buffer(struct vkb_srv_call *c, VkDevice device, VkResult r, const VkBuffer *buffer);
 
 #endif

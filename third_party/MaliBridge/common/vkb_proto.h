@@ -79,8 +79,11 @@ static inline VkFormat vkb_bgr10_rgba(VkFormat f)
                                             * window pixmaps only through it */
 #define VKB_EMU_ROBUST2_ACCESS (1u << 19)  /* robustBufferAccess2/robustImageAccess2 reported where the driver's robustness2
                                             * has nullDescriptor only (Mali-G715 r54p3); core robustness on instead (DXVK 3) */
-#define VKB_EMU_DEPTH_CLAMP    (1u << 28)  /* depthClamp: a clamping pipeline clips instead (DXVK 1.10 needs it for every D3D11
-                                            * feature level; Mali-G76 r26p0 lacks it) */
+#define VKB_EMU_DEPTH_CLAMP    (1u << 28)  /* depthClamp where the driver has none (Mali-G76 on Vulkan 1.1: DXVK 1.10.3 needs it at
+                                            * every D3D11 feature level): gl_Position.z clamped in the last pre-rasterization
+                                            * stage, the driver's depthClampEnable off (server_emu_depthclamp.c) */
+#define VKB_EMU_INT64          (1u << 29)  /* shaderInt64 reported to DXVK, which requires it (2.7+) but makes no 64-bit integers
+                                            * on Mali; taken off at vkCreateDevice, a module declaring Int64 refused (Mali r38p1) */
 
 /* vkbQueryServer reply (per physical device). */
 typedef struct vkb_server_pd_info {
@@ -126,6 +129,9 @@ typedef struct vkb_server_pd_info {
     uint32_t perf_src;             /* where the server's value of each performance switch came from (the client's
                                     * 'perf-switches:' line): VKB_PSRC_* in 3 bits at VKB_PSRC_*_SHIFT; 0: the server has
                                     * none (its default), or an older server */
+    uint32_t hud_tap;              /* 1: the server takes vkbHudSlot / vkbHudTap (server_hudtap.c, frame warp v2 route B, dev only:
+                                    * debug.droiddeck.lw = 5); 0: off, or an older server (its reply ends before this) - the client
+                                    * then sends neither */
 } vkb_server_pd_info;
 
 /* vkb_server_pd_info.perf_src */
@@ -233,6 +239,11 @@ typedef struct vkb_hitch_msg {
 /* "hitch threads:" lines the server says per process, for good (server/server_hitch.c); its 65th message says "the rest not" and
  * every later one is dropped, so the client's sampler (client/hitch.c) sends VKB_HITCH_TH_LINES + 1 windows and then stops sampling */
 #define VKB_HITCH_TH_LINES 64u
+/* ... except frames of VKB_HITCH_TH_LONG_MS and longer: up to VKB_HITCH_TH_LONG_LINES more lines of those (their own count; the
+ * sampler then waits for that mark only). 12-10: Cyberpunk's 2,446 ms and 2,151 ms freezes had no line (the 64 spent
+ * on load frames 2 minutes before). Such a window's threshold_ms is the mark it waited for (the frame is that plus th_ms). */
+#define VKB_HITCH_TH_LONG_MS 1000u
+#define VKB_HITCH_TH_LONG_LINES 32u
 
 #define VKB_PRESENT_TIMEOUT_NONE 0xffffffffu
 
@@ -265,6 +276,9 @@ typedef struct vkb_hitch_msg {
  * the client the same way once that branch is on this line) */
 #define VKB_KNOB_SKIP_BINDS_SHIFT 26      /* VKBRIDGE_SKIP_REDUNDANT_BINDS (client/bindskip.c; Elden Ring piece 6) */
 #define VKB_KNOB_SKIP_BINDS_VETO_SHIFT 28 /* ON: the server runs something that needs every bind (asynchronous compile that drops draws): never skip */
+#define VKB_KNOB_BUF_REQS_SHIFT 30       /* ON: a vkCreateBuffer sent with VKB_F_CREATE_REQS gets the buffer's requirements in its reply
+                                          * (server_conn.c vkb_srv_fast_create_reply_buffer); nothing from an older server: the client
+                                          * asks vkGetBufferMemoryRequirements as before. VKBRIDGE_BUF_REQS=0 on the server says OFF */
 #define VKB_KNOB_GET(word, shift) (((word) >> (shift)) & 3u)
 
 /* vkb_server_pd_info.spoof_gpu (once reserved: an older server sends 0, an older client ignores

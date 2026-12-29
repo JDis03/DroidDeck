@@ -71,4 +71,22 @@ typedef struct vkb_wave32_stats {
 int vkb_spv_wave32(const uint32_t *code, size_t size, unsigned shared_limit, uint32_t **out, size_t *out_size, vkb_wave32_stats *st,
                    const char **why);
 
+/* The audit (VKBRIDGE_WAVE32=audit, a log for GPUs where no wave32 row is proven): which subgroup operations a
+ * compute module has and where, the module never changed. op[k]: GroupNonUniform operations by opcode - 333
+ * (Elect .. QuadSwap, names from vkb_spv_wave32_op_name), then Rotate, then the older extensions' ones. */
+enum { VKB_W32_OP_ROTATE = 34, VKB_W32_OP_OTHER = 35, VKB_W32_OPS = 36 };
+typedef struct vkb_wave32_audit {
+    unsigned op[VKB_W32_OPS];
+    unsigned total;    /* subgroup operations in the module */
+    unsigned apart;    /* of them in the entry point where the workgroup may not be together (BroadcastFirst not counted) */
+    unsigned in_calls; /* of them in functions the entry point calls */
+    int placed;        /* 1: every operation's place was found (0: the walk stopped first; apart/in_calls not known) */
+} vkb_wave32_audit;
+
+/* The rewrite's answer as vkb_spv_wave32 gives it (1 would rewrite, 0 nothing to do, -1 *why), no code kept,
+ * and *au filled in. st may be NULL. */
+int vkb_spv_wave32_audit(const uint32_t *code, size_t size, unsigned shared_limit, vkb_wave32_audit *au, vkb_wave32_stats *st,
+                         const char **why);
+const char *vkb_spv_wave32_op_name(unsigned k);
+
 #endif

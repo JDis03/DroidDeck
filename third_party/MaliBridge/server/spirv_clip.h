@@ -27,5 +27,14 @@ int vkb_spv_clip_demote(spv_mod *m, unsigned what, uint32_t loc, const uint32_t 
 /* Fragment side: discard when any of the `n` distances at `loc` is negative. `var` is the module's
  * own input there (a demoted gl_ClipDistance) or 0 for a new one. */
 int vkb_spv_clip_discard(spv_mod *m, uint32_t loc, uint32_t n, uint32_t var);
+/* A fragment shader that only discards on the `n` distances at `loc` (no outputs), for a pipeline
+ * that has none: a depth-only draw must not write depth where the hardware clipper would have cut
+ * the primitive. 0, or -1 (m freed). */
+int vkb_spv_clip_fs(spv_mod *m, uint32_t loc, uint32_t n);
+/* A fragment shader given the clip discard: early fragment tests (D3D11 [earlydepthstencil]) write
+ * depth before the discard runs, so they are dropped when the shader has no other effect the early
+ * test kept from hidden fragments (storage/image writes, atomics). 1 dropped, 0 it had none, -1 kept
+ * (such effects). */
+int vkb_spv_clip_late_tests(spv_mod *m);
 
 #endif

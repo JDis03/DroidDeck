@@ -193,7 +193,7 @@ void vkb_pacer_pw_call(vkb_pacer *p);           /* a vkWaitForPresentKHR on the 
  * thread waited for it, and the swapchain's acquires that waited so far. */
 void vkb_pacer_frame(vkb_pacer *p, uint64_t present_ns, uint64_t done_ns, uint64_t waited_ns, uint64_t acq_total);
 /* Limit pacing (limitpace.c): Steam's frame limit held in a MAILBOX swapchain's presents under gamescope. */
-vkb_limitpace *vkb_lp_create(vkb_swapchain *sc);  /* NULL: VKBRIDGE_LIMIT_PACE=0 */
+vkb_limitpace *vkb_lp_create(vkb_swapchain *sc);  /* NULL: off (the default; VKBRIDGE_LIMIT_PACE=1 = on) */
 void vkb_lp_destroy(vkb_limitpace *p);           /* its summary line, when Steam's limit was on at any point */
 void vkb_lp_limiter_state(vkb_limitpace *p, uint32_t state); /* gamescope_limiter's state (wsi_wayland.c) */
 int vkb_lp_wants_feedback(vkb_limitpace *p);     /* every frame's shown time wanted (the limit on, MAILBOX) */

@@ -11,6 +11,7 @@
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 
 #include "vkb_server_iface.h"
 #include "vkb_proto.h"
@@ -60,6 +61,7 @@ typedef struct vkb_srv_proc {
     int owaiters;                  /* threads in order_wait */
     struct vkb_hitch *hitch;       /* server_hitch.c: what the process's frames spent their time on (VKBRIDGE_HITCH_MS), or NULL */
     uint32_t heap_free_mb;         /* server_presets.c: the default heap cap from the memory free at its first query (MB + 1; 0: not yet; atomic) */
+    int dxvk1;                     /* server_instance.c: an instance of it named the engine DXVK 1.x (server_presets.c heap_follow_free; atomic) */
     int start_short;               /* server_presets.c: it started with less memory free than the default heap cap (atomic; the bridge's
                                     * VK_EXT_memory_budget is offered to it: vkb_emu_membudget_for) */
     uint32_t memb_epoch;           /* server_memory.c memb_fill: the low-memory episode whose one low budget it was already told (atomic) */
@@ -69,7 +71,7 @@ typedef struct vkb_srv_proc {
     /* server_conn.c vkb_srv_count_work: the GPU work the process recorded and sent, counted as each request runs
      * (render pass instances begun, buffer-to-image copies, vkCreateBuffer, queue submits; atomics; server_perf.c
      * prints this window's share on the perf line) */
-    uint64_t wk_rpass, wk_b2i, wk_bufs, wk_submits;
+    uint64_t wk_rpass, wk_b2i, wk_bufs, wk_submits, wk_dwrites; /* wk_dwrites: vkUpdateDescriptorSets writeCounts (server_desccount.h) */
     int fast_create;               /* VKBRIDGE_FAST_CREATE as told at its first vkbQueryServer: 0 not yet, 1 off, 2 on (atomic) */
     int hk_slot;                   /* server_heapkind.c: its slot + 1 in the by-kind memory table (0: not yet; atomic) */
     uint64_t hud_last_ns;          /* server_syncfd.c: Steam's performance overlay (mangoapp): when its last frame's acquire was
@@ -82,11 +84,17 @@ typedef struct vkb_srv_proc {
     uint64_t first_end_ns;         /* server_conn.c: CLOCK_MONOTONIC ns its first connection ended (atomic; 0: none yet): the exit timing lines */
     struct vkb_rts *rts;           /* server_rtsplit.c: where its synchronous requests' time goes (atomic pointer; lazily made) */
     uint64_t last_end_ns;          /* server_conn.c: the same clock, the latest connection end of the process so far (atomic, raised only) */
+    /* server_emu_bcn.c, the learned ASTC block (<cache dir>/astc/learned/<app id>): the block its BC layer chose (0: none yet), its app
+     * id, the BC textures (MB) on record for the game (the file's, then what this process wrote), the learned choice said (atomics) */
+    uint32_t astc_n, astc_rec_mb;
+    int astc_said, astc_low; /* astc_low: MemAvailable under 1 GB seen (this start, or the learned file) */
+    char astc_id[24];
 } vkb_srv_proc;
 
 /* server_rtsplit.c */
 int vkb_rts_period(void);
 void vkb_rts_note(vkb_srv_proc *p, uint32_t cmd, uint64_t order_ns, uint64_t hand_ns, uint64_t reply_ns, uint64_t ahead);
+void vkb_uifps_note(int pid, const char *comm, uint32_t cmd); /* server_uifps.c: the Steam web helper's frame rate for the HUD */
 void vkb_rts_free(vkb_srv_proc *p);
 
 /* The last commands of a replayed stream whose ids a connection keeps for other threads to read (conn->replay_ring). */
@@ -132,6 +140,7 @@ typedef struct vkb_pd_knowledge {
     vkb_server_pd_info info_mode[2]; /* per VKB_MODE_*: the probe's decisions in each mode */
     int per_mode;                 /* info_mode filled (the probe ran) */
     uint32_t subgroup;            /* its subgroupSize (0: not known); built-in presets can be gated on it (server_presets.c) */
+    int no_multiviewport;         /* the driver lacks multiViewport (every Arm Mali): built-in presets can be gated on it ("multiViewport=0") */
     int valid;
 } vkb_pd_knowledge;
 
@@ -159,8 +168,11 @@ typedef struct vkb_srv_table {
     uint32_t id;
     int is_device;
     int zink;                                /* instance: its engine is Mesa's Zink (VKB_EMU_BGR10_VTX) */
+    int zink_steam;                          /* instance: Zink for Steam's own windows (app steam or steamwebhelper; gs_hide on a Maleoon 910) */
     int vkd3d;                               /* instance: its engine is vkd3d-proton (server_emu_sparse.c) */
     int dxvk;                                /* instance: its engine is DXVK (VKB_EMU_MEM_BUDGET) */
+    int vkd3d_share;                         /* instance: vkd3d-proton that shares the CBV storage-buffer set with raw SSBOs
+                                                (engineVersion bit VKB_VKD3D_SHARE_MARK; server_ssbo.c) */
     VkPhysicalDevice membudget_pd;           /* instance: the device whose VK_EXT_memory_budget the server answers (server_memory.c) */
     int promote_ui;                          /* instance: gamescope's - Vulkan promotion even where untested (server_promote.c) */
     vkb_srv_proc *proc;
@@ -177,6 +189,9 @@ typedef struct vkb_srv_table {
     struct vkb_emu_device *emu;
     struct vkb_pcache *pcache;               /* server_pcache.c */
     struct vkb_lazypipe *lazypipe;           /* server_lazypipe.c (VKBRIDGE_LAZY_PIPES=1) */
+    VkPipelineStageFlags bx_dst;             /* server_bxdst.c: our catch-all barriers' exact destination (0: ALL_COMMANDS) */
+    void *bx_census;                         /* server_bxdst.c: VKBRIDGE_BARRIER_CENSUS=1's counts */
+    struct vkb_c2a *c2a;                     /* server_c2a.c (VKBRIDGE_NMSENC_FUSE=1) */
     struct vkb_dsmap *dsmap;                 /* server_dsmap.c */
     struct vkb_spvfix *spvfix;               /* server_spvfix.c */
     struct vkb_nulldesc *nulldesc;           /* server_nulldesc.c */
@@ -190,7 +205,11 @@ typedef struct vkb_srv_table {
     struct vkb_vpreplay *vpreplay;           /* server_vpreplay.c (GitHub #72, MK-51) */
     struct vkb_recipe *recipe;               /* server_recipe_layer.c (VKBRIDGE_RECIPE) */
     uint64_t engine_fp;                      /* instance: its engine's name + version hashed (the recipe's fingerprint) */
+    void *inst_wire;                         /* instance: its create info as the client sent it, wire-encoded (W2 S2: the recipe's .dev) */
+    size_t inst_wire_len;
     struct vkb_timeline *timeline;           /* server_timeline.c (VKB_EMU_TIMELINE) */
+    struct vkb_semshare *semshare;           /* server_semshare.c: OPAQUE_FD timelines shared within the device */
+    vkb_dispatch vmawatch_next;              /* server_vmawatch.c: the calls beneath its refusals */
     struct vkb_dab_dev *dab;                 /* server_dmabuf_ahb.c (VKB_EMU_DMABUF_AHB) */
     PFN_vkGetPhysicalDeviceFeatures2 vidyn_f2; /* instance: the feature query beneath server_vidyn.c's */
     /* instance: the queries beneath the promotion's (server_promote.c): fp16_hide's and the imitations' */
@@ -211,6 +230,8 @@ typedef struct vkb_srv_table {
     /* device: VK_EXT_device_fault for the loss record (server_lostlog.c): 1 enabled, 2 imitated (host tests), 0 not
      * offered (or off), -1 refused at vkCreateDevice (made without it), -2 listed without its deviceFault feature */
     int device_fault;
+    /* device: its key in server_memreport.c (VK_EXT_device_memory_report), 0 when the driver does not report (or it is off) */
+    uint32_t memreport;
     /* device: pipelineCreationCacheControl on at vkCreateDevice (the app's or turned on by the server where the driver has it):
      * the compile guard may ask for a pipeline-cache hit on the calling thread first (server_guard.c pcc_try) */
     int pcc;
@@ -218,10 +239,22 @@ typedef struct vkb_srv_table {
     int teardown_faulted; /* instance: a lost device of it faulted in its teardown (server_conn.c device_cleanup): left as it is */
     struct vkb_ssbo_inst *ssbo_inst;         /* instance: VKBRIDGE_SSBO_ALIGN's queries (server_ssbo.c) */
     struct vkb_ssbo_dev *ssbo_dev;           /* device: its bind counts */
+    struct vkb_ssbo_offer *ssbo_offer;       /* instance: the Performance Plus offer's record for its process, or NULL */
+    struct vkb_ssbo_offer_dev *ssbo_offer_dev; /* device: its texel buffer views counted for the offer */
+    /* instance: the queries beneath msaa2_as_4's (server_errata_msaa.c) */
+    PFN_vkGetPhysicalDeviceProperties msaa_p1;
+    PFN_vkGetPhysicalDeviceProperties2 msaa_p2;
+    PFN_vkGetPhysicalDeviceImageFormatProperties msaa_if1;
+    PFN_vkGetPhysicalDeviceImageFormatProperties2 msaa_if2;
+    PFN_vkGetPhysicalDeviceSparseImageFormatProperties msaa_sp1;
+    PFN_vkGetPhysicalDeviceSparseImageFormatProperties2 msaa_sp2;
 } vkb_srv_table;
 
 /* server_main.c */
 extern PFN_vkGetInstanceProcAddr vkb_gipa;
+/* A driver library without a loader (server_icd.c): its vk_icdGetInstanceProcAddr behind the loader's
+ * part, or NULL where it has no loader-ICD interface. */
+PFN_vkGetInstanceProcAddr vkb_icd_entry(void *lib, const char *lib_name);
 extern vkb_dispatch vkb_global_dt;
 extern int vkb_verbose;
 
@@ -284,9 +317,25 @@ typedef struct vkb_srv_stuck_req {
 } vkb_srv_stuck_req;
 int vkb_srv_stuck(double min_s, vkb_srv_stuck_req *out, int max); /* server_conn.c: requests stuck that wait by no design */
 int vkb_srv_end_proc(int pid, const char *why);                   /* server_conn.c: a program's session ended, the driver untouched */
+int vkb_srv_end_stuck(int pid, double after_s); /* server_conn.c: an ended program's threads still in the driver: named, its memory given back */
 void vkb_lost_fault(int sig, const void *addr, uintptr_t pc, const char *lib, const char *lib_name, uintptr_t lib_off);
+/* server_lost.c: the driver's event threads ("mali-event-hand") each device's vkCreateDevice started (server_instance.c, around
+ * the driver's call): a fault on one with no device lost ends only that device's program (vkb_lost_fault). */
+typedef struct vkb_evsnap {
+    int on;            /* listed (Arm's driver, or the host imitation): the window's lock is held between begin and end */
+    int unlocked;      /* the lock was not got in 2 s: the driver's call ran outside the window (counted, so the holder notes nothing) */
+    unsigned gen0;     /* creates that missed the lock, at the window's start */
+    int n_before, before[128];
+    int n_now, now[128]; /* every event thread at the window's end: each must be in the map or new (else the map is not trusted) */
+    int n_new, fresh[8];
+    void *imi;         /* host imitation: the imitated event thread started in the window */
+} vkb_evsnap;
+void vkb_lost_evmap_begin(vkb_evsnap *s, int arm, const vkb_srv_proc *p);
+void vkb_lost_evmap_end(vkb_evsnap *s, PFN_vkGetPhysicalDeviceQueueFamilyProperties query, VkPhysicalDevice pd);
+void vkb_lost_evmap_assign(vkb_srv_table *t, vkb_evsnap *s); /* t registered: its threads noted (t NULL: the create failed) */
 void vkb_crash_log_raw(const char *line, size_t n); /* server_main.c: a line from the crash handler */
 int vkb_crash_frames(char *out, size_t cap, void *ucontext); /* server_crashsym.c: "crash-frame #NN pc ... (BuildId: ...)" lines */
+int vkb_crash_abort_caller(void *ucontext, char *name, size_t cap); /* server_crashsym.c: the module that called abort() */
 void vkb_crashctx_test_init(vkb_srv_table *t); /* VKBRIDGE_TEST_CRASH_CMD (host tests) */
 /* server_conn.c, for the crash line: the client this thread serves (NULL: none), and the calls
  * other connection threads are inside of ("" if none). */
@@ -325,6 +374,14 @@ const uint32_t *vkb_code_words(const vkb_code *c);
 size_t vkb_code_size(const vkb_code *c);
 int vkb_code_shared(void);
 void vkb_code_stats(uint64_t *held, uint64_t *unique, uint64_t *refs); /* bytes of every entry, of the distinct code, references */
+/* server_codefile.c: the deferred creates' shader code in a file beside the program's .vkpc (VKBRIDGE_LAZY_CODEFILE=1) */
+typedef struct vkb_codefile vkb_codefile;
+vkb_codefile *vkb_codefile_open(const char *vkpc_path);                     /* <name>.code, shared by the process's devices; NULL: none */
+void vkb_codefile_close(vkb_codefile *f);                                   /* synced; closed with its last user */
+uint64_t vkb_codefile_put(vkb_codefile *f, const uint32_t *code, size_t size); /* its record (found or appended), 0: keep it in RAM */
+int vkb_codefile_read(vkb_codefile *f, uint64_t rec, uint32_t *buf, size_t size); /* 0, or -1: the record did not check (marked bad) */
+void vkb_codefile_sync(vkb_codefile *f);                                    /* appended records made durable */
+void vkb_codefile_line(vkb_codefile *f, unsigned dev, const char *when);
 /* server_spvmemo.c: the shader code memo - answers the layers work out from a module's code, kept per distinct code (found by a
  * hash, then every byte compared). A layer beneath it gets the entry's own copy of the code for the call; vkb_spv_memo_at(code, size)
  * is that entry when `code` is such a copy pinned for the running call on this thread (a pointer compare), else NULL. */
@@ -351,9 +408,12 @@ uint64_t vkb_lazy_modules_live(void);
 int vkb_guard_mem_faults(const vkb_srv_table *t); /* memory faults contained on this device so far */
 void vkb_guard_fault(int sig, void *addr, int code, uintptr_t pc, void *uc); /* crash handler: jumps back into a guarded driver call, if any */
 /* crash handler, an uncontained fault: the pipeline compiles in flight become crash suspects for the next start (stuck-pipelines x=1) */
-void vkb_guard_crash_suspects(int sig, const char *lib, int in_call);
+void vkb_guard_crash_suspects(int sig, const char *lib, int in_call, int drv_abort);
 /* crash handler: the driver's own "mali-compiler" thread faulted: stopped where it is (returns when that does not apply, or when let go to die) */
-void vkb_guard_compiler_park(int sig, const void *addr, uintptr_t pc, const char *lib, const char *lib_name, uintptr_t lib_off);
+void vkb_guard_compiler_park(int sig, const void *addr, uintptr_t pc, const char *lib, const char *lib_name, uintptr_t lib_off, int drv_abort);
+int vkb_guard_driver_abort_may(void); /* crash handler, before the stack walk: an abort here could be the driver's */
+int vkb_guard_driver_abort(const char *caller); /* crash handler: 1 when abort()'s caller is the GPU driver and that is handled as its fault */
+void vkb_guard_abort_fault(int sig, void *addr, int code, uintptr_t pc, void *uc); /* crash handler: a driver abort inside a compile: as vkb_guard_fault */
 /* fn(arg) armed like a driver compile (the startup probe): a fault in it, or a run past limit_s
  * (0: VKBRIDGE_COMPILE_TIMEOUT_S, < 0: none), jumps back; *sig: the fault's signal. */
 enum { VKB_GUARD_DONE = 0, VKB_GUARD_CRASHED = 1, VKB_GUARD_TIMED_OUT = 2 };
@@ -482,6 +542,9 @@ int vkb_bc_fast_gate(const char *deviceName, int *explicit_env);
  * could not set up), 0 no result (not run yet, skipped, the probe off). *failed: its failed cases (VKB_SSBO_CASE_*);
  * detail: "<status>: <what it saw>". */
 #define VKB_SSBO_DETAIL 480
+/* vkd3d-proton builds whose raw SRV/UAV storage buffers share the CBV storage-buffer set (mb_ssbo_share) set this bit of
+ * engineVersion (a patch number no release reaches); the bridge clears it before the driver sees the instance */
+#define VKB_VKD3D_SHARE_MARK 0x800u
 #define VKB_SSBO_CASE_CONTROL 1u /* offsets the driver allows */
 #define VKB_SSBO_CASE_SET16 2u   /* 16, 32, 48 past a 256-byte boundary through a descriptor set write */
 #define VKB_SSBO_CASE_DYN16 4u   /* ... through dynamic offsets */
@@ -536,7 +599,7 @@ int vkb_report_frames(uint64_t *presents, double *t_last); /* busiest live proce
  * (bits 0-4) | 0x40 destroy/free | 0x80 measured; run_request brackets such a handler with begin/end. */
 extern uint8_t vkb_hk_cmd[];
 long vkb_hk_begin(uint8_t hk);
-void vkb_hk_end(uint8_t hk, vkb_srv_proc *p, long before_kb);
+void vkb_hk_end(uint8_t hk, vkb_srv_proc *p, long before_kb, int refused); /* refused: the create answered an error (no object) */
 extern __thread char vkb_hk_detail[200]; /* server_heapkind.c: what the running call made, for its "bigcall:" line */
 void vkb_hk_proc_gone(vkb_srv_proc *p); /* a client ended: its leftovers leave the memkind counts, its slot is freed */
 long vkb_hk_anon_kb(void);
@@ -551,6 +614,8 @@ void vkb_hk_init(void);    /* server_heapkind.c: once, after <cache dir>/env is 
 typedef struct { long long heap_b; long anon_kb; double t0; } vkb_mem_end;
 /* server_memory.c: where the 'mem-live' file goes (the socket's directory); set once, before the memory thread starts */
 void vkb_mem_live_dir(const char *socket_path);
+/* the folder of the server's socket (mem-live, display-hz, perf-cap live there); "" before vkb_mem_live_dir */
+const char *vkb_mem_live_dir_get(void);
 void vkb_mem_end_begin(vkb_mem_end *e);
 void vkb_mem_end_say(const vkb_mem_end *e, uint32_t id, const char *why);
 void vkb_mem_device_test_hold(uint32_t id, int on);
@@ -593,6 +658,9 @@ void vkb_cmdtrim_device_init(vkb_srv_table *t);
 void vkb_cmdtrim_device_destroy(vkb_srv_table *t); /* from vkb_children_device_destroy, before the pools go */
 unsigned vkb_cmdtrim_tick(int tight);               /* the memory thread, every 5 s */
 long vkb_cmdtrim_pools(void);
+/* server_cbreuse.c: how the client re-submits its recordings (VKBRIDGE_CBREUSE=1, log only, off by default) */
+void vkb_cbreuse_device_init(vkb_srv_table *t);
+void vkb_cbreuse_device_destroy(vkb_srv_table *t); /* from vkb_children_device_destroy, before the pools go */
 /* The version offered and the driver's for a GPU, and what the next version lacks; 0: not known */
 int vkb_promote_describe(const uint8_t uuid[VK_UUID_SIZE], uint32_t *offered, uint32_t *drv, const char **missing);
 void vkb_promote_write_apps_file(void);           /* <cache dir>/apps-vulkan, after the self-test */
@@ -600,6 +668,11 @@ void vkb_promote_write_apps_file(void);           /* <cache dir>/apps-vulkan, af
 /* server_spvfix.c */
 void vkb_spvfix_device_init(vkb_srv_table *t);
 void vkb_spvfix_device_destroy(vkb_srv_table *t);
+/* server_wlsauto.c: the shared-memory guard learned from a game's own GPU faults (VKBRIDGE_WLS_AUTO=1; off by default) */
+extern int vkb_wlsauto_on;                                                       /* fault addresses are looked for */
+int vkb_wlsauto_device(vkb_srv_table *t, const VkPhysicalDeviceProperties *p);  /* 1: this process has learned it */
+void vkb_wlsauto_fault(const int *pids, int n, uint64_t va, uint32_t status);   /* the game processes a fault line may be of */
+void vkb_wlsauto_frames(int pid);                                                /* a perf window of pid with frames */
 /* host tests: VKBRIDGE_FAKE_MISSING=ycbcrcompute, beneath every layer (before the crash guard) */
 void vkb_spvfix_fake_init(vkb_srv_table *t);
 /* a compute pipeline the driver refused: the first is logged with its layout's YCbCr samplers */
@@ -645,6 +718,9 @@ enum {
     VKB_ERRATUM_VS_VPINDEX,      /* MK-50 Mali-G615 r44p1: a ViewportIndex written by the vertex shader ignored (issue #72) */
     VKB_ERRATUM_VP_REPLAY,       /* MK-51 the same driver: such draws replayed once per viewport (server_vpreplay.c), MK-50's hide steps aside */
     VKB_ERRATUM_DTEST_NEVER,     /* MK-52 Mali: a depth test off with compare op NEVER still discards every fragment (reported in DroidDeck PR #3102) */
+    VKB_ERRATUM_UNWRITTEN_RT,    /* MK-53 Mali-G925: colour attachments a fragment shader has no output for (write mask on) read 0 after the pass (RE3 DX12 black) */
+    VKB_ERRATUM_AHB_TWIN,        /* PR #35: r32p1 has no requirements or layout for an unbound AHardwareBuffer image */
+    VKB_ERRATUM_MSAA2_AS_4,      /* PR #35: 1x/4x MSAA only; 2x asked anyway (DXVK's D3D9) is made 4x */
     VKB_ERRATUM_EXAMPLE,         /* a no-op, the pattern of a fix */
     VKB_ERRATA_COUNT
 };
@@ -687,6 +763,11 @@ uint64_t vkb_spv_app_hash(const uint32_t *code, size_t size);
 uint64_t vkb_spv_code_hash(const uint32_t *code, size_t size);
 int vkb_errata_parse_version(const char *s, uint32_t *r, uint32_t *p, int *beta); /* r<major>p<minor> in s */
 const char *vkb_errata_hidden_ext(const vkb_srv_table *inst, VkPhysicalDevice pd); /* an erratum's hidden device extension */
+int vkb_errata_imitated(int id); /* host builds: VKBRIDGE_ERRATA_IMITATE names erratum id */
+/* msaa2_as_4 (PR #35, server_errata_msaa.c): 1 when this physical device's clients are offered 2x
+ * MSAA made as 4x (inst: its instance's table) - the erratum's decision; the instance's queries */
+int vkb_errata_msaa2_on(const vkb_srv_table *inst, VkPhysicalDevice pd, char *why, size_t cap);
+void vkb_errata_msaa_instance_install(vkb_srv_table *inst);
 
 /* server_vidyn.c: VK_EXT_vertex_input_dynamic_state for Zink. The mode on a physical device: off
  * (the client sees the driver's, or nothing), native (the driver's) or emulated (the server's). */
@@ -714,9 +795,38 @@ void vkb_vpreplay_device_destroy(vkb_srv_table *t);
  * destroy after the async layer's (frees). vkb_bg_compile: this thread compiles ahead for the recipe (the guard counts no
  * strike for its crashes and retries nothing, the hitch lines leave it out, the pipeline cache counts it apart);
  * vkb_bg_crashed: the guard contained a crash of such a compile. */
-void vkb_recipe_device_init(vkb_srv_table *t);
+void vkb_recipe_device_init(vkb_srv_table *t, const void *dev_wire, size_t dev_len);
+/* W2 S2 (server_warm.c): the warm replay's end. 1 when the device's replay has ended (summary: "made A, already cached B, failed C"
+ * ; why: why it stopped, NULL when it ran to its end), 0 while it runs, -1 when the device has no replay (why in summary) */
+int vkb_recipe_replay_result(vkb_srv_table *t, char *summary, size_t cap, const char **why);
+/* server_warm.c: '<cache dir>/warm' (one game key a line) starts a warm replay of that game's recipe with no game running; any other
+ * client's hello stops it */
+void vkb_warm_start(const char *sock_path);
+void vkb_warm_client_hello(const char *pkey);
+int vkb_warm_stopping(void);
+int vkb_warm_handing_over(void);                    /* the stop is the game's own cache opening */
+void vkb_warm_handover(const char *key, unsigned dev_id, uint64_t dfp); /* the game's cache open waits for the warm file */
+int vkb_warm_take_cut(const char *key, uint64_t fp, unsigned dev_id);   /* 1: a warm for (key, fp) stopped mid-way by hand-over, pending: this device finishes it */
+void vkb_warm_cut_hold(const char *key, uint64_t fp, unsigned dev_id);  /* a partial warm taken in from a file: held pending the same way */
+int vkb_warm_cut_end(const char *key, uint64_t fp, unsigned dev_id, int finished); /* the holder ends; 1: not finished, stays pending */
+void vkb_warm_note_fp(const char *dir, const char *key, uint64_t fp);                     /* the warm device's recipe fp -> <dir>/<key>.warm.fp */
+int vkb_warm_fp_ok(const char *dir, const char *key, uint64_t fp, uint64_t *want);       /* 1 this device may take the warm file (no fp file, or the same fp) */
+unsigned vkb_recipe_key_live(const char *dir, const char *key);                            /* key's game device alive (its id) */
+int vkb_warm_launch(void);                                                                  /* the warm request came from the launch tap */
+int vkb_warm_running_key(const char *key);                                                 /* the warm replay of key runs */
+void vkb_warm_set_only(int on);   /* --warm-only: warm the request, save, exit when nothing is left */
+int vkb_warm_app_stop(void);       /* the stop is the app's SIGUSR1 */
+void vkb_warm_signal_stop(void);   /* SIGUSR1 (async-signal-safe): stop the warm cleanly, then exit (warm-only) */
+uint64_t vkb_recipe_dev_fp(vkb_srv_table *t);                                            /* a device's recipe fingerprint (server_recipe_layer.c) */
 void vkb_recipe_device_start(vkb_srv_table *t); /* the replay thread, once every layer of the device is installed */
+void vkb_recipe_perf_window(int pid, uint64_t frames, uint64_t rpasses, double secs); /* a perf window (server_perf.c): phase 2 stops when the game plays */
 void vkb_recipe_device_stop(vkb_srv_table *t);
+void vkb_recipe_warm_list_write(void); /* after a warm replay's device went: what its files hold, for the next warm (server_warm.c) */
+const char *vkb_pcache_warm_base(vkb_srv_table *t);
+uint64_t vkb_pcache_warm_files_hash(const char *base);
+int vkb_pcache_warm_all_saved(void);
+int vkb_pcache_warm_game_file(const char *base, char *out, size_t cap);
+uint64_t vkb_pcache_took_warm(vkb_srv_table *t, char *base, size_t cap);
 void vkb_recipe_device_destroy(vkb_srv_table *t);
 extern __thread int vkb_bg_compile;
 extern __thread int vkb_bg_crashed;
@@ -735,6 +845,7 @@ void vkb_errata_fp16_device_create_info(vkb_srv_table *inst, VkPhysicalDevice pd
  * included) and the process one of VKBRIDGE_GS_HIDE_PROCS; why (may be NULL) gets the reason */
 int vkb_errata_gs_hidden(const vkb_srv_table *inst, VkPhysicalDevice pd, char *why, size_t cap);
 int vkb_errata_gs_driver(const vkb_srv_table *inst, VkPhysicalDevice pd, char *why, size_t cap); /* the driver half alone */
+int vkb_errata_gs_maleoon(const vkb_srv_table *inst, VkPhysicalDevice pd, char *why, size_t cap); /* Huawei's Maleoon 910, for zink_steam instances */
 int vkb_errata_gs_process(const vkb_srv_proc *p);    /* the process half alone: its name is in the list */
 void vkb_errata_gs_instance_install(vkb_srv_table *inst); /* over every other query wrapper: last */
 void vkb_errata_gs_device_create_info(vkb_srv_table *inst, VkPhysicalDevice pd, VkDeviceCreateInfo *ci);
@@ -774,10 +885,21 @@ void vkb_pvsusp_device_init(vkb_srv_table *t);
 int vkb_pvsusp_report(uint64_t *parts); /* report row: 1 on (parts so far), 0 off on a Mali, -1 never installed */
 void vkb_pvsusp_device_destroy(vkb_srv_table *t);
 /* server_noattach.c: renderings with no attachments reach the driver at the size their draws use (VKBRIDGE_NOATTACH_CLAMP=0 off) */
+void vkb_mtkleak_after_create(vkb_srv_table *inst, VkPhysicalDevice pd, VkDevice dev); /* server_mtkleak.c: MediaTek leak tracker reset */
+void vkb_mtkleak_device_init(vkb_srv_table *t);   /* server_mtkleak.c: host imitation of its fault (VKBRIDGE_TEST_MTKLEAK=imitate) */
+void vkb_mtkleak_device_gone(VkDevice d);
+unsigned long vkb_mtkleak_imitated_faults(void);
 void vkb_fsrstrip_device_init(vkb_srv_table *t);   /* server_fsrstrip.c: null-view shading-rate structs (vkd3d on G925/G720) */
 void vkb_fsrstrip_device_destroy(vkb_srv_table *t);
+void vkb_storecensus_device_init(vkb_srv_table *t);   /* server_storecensus.c: VKBRIDGE_STORE_CENSUS=1 counts dead attachment stores, log only */
+void vkb_storecensus_device_destroy(vkb_srv_table *t);
 void vkb_barrierpin_device_init(vkb_srv_table *t);    /* server_barrierpin.c: the barrier store for Arm's deferred barriers */
 void vkb_barrierpin_device_destroy(vkb_srv_table *t);
+void vkb_layersplit_device_init(vkb_srv_table *t);    /* server_layersplit.c: barriers over 16 changed layers cut for Arm's driver */
+void vkb_layersplit_device_destroy(vkb_srv_table *t);
+void vkb_pooltrim_device_init(vkb_srv_table *t);      /* server_pooltrim.c: vkTrimCommandPool when a pool's recorded size falls back */
+void vkb_pooltrim_cb_recorded(VkCommandBuffer cb, size_t bytes); /* a replayed vkEndCommandBuffer of that many stream bytes */
+int vkb_pooltrim_on(const vkb_srv_table *t);          /* the trims on for the device (scratch descriptor pools too) */
 /* server_barrierpin.c, the barrier store: the replay decodes vkCmdPipelineBarrier2 / vkCmdSetEvent2 / vkCmdWaitEvents2 of a command
  * buffer Arm's driver defers them in (begun with SIMULTANEOUS_USE) into storage that command buffer owns until its next recording,
  * its free, its pool's destroy or the device's end. mode per device: 0 off, 1 SIMULTANEOUS_USE command buffers, 2 every one. */
@@ -804,6 +926,13 @@ extern int vkb_cubefold_live[VKB_MAX_TABLES]; /* a device has folded pipelines: 
 int vkb_cubefold_wanted(void);
 void vkb_cubefold_device_init(vkb_srv_table *t, int multiview_on); /* outermost */
 void vkb_cubefold_device_destroy(vkb_srv_table *t);
+/* server_layer8.c: renderings of more than 8 layers with Layer-writing draws drawn as 8-layer parts (Arm's driver drops layers 8+; VKBRIDGE_LAYER8=1) */
+extern __thread int vkb_layer8_chunk;        /* the part being replayed (server_conn.c), -1: none */
+extern int vkb_layer8_live[VKB_MAX_TABLES];
+void vkb_layer8_device_init(vkb_srv_table *t); /* outermost */
+void vkb_layer8_device_destroy(vkb_srv_table *t);
+int vkb_layer8_plan(vkb_srv_table *t, VkCommandBuffer cb, const uint8_t *s, size_t len, size_t at, struct vkb_arena *arena, size_t *end);
+int vkb_layer8_state_cmd(uint32_t id);
 struct vkb_arena;
 void vkb_cubefold_scan(vkb_srv_table *t, VkCommandBuffer cb, const uint8_t *stream, size_t len, struct vkb_arena *arena);
 int vkb_noattach_report(uint64_t *clamped, uint64_t *restarts); /* report row: 1 installed/clamped, -1 never */
@@ -811,12 +940,31 @@ int vkb_noattach_report(uint64_t *clamped, uint64_t *restarts); /* report row: 1
 void vkb_relaxed_device_init(vkb_srv_table *t);
 void vkb_relaxed_device_destroy(vkb_srv_table *t);
 void vkb_perf_gpu_read(int *busy, double *mhz); /* server_perf.c: sysfs GPU busy % and MHz, -1 = not readable */
+/* server_pvdepth.c (errata pv_depth_nearest, PowerVR): depth comparison samplers NEAREST where depth formats lack linear filtering */
+void vkb_pvdepth_device_init(vkb_srv_table *t);
+void vkb_pvdepth_device_destroy(vkb_srv_table *t); /* one summary line: comparison samplers made NEAREST */
 void vkb_hang_device_destroy(vkb_srv_table *t);
 
 /* server_afbc.c: the never-UAV audit (log only, VKBRIDGE_UAV_AUDIT=0 off) and AFBC recovery (VKBRIDGE_AFBC_RECOVER, test switch) */
 int vkb_afbc_recover_wanted(void);
 void vkb_afbc_device_init(vkb_srv_table *t);
 void vkb_afbc_device_destroy(vkb_srv_table *t);
+int vkb_texcompress_wanted(void);
+/* texture working-set census (server_texcensus.c): off unless VKBRIDGE_TEXCENSUS=1 */
+void vkb_texcensus_device_init(vkb_srv_table *t);
+/* server_texlazy.c: TEXLAZY (VKBRIDGE_TEXLAZY, off by default): sampled-only textures get their GPU memory at their first use */
+void vkb_texlazy_device_init(vkb_srv_table *t);
+void vkb_texlazy_device_destroy(vkb_srv_table *t);
+extern int vkb_texlazy_used; /* some device has it on */
+int vkb_texlazy_mem_free(vkb_srv_table *t, VkDeviceMemory mem); /* 1: stand-in memory (its real part freed); never hand it to the driver */
+const vkb_dispatch *vkb_texlazy_below(vkb_srv_table *t);
+#define VKB_TEXLAZY_FAKE_MEM(m) (__atomic_load_n(&vkb_texlazy_used, __ATOMIC_RELAXED) && ((uint64_t)(uintptr_t)(m) >> 48) == 0x7ea1ull)
+void vkb_texcompress_device_init(vkb_srv_table *t);
+int vkb_halftex_wanted(void);                   /* server_halftex.c: VKBRIDGE_HALFTEX (automatic under 9 GB) */
+void vkb_halftex_device_init(vkb_srv_table *t);
+void vkb_halftex_device_destroy(vkb_srv_table *t);
+void vkb_texcompress_device_destroy(vkb_srv_table *t);
+int vkb_texcompress_summary(char *out, size_t cap);
 /* server_gpuprof.c */
 int vkb_gprof_wanted(void); /* VKBRIDGE_GPU_PROF */
 /* The self-arming profile (server_gpuprof.c auto; VKBRIDGE_GPU_PROF_AUTO=0 off): server_perf.c's finished windows (verdict NULL: no
@@ -836,12 +984,17 @@ void vkb_pldedup_device_destroy(vkb_srv_table *t);
 /* server_nulldesc.c */
 void vkb_nulldesc_device_init(vkb_srv_table *t);
 /* server_descrec.c: what a template update handed the driver, for the crash line (PowerVR web helper faults) */
+void vkb_viewguard_device_init(vkb_srv_table *t);
+void vkb_viewguard_device_destroy(vkb_srv_table *t);
 void vkb_descrec_device_init(vkb_srv_table *t);
 void vkb_descrec_device_destroy(vkb_srv_table *t);
 int vkb_descrec_describe(char *buf, size_t cap);
+int vkb_descrec_nulls_line(uint32_t id, char *buf, size_t cap); /* the hang record's count of nulls the driver got itself */
 /* server_qcopy.c: PowerVR, a replayed vkCmdCopyQueryPoolResults checked against its pool and buffer (web helper faults) */
 void vkb_qcopy_device_init(vkb_srv_table *t);
 int vkb_qcopy_describe(char *buf, size_t cap);
+void vkb_rprec_device_init(vkb_srv_table *t);
+int vkb_rprec_describe(char *buf, size_t cap);
 /* server_children.c: what the driver made a query pool (kind 0) or buffer (kind 1) with, for server_qcopy.c */
 int vkb_children_lookup(VkDevice dev, int kind, uint64_t h, uint64_t *val);
 int vkb_children_pvr(VkDevice dev);
@@ -853,9 +1006,31 @@ void vkb_ssbo_instance_install(vkb_srv_table *t); /* over every layer's property
 void vkb_ssbo_instance_destroy(vkb_srv_table *t);
 void vkb_ssbo_device_init(vkb_srv_table *t);
 void vkb_ssbo_device_destroy(vkb_srv_table *t);
+/* server_perf.c: a finished perf window of a presenting process (verdict NULL: no frames), for the Performance Plus offer */
+void vkb_ssbo_window(int pid, const char *verdict, int busy);
+extern int vkb_ssbo_learn_on;                                   /* a process runs on a learned Performance Plus */
+void vkb_launch_id(int pid, char *out, size_t cap);              /* which launch of a game a process belongs to */
+void vkb_ssbo_shown(int pid, uint64_t frames);                  /* frames of pid in the last second */
+void vkb_ssbo_frames(int pid);                                  /* a perf window of pid with frames */
+void vkb_ssbo_presentable(int pid); /* a presentable (dma-buf) image of pid: a learned start is pending from there (server_ssbo.c) */
+void vkb_ssbo_fault(const int *pids, int n, const char *what);  /* a GPU fault / device lost of these processes */
 int vkb_ssbo_wanted_anywhere(void);               /* the switch server-wide or in a preset file (the probe runs) */
 uint32_t vkb_ssbo_test_driver_align(void);        /* the seam's value, 0: none */
 uint32_t vkb_ssbo_driver_align(uint32_t real);    /* the driver's value as the bridge takes it (the seam applied) */
+
+/* server_cbcount.c: host tests, the driver's command buffers counted beneath every layer (VKBRIDGE_TEST_CBCOUNT=1) */
+void vkb_cbcount_device_init(vkb_srv_table *t);
+void vkb_cbcount_device_destroy(vkb_srv_table *t);
+/* server_livecount.c: the driver's live objects per kind (log only; VKBRIDGE_LIVECOUNT=0 off) */
+void vkb_livecount_device_init(vkb_srv_table *t);
+void vkb_livecount_device_end(vkb_srv_table *t);     /* its line, at the start of the device's teardown */
+void vkb_livecount_device_destroy(vkb_srv_table *t); /* after the teardown's destroys */
+void vkb_livecount_log(void);                        /* every device's counts (server_vmawatch.c's watch thread) */
+int vkb_livecount_every(void);                       /* VKBRIDGE_LIVECOUNT_EVERY seconds (host tests), 0: none */
+
+/* server_cbpool.c: driver command buffers lent from a list per device (VKBRIDGE_CBPOOL=1) */
+void vkb_cbpool_device_init(vkb_srv_table *t);
+void vkb_cbpool_device_destroy(vkb_srv_table *t);
 
 /* server_bvmap.c */
 void vkb_bvmap_device_init(vkb_srv_table *t);
@@ -876,6 +1051,22 @@ void vkb_descgrow_device_destroy(vkb_srv_table *t);
 void vkb_dsmap_device_destroy(vkb_srv_table *t);
 
 /* server_pcache.c */
+/* Steam's shader pre-caching processes key their cache "<game key>.run" / "<game key>.dl" (client/conn.c pcache_key):
+ * the length of the game key before that suffix, or 0 for any other key (a game's own, whatever '.' it holds) */
+static inline size_t vkb_pkey_warm_len(const char *key)
+{
+    size_t n = strlen(key);
+    if (n > 4 && !strcmp(key + n - 4, ".run")) return n - 4;
+    if (n > 3 && !strcmp(key + n - 3, ".dl")) return n - 3;
+    if (n > 5 && !strcmp(key + n - 5, ".warm")) return n - 5; /* W2 S2: the server's own warm replay with no game (server_warm.c) */
+    return 0;
+}
+/* the server's own warm replay's key ("<game key>.warm", server_warm.c): the game key's length, else 0 */
+static inline size_t vkb_pkey_warm_game_len(const char *key)
+{
+    size_t n = strlen(key);
+    return n > 5 && !strcmp(key + n - 5, ".warm") ? n - 5 : 0;
+}
 void vkb_pcache_set_dir(const char *dir);
 const char *vkb_pcache_dir(void);
 
@@ -920,12 +1111,27 @@ void vkb_pcache_late_end(vkb_srv_table *t, VkPipelineCache cache); /* a cut comp
 void vkb_pcache_stats(uint64_t *pipelines, uint64_t *bytes);
 void vkb_pcache_bound(uint64_t pipeline);       /* a pipeline the command stream binds (RAMSPLIT-RE8 count) */
 uint64_t vkb_pcache_bound_count(int *full);   /* different pipelines bound so far; *full: the count stopped */
+/* RAMCENSUS (server_ramcensus.c, VKBRIDGE_RAM_CENSUS=1, log only) on the lazy pipelines count's table: census_kind marks the app's
+ * new pipelines graphics or compute (putting ones the table did not get; returns how many it could not hold), census_gone marks a
+ * destroy and returns the flags it had (-1: not in the table), census_pipes counts the live ones by [graphics, compute, not marked]
+ * [never bound, bound] (0: no table on t) */
+#define VKB_PCC_BOUND 4u
+#define VKB_PCC_GRAPHICS 8u
+#define VKB_PCC_COMPUTE 16u
+uint32_t vkb_pcache_census_kind(vkb_srv_table *t, const VkPipeline *h, uint32_t n, int compute);
+int vkb_pcache_census_gone(vkb_srv_table *t, VkPipeline h);
+int vkb_pcache_census_pipes(vkb_srv_table *t, uint64_t live[3][2]);
+/* server_ramcensus.c: ramcensus: lines (M1 transient candidates, M2 never-bound pipelines, M3 host-visible memory); off by default */
+void vkb_ramcensus_device_init(vkb_srv_table *t);    /* outermost, last */
+void vkb_ramcensus_device_destroy(vkb_srv_table *t); /* first in the teardown */
+void vkb_ramcensus_tick(long now_s);                 /* the mem: thread, every 5 s with its lines on */
 /* LAZYPIPE (server_lazypipe.c over server_pcache.c): verdict -1 not for deferral (no cache, unkeyed, parked, a pre-caching or
  * frozen cache), 0 new, 1 found in a cache of t (*key: its key, 0 unkeyed); take: the create deferred with that stand-in, counted as
  * found now (pcache's counts as without deferral), 0 when no longer found; unhold: one stand-in made or gone (no park while any);
  * making: set around a stand-in's make (counted at its create, not again) */
 int vkb_pcache_lazy_verdict(vkb_srv_table *t, int compute, const void *ci, uint64_t *key);
 int vkb_pcache_lazy_take(vkb_srv_table *t, uint64_t key, uint64_t standin);
+int vkb_pcache_lazy_take_new(vkb_srv_table *t, uint64_t key, uint64_t standin); /* VKBRIDGE_LAZY_NEW: a key no cache lists */
 void vkb_pcache_lazy_unhold(vkb_srv_table *t);
 extern __thread int vkb_pcache_lazy_making;
 extern __thread unsigned vkb_guard_fallbacks; /* server_guard.c: fallbacks tried on this thread (a create answered by one is not the driver's own) */
@@ -962,6 +1168,24 @@ int vkb_dish_set_has_slot(const vkb_dish_set *set, const vkb_dish_slot *s);  /* 
 void vkb_cprobe_device_init(vkb_srv_table *t);   /* beneath the set names (before vkb_dsmap_device_init): the driver's handles */
 void vkb_cprobe_device_destroy(vkb_srv_table *t);
 int vkb_cprobe_on(const vkb_srv_table *t);       /* tracking installed for t */
+/* fcap (server_fcap.c, DIAG, off unless VKBRIDGE_FCAP=1): one or two frames recorded whole on <cache dir>/capture-now */
+typedef struct vkb_cprobe_hit {
+    uint32_t word, elem, set_idx, binding, type, absent, acc, kind; /* kind 1 image view, 2 buffer, 3 view not seen */
+    uint64_t obj, obj2, a0, a1;
+    uint32_t l0, l1, fmt;
+} vkb_cprobe_hit;
+uint32_t vkb_cprobe_lookup(const uint64_t *mods, uint32_t nmods, const uint64_t *sets, const uint32_t *words, const uint8_t *widx, uint32_t nw,
+                           uint32_t span, vkb_cprobe_hit *out, uint32_t max);
+int vkb_fcap_wanted(const vkb_srv_table *t);
+extern int vkb_fcap_any; /* a device has the capture on: the replay's per-command check */
+void vkb_fcap_device_init(vkb_srv_table *t);       /* beneath the set names, next to the chain probe */
+void vkb_fcap_device_init_outer(vkb_srv_table *t); /* outermost: modules and pipelines as the client made them */
+void vkb_fcap_device_destroy(vkb_srv_table *t);
+void vkb_fcap_cb_begin(vkb_srv_table *t, VkCommandBuffer cb);
+void vkb_fcap_cmd(uint32_t id, uint32_t idx);
+void vkb_fcap_cb_end(vkb_srv_table *t, VkCommandBuffer cb, int in_pass, uint32_t ncmds);
+void vkb_fcap_submit(vkb_srv_table *t, VkQueue q, uint32_t n, const VkCommandBuffer *cbs);
+void vkb_fcap_tick(vkb_srv_table *t, int submit); /* a frame tick: 0 an acquire, 1 a submit */
 void vkb_cprobe_module(uint64_t h, uint64_t k, const uint32_t *code, size_t size); /* the listed modules saved once (capped file) */
 void vkb_cprobe_replay_begin(void);              /* a recording's replay starts on this thread */
 /* the coming dispatch (module h-) vs the accesses since the last barrier (this chain's; keep: also earlier pipelines'); 1 hazard, 0 none,
@@ -982,8 +1206,12 @@ void vkb_drawsig_submit(vkb_srv_table *t, VkQueue q, uint32_t n, const VkCommand
 VkResult vkb_pcache_create_compute(vkb_srv_table *t, const VkComputePipelineCreateInfo *ci, VkPipeline *out);
 /* the device's persistent cache: its program's file handed the driver nothing at its start (a program new to this driver), or none */
 int vkb_pcache_started_empty(vkb_srv_table *t);
+uint64_t vkb_pcache_listed(vkb_srv_table *t);   /* LAZYAUTO: pipelines the cache file named at the device's start (complete or partial list) */
+void vkb_pcache_lazy_defer_on(vkb_srv_table *t); /* LAZYAUTO turned the lazy layer on: a partial list's keys kept for its verdicts */
 const char *vkb_pcache_warmable(vkb_srv_table *t); /* NULL when a recipe replay can warm the device's cache, else why not */
+int vkb_pcache_warm_game(vkb_srv_table *t);        /* the device is the server's own warm replay (key <game>.warm, W2 S2) */
 int vkb_pcache_known(vkb_srv_table *t, const VkGraphicsPipelineCreateInfo *ci); /* 1 held by a cache of the device, 0 not, -1 unknown */
+int vkb_pcache_known_comp(vkb_srv_table *t, const VkComputePipelineCreateInfo *ci); /* the same for a compute pipeline */
 /* the program's cache file (things kept beside it), NULL: none, or one never written */
 const char *vkb_pcache_file(vkb_srv_table *t);
 /* a cache for the server's own compiles on a device without a table (the startup probe's) */
@@ -1063,6 +1291,7 @@ int vkb_emu_bcn_rules_wanted(void);
  * server_timeline.c): 1 before the wait, 0 after. order_wait does not take it for one still running. */
 void vkb_srv_parked(int on);
 uint32_t vkb_srv_running_cmd(void); /* server_conn.c: the running request's command id + 1 (0: none) */
+int vkb_srv_proc_running(const vkb_srv_proc *p, char *buf, size_t cap); /* server_conn.c: p's running requests + ages */
 /* server_vacheck.c (VKBRIDGE_RE8VA probe B): installed at the very bottom of a device's dispatch, before t->dt is copied;
  * destroyed after the driver's vkDestroyDevice */
 void vkb_vacheck_device_init(vkb_srv_table *t);
@@ -1074,10 +1303,21 @@ void vkb_vacheck_device_destroy(vkb_srv_table *t);
 /* server_unboundmem.c (VKBRIDGE_UNBOUNDMEM=bind|free|both, off by default): installed at the very bottom of a device's dispatch,
  * before t->dt is copied; destroyed after the driver's vkDestroyDevice */
 void vkb_unboundmem_device_init(vkb_srv_table *t);
+/* server_fastview.c: images whose memory bind has run (VKBRIDGE_FAST_VIEWS: a view runs ahead of the queue only for those) */
+void vkb_fastview_device_init(vkb_srv_table *t);
+int vkb_fastview_bound(VkDevice d, VkImage image);
+void vkb_fastview_count(int ahead);
 void vkb_unboundmem_device_destroy(vkb_srv_table *t);
 void vkb_sparse_instance_install(vkb_srv_table *t); /* server_emu_sparse.c */
 void vkb_sparse_device_init(vkb_srv_table *t);
 void vkb_sparse_device_destroy(vkb_srv_table *t);
+/* server_memreport.c: the driver's own GPU memory by kind (VK_EXT_device_memory_report), VKBRIDGE_MEMREPORT=1 (off by default) */
+int vkb_memreport_wanted(void);
+uint32_t vkb_memreport_chain(int driver_has, VkPhysicalDeviceDeviceMemoryReportFeaturesEXT *feat, VkDeviceDeviceMemoryReportCreateInfoEXT *cb,
+                             const void **pnext);
+void vkb_memreport_device_made(uint32_t key);
+void vkb_memreport_device_gone(uint32_t key);
+int vkb_memreport_line(char *out, size_t size, int64_t *internal);
 void vkb_syncfb_device_init(vkb_srv_table *t); /* server_syncfb.c */
 void vkb_syncfb_device_destroy(vkb_srv_table *t);
 void vkb_srv_set_current_table(vkb_srv_table *t);
@@ -1099,7 +1339,8 @@ void vkb_preset_load(vkb_srv_proc *p);   /* at the process's hello: its app id i
 void vkb_preset_free(vkb_srv_proc *p);
 /* this process's preset value of name, or NULL; *src VKB_ENV_SRC_PRESET_FILE or _BUILTIN */
 const char *vkb_preset_get(const vkb_srv_proc *p, const char *name, int *src);
-const char *vkb_preset_text(const vkb_srv_proc *p, char *out, size_t cap); /* "K=V ... (from file)", or "" */
+const char *vkb_preset_text(const vkb_srv_proc *p, char *out, size_t cap);
+int vkb_preset_appid(const vkb_srv_proc *p, char *out, size_t cap); /* the process's Steam app id as presets take it (1), or 0 */ /* "K=V ... (from file)", or "" */
 /* "preset for steam<appid>: a built-in preset exists but was not tested on <gpu>; ...", or "" */
 const char *vkb_preset_note(const vkb_srv_proc *p, char *out, size_t cap);
 uint32_t vkb_preset_client_knobs(void);  /* vkb_server_pd_info.client_knobs for this thread's client */
@@ -1114,6 +1355,9 @@ int vkb_compile_gate_enter(VkPipelineCreateFlags flags);
 void vkb_compile_gate_leave(int took);
 int vkb_compile_gate_drop(void);   /* the calling thread's slot given back before its create ends (interrupted: fallbacks, stand-in) */
 int vkb_compile_gate_inside(void); /* slots held now */
+void vkb_compile_gate_pass(int on);     /*  LAZYGATE: 1 = this thread's next creates pass the gate, 0 = end */
+uint64_t vkb_compile_gate_passed(void);
+extern unsigned vkb_pcache_save_seq;    /* : odd while a background pipeline cache save runs */
 int vkb_compile_gate_enter_bg(VkPipelineCreateFlags flags); /* a background create (DXVK state cache thread): waits for spare capacity, game first */
 void vkb_compile_gate_bg_stats(uint64_t *entries, uint64_t *waits, double *wait_s);
 int vkb_compile_gate_try_bg(void); /* background compiles: 1 a slot taken, 0 the gate is off (both: vkb_compile_gate_leave(r) after),
@@ -1175,7 +1419,12 @@ enum { VKB_OW_IMG_BC, VKB_OW_IMG_TARGET, VKB_OW_IMG_OTHER, VKB_OW_IMG_N };
 uint8_t vkb_memstat_buf_class(VkBufferUsageFlags usage);
 void vkb_memstat_owner_image(int pid, uint8_t kind, int64_t bytes);
 void vkb_memstat_owner_buffer(int pid, uint8_t ucls, int64_t bytes);
+void vkb_memstat_owner_bcsrc(int pid, int64_t bytes); /* the BC data (as the app made it) of the process's emulated BC images */
+/* the process's peak BC images (driver bytes) and peak BC data so far: 1, or 0 when it has no slot */
+int vkb_memstat_owner_bc_peak(int pid, int64_t *held, int64_t *src);
 void vkb_memstat_query(int pid, int64_t *pid_bytes, int64_t *total, int64_t *images, int64_t *bc_images, int64_t *bc_src);
+/* server_clientwatch.c: the report thread's per-process GPU memory sample; names non-game clients holding much of it (log only) */
+void vkb_clientwatch_sample(const int *pids, char (*comms)[32], const int64_t *mem, int n);
 /* 1 while the device's memory is low (MemAvailable under an eighth of RAM, until it is over a sixth
  * again; VKBRIDGE_FAKE_MEMAVAIL_MB / _MEMTOTAL_MB for tests): what the server holds without need is
  * let go. Watched every ~5 s by the accounting thread, VKBRIDGE_MEM_STATS=0 too. */
@@ -1216,6 +1465,8 @@ uint32_t vkb_emu_detect(const vkb_dispatch *idt, VkPhysicalDevice pd, uint32_t *
 int vkb_emu_robust2_driver(const vkb_dispatch *dt, VkPhysicalDevice pd, VkBool32 *buf, VkBool32 *img, VkBool32 *null_desc);
 int vkb_emu_robust2_image_stand_in(vkb_srv_table *inst, VkPhysicalDevice pd, uint32_t emu, const VkDeviceCreateInfo *ci);
 PFN_vkGetInstanceProcAddr vkb_emu_imitate_gipa(PFN_vkGetInstanceProcAddr gipa);
+/* VKBRIDGE_FAKE_MISSING=dmabufexportfail (host tests): a driver whose dma-buf export fails as claimed (server_dmabuf_ahb.c) */
+PFN_vkGetInstanceProcAddr vkb_dab_imitate_gipa(PFN_vkGetInstanceProcAddr gipa);
 /* BC6H -> ASTC 4x4 HDR: whether the device gets textureCompressionASTC_HDR for it (transcoding wanted,
  * the GPU has the feature; api: the instance's version): 0 no, 1 as Vulkan 1.3 core, 2 through
  * VK_EXT_texture_compression_astc_hdr (which vkCreateDevice then enables). VKBRIDGE_FAKE_MISSING=
@@ -1241,5 +1492,9 @@ void vkb_vpzero_imitate_init(vkb_srv_table *t);
 void vkb_emu_device_destroy(vkb_srv_table *dev);
 /* first when a device goes: stops the emulations' threads, which call through the layers */
 void vkb_emu_device_quiesce(vkb_srv_table *dev);
+
+/* server_hudtap.c (frame warp v2 route B, dev only) */
+uint32_t vkb_hudtap_setting(void);
+void vkb_hudtap_device_gone(VkDevice device);
 
 #endif

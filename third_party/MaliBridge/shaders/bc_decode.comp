@@ -22,10 +22,12 @@
  * (FMT_BC6H). The encoder is the transcoder's, so the image gets what an upload of the same
  * colours would have.
  */
+#if !defined(MB_TX_LIB)
 layout(local_size_x = 8, local_size_y = 8) in;
 
 layout(std430, binding = 0) readonly buffer Src { uint w[]; } src;
 layout(std430, binding = 1) writeonly buffer Dst { uint w[]; } dst;
+#endif
 
 #if defined(ENC_ETC2) || defined(ENC_ASTC) || defined(ENC_EAC) || defined(ENC_ASTC_HDR) || defined(ENC_ASTCN)
 #define TRANSCODE
@@ -46,6 +48,11 @@ layout(std430, binding = 1) writeonly buffer Dst { uint w[]; } dst;
 #define ROW_WORDS 4u
 #endif
 
+#if defined(MB_TX_LIB)
+/* the BC7 -> ASTC library (MB_TX_LIB, shaders/build.sh spv_bc7_mbtx_lib; C2a): one whole block, no interface of its own */
+struct PCT { uint src_word; uint row_blocks; uint layer_blocks; uint flags; uint dst_word; uint pad; uvec2 extent; };
+const PCT pc = PCT(0u, 0u, 0u, 0u, 0u, 0u, uvec2(4u));
+#else
 layout(push_constant) uniform PC {
     uint src_word;     /* first block, in 32-bit words from the bound range's start */
     uint row_blocks;   /* blocks per row in the buffer */
@@ -62,6 +69,7 @@ layout(push_constant) uniform PC {
                         * that corner); zw: the region's extent in texels */
 #endif
 } pc;
+#endif
 
 #extension GL_GOOGLE_include_directive : require
 #if defined(BC_PALETTE) || defined(BC_FAST)
@@ -109,6 +117,9 @@ void region_find()
     g_ext = e1.xy;
     g_src = e0.x, g_rowb = e0.y, g_layb = e0.z, g_dst = e0.w;
 }
+#elif defined(MB_TX_LIB)
+#define GID uvec3(0u)
+#define EXTENT pc.extent
 #else
 #define GID gl_GlobalInvocationID
 #define EXTENT pc.extent
@@ -878,6 +889,41 @@ bool bc1_astc(uint lo, uint idx, out uvec4 blk)
 }
 #endif
 
+#if defined(MB_TX_LIB)
+/* main's BC7 BC_FAST path for one whole block (no edge texels to repeat), the same statements; host/mbtx_test.sh checks it
+ * against spv_bc7_astc_f block for block */
+uvec4 mb_tx(uvec4 b)
+{
+    bc7_f(b);
+    uint part = ~0u;
+    if (g_bc7_parts > 1u) {
+        uint i = g_bc7_part;
+        if (g_bc7_parts == 3u) {
+            vec3 sum0 = vec3(0.0), sum1 = vec3(0.0), sum2 = vec3(0.0);
+            float n0 = 0.0, n1 = 0.0, n2 = 0.0;
+            [[unroll]] for (uint t = 0u; t < 16u; t++) {
+                uint k = (g_bc7_mask >> (2u * t)) & 3u;
+                vec3 v = af_px(g_pw[t]).rgb;
+                if (k == 0u) { sum0 += v; n0 += 1.0; }
+                else if (k == 1u) { sum1 += v; n1 += 1.0; }
+                else { sum2 += v; n2 += 1.0; }
+            }
+            sum0 /= max(n0, 1.0);
+            sum1 /= max(n1, 1.0);
+            sum2 /= max(n2, 1.0);
+            float d01 = distance(sum0, sum1), d02 = distance(sum0, sum2), d12 = distance(sum1, sum2);
+            uint alone = d01 <= d02 && d01 <= d12 ? 2u : (d02 <= d12 ? 1u : 0u);
+            i = 64u + g_bc7_part * 3u + alone;
+        }
+        part = ASTC_BC7P[i];
+    }
+    return astc_encode_f(part);
+}
+/* a stand-in entry point for glslc (the build removes it, makes mb_tx an export) */
+layout(location = 0) flat in uvec4 mb_in;
+layout(location = 0) out uvec4 mb_out;
+void main() { mb_out = mb_tx(mb_in); }
+#else
 void main()
 {
 #if defined(REGION_TABLE)
@@ -1067,4 +1113,5 @@ void main()
         for (uint k = 0u; k < ROW_WORDS; k++) dst.w[o + ty * row + k] = outw[ty * ROW_WORDS + k];
 #endif
 }
+#endif
 #endif

@@ -5,7 +5,10 @@
  * replayed here.
  */
 #define _GNU_SOURCE
+#include "server_desccount.h"
 #include "vkb_server.h"
+#include "server_bxdst.h"
+#include "server_c2a.h"
 #include "vkb_lostlog.h"
 #include "server_emu.h"
 #include "server_cores.h"
@@ -119,6 +122,18 @@ void vkb_srv_missing(vkb_srv_call *c, const char *name)
     c->status = VKB_ST_MISSING;
 }
 
+/* A device command's device must be its call table's (GitHub #105 report): the table comes from the message and the device from its
+ * payload, so a wrong or stale handle would reach the driver as is (a fault inside it). 0 = refused, one line (8 at most). */
+int vkb_srv_call_device_ok(vkb_srv_call *c, VkDevice device, const char *name)
+{
+    if (device && c->table && c->table->is_device && c->table->device == device) return 1;
+    static int told;
+    if (__atomic_fetch_add(&told, 1, __ATOMIC_RELAXED) < 8)
+        VKB_WARN("%s: device %p is not its call table's (table %u, device %p): answered with no queue, nothing reaches the driver",
+                 name, (void *)device, c->table ? c->table->id : 0, c->table ? (void *)c->table->device : NULL);
+    return 0;
+}
+
 /* The driver's own list (not what is hidden from apps): the loader's entry point for such a
  * command calls a NULL driver function on a device without the extension (a native run on RADV:
  * vkGetPhysicalDeviceExternalTensorPropertiesARM crashed at address 0, and the server with it). */
@@ -174,13 +189,46 @@ typedef struct {
 static void teardown_fn(void *arg)
 {
     teardown_job *j = arg;
+    vkb_livecount_device_end(j->t); /* the driver's live objects of the device, before what was left is destroyed (server_livecount.c) */
     vkb_children_device_destroy(j->t, j->destroy_left);
+    vkb_cbpool_device_destroy(j->t); /* the driver command buffers it lent (server_cbpool.c) */
+    vkb_cbcount_device_destroy(j->t); /* host tests: the driver's command buffer count (server_cbcount.c) */
+    vkb_livecount_device_destroy(j->t); /* after every destroy above went through its counts */
     j->t->real.vkDestroyDevice(j->t->device, NULL);
+    vkb_mtkleak_device_gone(j->t->device); /* any destroy clears the MediaTek leak tracker's pointer (its host imitation) */
+}
+
+/* A lost device on a GPU whose driver cannot tear one down: left with the driver as it is (what a contained teardown fault
+ * ends with). Player logs (Xiaomi XRing O3, Mali-G2-Ultra-NX, 0.5.6-0.5.7): of 40 lost devices a program left at its exit,
+ * the teardown of 13 failed inside Arm's driver (10 ended the server, 3 SIGSEGVs contained); one was 'Scudo ERROR: invalid
+ * chunk state when deallocating' under the driver's vkDestroyDevice (signal 6: not contained, the one server and every
+ * program ended). Every other GPU: 0 of 133. VKBRIDGE_LOST_LEAVE=1: on any GPU, =0: never; unset: Mali-G2-Ultra only.
+ * VKBRIDGE_TEST_LOST_GPU_NAME (host tests) stands in for the GPU's name. */
+static int lost_leave_wanted(vkb_srv_table *t)
+{
+    const char *e = vkb_srv_env_global("VKBRIDGE_LOST_LEAVE");
+    if (e && *e) return *e != '0';
+    const char *name = getenv("VKBRIDGE_TEST_LOST_GPU_NAME");
+    VkPhysicalDeviceProperties p;
+    if (!name || !*name) {
+        if (!t->real.vkGetPhysicalDeviceProperties || !t->physical) return 0;
+        t->real.vkGetPhysicalDeviceProperties(t->physical, &p);
+        name = p.deviceName;
+    }
+    return strstr(name, "G2-Ultra") != NULL;
 }
 
 int vkb_srv_device_teardown(vkb_srv_table *t, int lost, int destroy_left)
 {
     teardown_job j = {t, destroy_left};
+    if (lost && lost_leave_wanted(t)) {
+        VKB_WARN("device %u (lost, pid %d): left with the driver as it is: what its program left in it, the device and its "
+                 "instance stay (this GPU's driver can fail tearing down a lost device and end the server); the other programs go "
+                 "on (VKBRIDGE_LOST_LEAVE=0: torn down)",
+                 t->id, t->proc ? t->proc->pid : 0);
+        if (t->parent) __atomic_store_n(&t->parent->teardown_faulted, 1, __ATOMIC_RELEASE);
+        return 1;
+    }
     const char *e = vkb_srv_env_global("VKBRIDGE_LOST_TEARDOWN_GUARD");
     if (!lost || (e && *e == '0') || !vkb_guard_armable()) {
         teardown_fn(&j);
@@ -209,6 +257,7 @@ static int device_cleanup(vkb_srv_table *t)
     vkb_mem_end_begin(&me);
     vkb_recipe_device_stop(t); /* the recipe replay thread ends first (no new compile while the guard settles) */
     vkb_guard_device_settle(t, 1); /* first: its compiles still in the driver past their callers end (waited for) or stop */
+    vkb_ramcensus_device_destroy(t); /* as vkDestroyDevice: its lines (a game that was killed ends here), then its hooks out */
     vkb_pldedup_device_destroy(t);
     vkb_async_device_destroy(t);
     vkb_recipe_device_destroy(t);
@@ -220,24 +269,31 @@ static int device_cleanup(vkb_srv_table *t)
     vkb_syncfb_device_destroy(t);
     if (t->real.vkDeviceWaitIdle) t->real.vkDeviceWaitIdle(t->device);
     vkb_drawsig_device_destroy(t); /* DRAWSIG tier 2's ring (server_drawsig.c) */
+    vkb_fcap_device_destroy(t);    /* DIAG frame capture's ring, staging images, a capture being written (server_fcap.c) */
     vkb_dispbar_device_destroy(t); /* ARM B count line */
     vkb_cprobe_device_destroy(t);  /* RE Village flicker chain probe count line */
     vkb_sparse_device_destroy(t);
     vkb_bvmap_device_destroy(t);
     vkb_bufmap_device_destroy(t);
+    vkb_texlazy_device_destroy(t); /* before the memory code frees what the app left (stand-in memory among it) */
+    vkb_texcompress_device_destroy(t);
+    vkb_halftex_device_destroy(t);
     vkb_afbc_device_destroy(t);
     vkb_gprof_device_destroy(t);
     vkb_trace_device_destroy(t);
+    vkb_c2a_device_destroy(t);
     vkb_spvfix_device_destroy(t);
     vkb_dsmap_device_destroy(t);
     vkb_nulldesc_device_destroy(t);
     vkb_descrec_device_destroy(t);
+    vkb_viewguard_device_destroy(t);
     vkb_pools_device_destroy(t);
     vkb_lazypipe_device_destroy(t); /* before the cache (server_lazypipe.c) */
     vkb_pcache_device_destroy(t);
     vkb_emu_device_destroy(t);
     vkb_errata_device_destroy(t);
     vkb_timeline_device_destroy(t); /* as vkDestroyDevice: its fences and records (left here before) */
+    vkb_semshare_device_destroy(t); /* the semaphores it kept for importers, its records */
     vkb_promote_device_destroy(t); /* its SPIR-V lowering slot, kept by the device handle */
     vkb_hang_device_destroy(t);  /* its watcher thread calls the driver */
     vkb_guard_device_destroy(t); /* as vkDestroyDevice does: no table left pointing at t */
@@ -249,15 +305,21 @@ static int device_cleanup(vkb_srv_table *t)
     /* what the process left alive in the driver (pools, pipelines...): destroyed now, or
      * the driver keeps its memory in the server for the rest of the session (a player log) */
     faulted = vkb_srv_device_teardown(t, lost, 1);
+    vkb_memreport_device_gone(t->memreport); /* server_memreport.c: after the driver's destroy, what it did not report freed */
+    vkb_bx_device_destroy(t); /* server_bxdst.c: the census's end line */
     vkb_unboundmem_device_destroy(t); /* server_unboundmem.c: the end's line and tables */
     vkb_vacheck_device_destroy(t); /* server_vacheck.c: probe B's end line and tables */
     vkb_qlock_device_destroy(t); /* server_qlock.c: the device's queue locks */
     vkb_pvsusp_device_destroy(t); /* server_pvsusp.c: its totals */
+    vkb_pvdepth_device_destroy(t); /* server_pvdepth.c: its total */
     vkb_noattach_device_destroy(t); /* server_noattach.c: its totals */
     vkb_cubefold_device_destroy(t); /* server_cubefold.c: its totals */
+    vkb_layer8_device_destroy(t);
     vkb_relaxed_device_destroy(t); /* server_relaxed.c: its totals */
     vkb_spvmemo_device_destroy(t); /* server_spvmemo.c: its count line */
     vkb_fsrstrip_device_destroy(t); /* server_fsrstrip.c: its totals */
+    vkb_storecensus_device_destroy(t); /* server_storecensus.c: its totals */
+    vkb_layersplit_device_destroy(t); /* server_layersplit.c: its totals */
     vkb_barrierpin_device_destroy(t); /* server_barrierpin.c: the kept arrays freed */
     vkb_mem_device_test_hold(t->id, 0);
     vkb_mem_end_say(&me, t->id, "its process exited");
@@ -384,17 +446,25 @@ static void *reclaim_thread(void *a)
     return NULL;
 }
 
-static void reclaim_start(vkb_srv_table *t, int pid)
+static int reclaim_once[VKB_MAX_TABLES]; /* a stopped device's give-back starts once (its exit, or vkb_srv_end_stuck first) */
+
+static void reclaim_go(vkb_srv_table *t, int pid)
 {
-    __atomic_add_fetch(&left_devices, 1, __ATOMIC_RELAXED);
     const char *e = vkb_srv_env_global("VKBRIDGE_LEFT_RECLAIM");
     if (e && *e == '0') return;
+    if (t->id < VKB_MAX_TABLES && __atomic_exchange_n(&reclaim_once[t->id], 1, __ATOMIC_ACQ_REL)) return;
     reclaim_job *j = calloc(1, sizeof(*j));
     if (!j) return;
     j->t = t, j->pid = pid, j->refs = 2;
     pthread_t th;
     if (pthread_create(&th, NULL, reclaim_thread, j) == 0) pthread_detach(th);
     else free(j);
+}
+
+static void reclaim_start(vkb_srv_table *t, int pid)
+{
+    __atomic_add_fetch(&left_devices, 1, __ATOMIC_RELAXED);
+    reclaim_go(t, pid);
 }
 
 int vkb_proc_cleanup(vkb_srv_proc *p)
@@ -482,6 +552,7 @@ int vkb_proc_cleanup(vkb_srv_proc *p)
             }
             if (t->is_device) {
                 VKB_INFO("process %d exited without destroying device %u; cleaning up", p->pid, t->id);
+                vkb_livecount_device_end(t); /* what was alive at its end, before the cleanup frees its memory (server_livecount.c) */
                 device_cleanup(t);
             } else if (__atomic_load_n(&t->teardown_faulted, __ATOMIC_ACQUIRE)) {
                 /* a lost device of it faulted in its teardown (device_cleanup): the driver still holds that device */
@@ -493,6 +564,7 @@ int vkb_proc_cleanup(vkb_srv_proc *p)
             }
             vkb_srv_set_current_table(NULL);
             pthread_mutex_destroy(&t->lock);
+            free(t->inst_wire);
             free(t);
         }
     }
@@ -946,6 +1018,37 @@ static void *running_beat(void *arg)
     return NULL;
 }
 
+/* The requests the server is running for process p now, "vkCmdX 1234 ms, ..." (oldest first as listed), and how many of
+ * its connections run nothing: for the stuck-submitter line (server_heapkind.c), whether a client thread that stopped
+ * submitting waits on a reply of ours. 0 when p has no connection. */
+int vkb_srv_proc_running(const vkb_srv_proc *p, char *buf, size_t cap)
+{
+    uint64_t now = mono_now_ns();
+    int conns = 0, idle = 0;
+    size_t len = 0;
+    buf[0] = 0;
+    pthread_mutex_lock(&conns_lock);
+    for (int i = 0; i < CONNS_MAX; i++) {
+        const vkb_srv_conn *c = conns_all[i];
+        if (!c || conn_proc(c) != p) continue;
+        conns++;
+        uint32_t run = __atomic_load_n(&c->running, __ATOMIC_ACQUIRE);
+        if (!run || run > VKB_CMD_COUNT) {
+            idle++;
+            continue;
+        }
+        uint64_t since = vkb_conn_since(c, now);
+        const char *nm = vkb_cmd_names[run - 1] ? vkb_cmd_names[run - 1] : "?";
+        int w = snprintf(buf + len, cap - len, "%s%s %llu ms", len ? ", " : "", nm,
+                         (unsigned long long)(now > since ? (now - since) / 1000000ull : 0));
+        if (w < 0 || (size_t)w >= cap - len) break;
+        len += (size_t)w;
+    }
+    pthread_mutex_unlock(&conns_lock);
+    if (conns && len < cap) snprintf(buf + len, cap - len, "%s%d of %d connection(s) running nothing", len ? "; " : "", idle, conns);
+    return conns;
+}
+
 /* Crash handler (server_main.c): the calls other connection threads are inside of, so that a driver
  * fault racing another thread's call on a shared object shows both. Reads without the lock: a
  * connection is untracked before it is freed, and a value read stale only misnames a call. */
@@ -1318,6 +1421,42 @@ int vkb_srv_end_proc(int pid, const char *why)
     return devs;
 }
 
+/* An ended program (vkb_srv_end_proc after its driver event thread was stopped, server_lost.c) whose connections are still
+ * there after_s later: a thread of it waits in the driver on what the stopped thread would have signalled, so its exit (and
+ * the give-back of its stopped devices' memory, vkb_proc_cleanup) never comes. Its threads are named and the give-back starts
+ * now (the guarded vkFreeMemory path; a device's give-back starts once). Returns the connections still there. */
+int vkb_srv_end_stuck(int pid, double after_s)
+{
+    int n = 0, k = 0;
+    char what[400];
+    what[0] = 0;
+    pthread_mutex_lock(&conns_lock);
+    for (int i = 0; i < CONNS_MAX; i++) {
+        vkb_srv_conn *c = conns_all[i];
+        const vkb_srv_proc *cp = c ? conn_proc(c) : NULL;
+        if (!cp || cp->pid != pid) continue;
+        n++;
+        uint32_t r = __atomic_load_n(&c->running, __ATOMIC_ACQUIRE);
+        if (k >= 0 && (size_t)k < sizeof(what) - 80)
+            k += snprintf(what + k, sizeof(what) - (size_t)k, "%sthread %d in %s", k ? ", " : "", (int)__atomic_load_n(&c->tid, __ATOMIC_RELAXED),
+                          r && r - 1 < VKB_CMD_COUNT ? vkb_cmd_names[r - 1] : "no call");
+    }
+    pthread_mutex_unlock(&conns_lock);
+    if (!n) return 0;
+    vkb_srv_table *ts[32];
+    int nt = 0;
+    pthread_mutex_lock(&tables_lock);
+    for (uint32_t i = 1; i < VKB_MAX_TABLES && nt < 32; i++) {
+        vkb_srv_table *t = tables[i];
+        if (t && t->is_device && t->proc && t->proc->pid == pid && vkb_lost_stopped(t)) ts[nt++] = t;
+    }
+    pthread_mutex_unlock(&tables_lock);
+    VKB_WARN("%d connection thread(s) of pid %d still in the driver %.0f s after its session ended (%s): its %d stopped device(s)' "
+             "memory is given back now, without waiting for its exit", n, pid, after_s, what, nt);
+    for (int i = 0; i < nt; i++) reclaim_go(ts[i], pid); /* stopped tables are never freed */
+    return n;
+}
+
 void vkb_srv_parked(int on)
 {
     if (tls_conn) __atomic_store_n(&tls_conn->phase, on ? VKB_CONN_PARKED : VKB_CONN_BUSY, __ATOMIC_RELEASE);
@@ -1528,7 +1667,7 @@ void vkb_srv_order_done(void)
  */
 static uint64_t mono_ns(void);
 static __thread int fc_owed;  /* the running request is a create taken ahead of its barrier (its order owed in order_owed) */
-static __thread int fc_tail;  /* a vkCreateImage sent with VKB_F_CREATE_REQS: its reply gets the requirements tail */
+static __thread int fc_tail;  /* a vkCreateImage or vkCreateBuffer sent with VKB_F_CREATE_REQS: its reply gets the requirements tail */
 static __thread uint64_t fc_wait_ns; /* the order wait it did in vkb_srv_fast_create_pre (it was not of the safe kind) */
 static __thread int fc_ahead;  /* 1: it ran ahead; 2: it waited (not of the safe kind); 3: waited (BC under a live-byte rule) */
 static struct {
@@ -1590,6 +1729,19 @@ void vkb_srv_fast_create_pre(vkb_srv_call *c, const VkImageCreateInfo *ici, cons
     fc_ahead = k;
 }
 
+/* An image view sent ahead (VKBRIDGE_FAST_VIEWS, client/fastview.c): it runs ahead of its process's queued work only when its image's
+ * memory bind has already run here (server_fastview.c: the driver puts the image's GPU address into the view when it is made); else
+ * the whole wait first, before the driver's create, exactly as without the bit. */
+void vkb_srv_fast_view_pre(vkb_srv_call *c, const VkImageViewCreateInfo *ci)
+{
+    if (!fc_owed) return;
+    fc_owed = 0;
+    int ahead = ci && c->table && vkb_fastview_bound(c->table->device, ci->image);
+    if (ahead) vkb_srv_order_done();
+    else vkb_srv_order_finish();
+    vkb_fastview_count(ahead);
+}
+
 void vkb_srv_fast_create_reply(vkb_srv_call *c, VkDevice device, VkResult r, const VkImage *image, const VkImageCreateInfo *ci)
 {
     if (!fc_tail) return;
@@ -1603,6 +1755,29 @@ void vkb_srv_fast_create_reply(vkb_srv_call *c, VkDevice device, VkResult r, con
     if (have) {
         VkImageMemoryRequirementsInfo2 info = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2, NULL, *image};
         c->dt->vkGetImageMemoryRequirements2(device, &info, &req); /* what the app's vkGetImageMemoryRequirements2 reaches */
+    }
+    vkb_enc_u8(&c->r, (uint8_t)have);
+    if (!have) return;
+    vkb_enc_bytes(&c->r, &req.memoryRequirements, sizeof(req.memoryRequirements));
+    vkb_enc_u32(&c->r, ded.prefersDedicatedAllocation);
+    vkb_enc_u32(&c->r, ded.requiresDedicatedAllocation);
+}
+
+/* vkCreateBuffer's reply tail for a client that asked (VKB_F_CREATE_REQS; a server that says VKB_KNOB_BUF_REQS_SHIFT ON): 1, the
+ * buffer's VkMemoryRequirements and its dedicated preferences, as the app's vkGetBufferMemoryRequirements2 right after would get
+ * them from this server; or 0 (the client asks as before). NMS (12-05 station): ~30 such round trips a second waited 2-3 ms each
+ * behind the program's queued work; the client's cache by create info misses every new size and stops at 4096 of them. */
+void vkb_srv_fast_create_reply_buffer(vkb_srv_call *c, VkDevice device, VkResult r, const VkBuffer *buffer)
+{
+    if (!fc_tail) return;
+    fc_tail = 0;
+    VkMemoryDedicatedRequirements ded = {VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS};
+    VkMemoryRequirements2 req = {VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2, &ded};
+    int have = r == VK_SUCCESS && buffer && *buffer && c->table && c->table->api_version >= VK_API_VERSION_1_1 &&
+               c->dt->vkGetBufferMemoryRequirements2;
+    if (have) {
+        VkBufferMemoryRequirementsInfo2 info = {VK_STRUCTURE_TYPE_BUFFER_MEMORY_REQUIREMENTS_INFO_2, NULL, *buffer};
+        c->dt->vkGetBufferMemoryRequirements2(device, &info, &req); /* what the app's vkGetBufferMemoryRequirements2 reaches */
     }
     vkb_enc_u8(&c->r, (uint8_t)have);
     if (!have) return;
@@ -1775,6 +1950,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL cf_QueueSubmit(VkQueue q, uint32_t n, cons
     if (test_submit_fail()) return VK_ERROR_DEVICE_LOST;
     if (__builtin_expect(vkb_drawsig_on(t), 0))
         for (uint32_t i = 0; i < n; i++) vkb_drawsig_submit(t, q, si[i].commandBufferCount, si[i].pCommandBuffers);
+    if (__builtin_expect(vkb_fcap_any, 0))
+        for (uint32_t i = 0; i < n; i++) vkb_fcap_submit(t, q, si[i].commandBufferCount, si[i].pCommandBuffers);
     int any = 0;
     for (uint32_t i = 0; i < n && !any; i++)
         for (uint32_t k = 0; k < si[i].commandBufferCount && !any; k++) any = failed_has(si[i].pCommandBuffers[k]);
@@ -1831,6 +2008,13 @@ static VkResult cf_QueueSubmit2_(VkQueue q, uint32_t n, const VkSubmitInfo2 *si,
             uint32_t m = si[i].commandBufferInfoCount < 64 ? si[i].commandBufferInfoCount : 64;
             for (uint32_t k = 0; k < m; k++) one[k] = si[i].pCommandBufferInfos[k].commandBuffer;
             vkb_drawsig_submit(t, q, m, one);
+        }
+    if (__builtin_expect(vkb_fcap_any, 0))
+        for (uint32_t i = 0; i < n; i++) {
+            VkCommandBuffer one[64];
+            uint32_t m = si[i].commandBufferInfoCount < 64 ? si[i].commandBufferInfoCount : 64;
+            for (uint32_t k = 0; k < m; k++) one[k] = si[i].pCommandBufferInfos[k].commandBuffer;
+            vkb_fcap_submit(t, q, m, one);
         }
     int any = 0;
     for (uint32_t i = 0; i < n && !any; i++)
@@ -2176,6 +2360,7 @@ static void dispbar_add(vkb_srv_table *t, const vkb_dispatch *dt, VkCommandBuffe
                           VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT};
     dt->vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                              0, 1, &mb, 0, NULL, 0, NULL);
+    vkb_bx_ours(t->id, VKB_BX_S_DISPBAR, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
     uint64_t k = __atomic_add_fetch(&dispbar_n[t->id], 1, __ATOMIC_RELAXED);
     if (place > 0 && place < 4) __atomic_add_fetch(&dispbar_pp[t->id][place], 1, __ATOMIC_RELAXED);
     if (k == 1 || (!(k & 1023) && !(k & (k - 1))))
@@ -2263,6 +2448,7 @@ static void wcc_extra(int id, VkCommandBuffer cb)
     VkPipelineStageFlags dst = wcc_widen_now >= 2 ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT
                                                   : VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT;
     wcc_o1[id](cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, dst, 0, 1, &mb, 0, NULL, 0, NULL);
+    vkb_bx_ours((uint32_t)id, VKB_BX_S_WCC, dst);
     uint64_t k = __atomic_add_fetch(&wcc_n[id], 1, __ATOMIC_RELAXED);
     if (k == 1 || !(k & 4095))
         VKB_INFO("widen cc: device %d: %llu %s barriers followed by a global one (VKBRIDGE_WIDEN_CC=%d)", id, (unsigned long long)k,
@@ -2276,6 +2462,7 @@ static void VKAPI_CALL wcc_b1(VkCommandBuffer cb, VkPipelineStageFlags src, VkPi
     int id = wcc_tid;
     if (id < 0 || id >= VKB_MAX_TABLES || !wcc_o1[id]) return;
     wcc_o1[id](cb, src, dst, dep, mc, mb, bc, bb, ic, ib);
+    vkb_bx_app1s((uint32_t)id, src, dst); /* VKBRIDGE_BARRIER_CENSUS (server_bxdst.c); nothing when off */
     if (wcc_probe_left > 0)
         VKB_INFO("probe: +%d vkCmdPipelineBarrier stages 0x%x -> 0x%x dep 0x%x | mem %u [0x%x -> 0x%x] | buf %u [0x%x -> 0x%x off %llu size %llu] | "
                  "img %u [0x%x -> 0x%x layout %d -> %d aspect 0x%x]", wcc_probe_k, src, dst, dep, mc, mc ? mb[0].srcAccessMask : 0,
@@ -2291,6 +2478,7 @@ static void VKAPI_CALL wcc_b2(VkCommandBuffer cb, const VkDependencyInfo *di)
     int id = wcc_tid;
     if (id < 0 || id >= VKB_MAX_TABLES || !wcc_o2[id]) return;
     wcc_o2[id](cb, di);
+    vkb_bx_app2((uint32_t)id, di); /* VKBRIDGE_BARRIER_CENSUS (server_bxdst.c); nothing when off */
     if (!di) return;
     int cc = 0, all = wcc_widen_now >= 2; /* =2: any barrier from compute counts, whatever its destination */
     for (uint32_t i = 0; i < di->memoryBarrierCount; i++)
@@ -2336,8 +2524,19 @@ static vkb_dispatch *wcc_table(int id, const vkb_dispatch *dt)
         free(w);
         return old;
     }
-    VKB_INFO("widen cc/probe: device %d: barrier commands go through the wrapper while VKBRIDGE_WIDEN_CC or arm B mode 4 is on", id);
+    VKB_INFO("widen cc/probe: device %d: barrier commands go through the wrapper while VKBRIDGE_WIDEN_CC, arm B mode 4 or "
+             "VKBRIDGE_BARRIER_CENSUS is on", id);
     return w;
+}
+
+/* the table the wrapper copied may have had its barrier entries replaced since (a layer installed later): call the current ones */
+static void wcc_refresh(int id, const vkb_dispatch *dt)
+{
+    if (id < 0 || id >= VKB_MAX_TABLES || !dt) return;
+    if (dt->vkCmdPipelineBarrier && dt->vkCmdPipelineBarrier != wcc_b1 && dt->vkCmdPipelineBarrier != wcc_o1[id])
+        __atomic_store_n(&wcc_o1[id], dt->vkCmdPipelineBarrier, __ATOMIC_RELAXED);
+    if (dt->vkCmdPipelineBarrier2 && dt->vkCmdPipelineBarrier2 != wcc_b2 && dt->vkCmdPipelineBarrier2 != wcc_o2[id])
+        __atomic_store_n(&wcc_o2[id], dt->vkCmdPipelineBarrier2, __ATOMIC_RELAXED);
 }
 
 static uint8_t dispbar_mode(vkb_srv_table *t)
@@ -2392,6 +2591,22 @@ static void unbound_say(const vkb_srv_call *c, VkCommandBuffer cb, uint32_t id, 
              compute ? "compute" : "graphics", (void *)cb, p ? p->comm : "?", p ? p->pid : 0, (unsigned long long)k);
 }
 
+/* A pass end, next subpass or rendering end with no pass begun in its command buffer: a rival D3D11 translator
+ * recorded 'vkBeginCommandBuffer vkCmdEndRenderPass' (its pass was begun in another command buffer, invalid Vulkan) and
+ * the Mali-G720 driver's vkCmdEndRenderPass read address 0x8 (contained, the device lost). Left out before the driver
+ * (host/endpass_test.sh); the first 4 and then powers of two are logged. */
+static uint64_t nopass_left_out;
+static void nopass_say(const vkb_srv_call *c, VkCommandBuffer cb, uint32_t id)
+{
+    uint64_t k = __atomic_add_fetch(&nopass_left_out, 1, __ATOMIC_RELAXED);
+    if (k > 4 && (k & (k - 1))) return;
+    const vkb_srv_proc *p = c->table ? c->table->proc : NULL;
+    VKB_WARN("%s with no %s begun in command buffer %p (%s, pid %d): left out, the driver would end a pass that is not "
+             "there (one begun in another command buffer?); %llu so far", vkb_cmd_names[id],
+             id == VKB_CMD_vkCmdEndRendering ? "rendering" : "render pass", (void *)cb, p ? p->comm : "?", p ? p->pid : 0,
+             (unsigned long long)k);
+}
+
 /* Where the replay is, for the stall lines (conn->replay_*): two relaxed stores per command, no waits. */
 static inline void replay_at(vkb_srv_conn *conn, uint32_t pos, uint32_t id)
 {
@@ -2427,6 +2642,33 @@ static inline void replay_end(vkb_srv_conn *conn)
     if (conn) __atomic_store_n(&conn->replay_pos, 0, __ATOMIC_RELAXED);
 }
 
+/* layer8 (server_layer8.c): before part K > 0 of a split rendering, the state commands of the stream before the rendering run again in
+ * order (binds, push constants, vkCmdSet*), so the part begins with the state the app's rendering began with */
+static void layer8_state(vkb_srv_call *c, const uint8_t *s, size_t upto, vkb_enc *scratch)
+{
+    size_t q = 0;
+    while (q + 8 <= upto) {
+        uint32_t id, n;
+        memcpy(&id, s + q, 4);
+        memcpy(&n, s + q + 4, 4);
+        if (n > upto - q - 8) break;
+        if (vkb_layer8_state_cmd(id)) {
+            vkb_srv_call sub;
+            memset(&sub, 0, sizeof(sub));
+            vkb_dec_init(&sub.d, s + q + 8, n, c->d.arena, NULL, 0);
+            sub.r = *scratch;
+            vkb_enc_reset(&sub.r);
+            sub.dt = c->dt;
+            sub.table = c->table;
+            sub.conn = c->conn;
+            sub.in_stream = 1;
+            vkb_srv_handlers[id](&sub);
+            *scratch = sub.r;
+        }
+        q += 8 + (((size_t)n + 7) & ~(size_t)7);
+    }
+}
+
 void vkb_sv_vkEndCommandBuffer(vkb_srv_call *c)
 {
     VkCommandBuffer cb = (VkCommandBuffer)(uintptr_t)vkb_dec_u64(&c->d);
@@ -2453,6 +2695,7 @@ void vkb_sv_vkEndCommandBuffer(vkb_srv_call *c)
     vkb_enc_init(&scratch);
     uint32_t ncmds = 0;
     int xfb_left_out = 0; /* a vkCmdBeginTransformFeedbackEXT left out: its end is too */
+    int rp_open = 0, dr_open = 0; /* a render pass / a dynamic rendering begun in this command buffer and not ended */
     /* the loss record's summary of this command buffer (server_lostlog.c): counts, and the last pipelines bound */
     uint32_t ll_draws = 0, ll_disp = 0, ll_copies = 0, ll_np = 0;
     uint64_t ll_pl[VKB_LL_PIPES], ll_g = 0, ll_c = 0;
@@ -2468,7 +2711,9 @@ void vkb_sv_vkEndCommandBuffer(vkb_srv_call *c)
         int wv = vkb_live_get(VKB_LIVE_WIDEN_CC, we && *we ? atoi(we) : 0);
         wcc_widen_now = wcc_id >= 0 && wv > 0 ? (wv >= 2 ? 2 : 1) : 0;
     }
-    vkb_dispatch *wcc_t = (wcc_widen_now || dbm == 4) ? wcc_table(wcc_id, c->dt) : NULL;
+    /* + the barrier census (server_bxdst.c, VKBRIDGE_BARRIER_CENSUS=1): counts the app's barriers as it recorded them */
+    vkb_dispatch *wcc_t = (wcc_widen_now || dbm == 4 || (wcc_id >= 0 && vkb_bx_census_on((uint32_t)wcc_id))) ? wcc_table(wcc_id, c->dt) : NULL;
+    if (wcc_t) wcc_refresh(wcc_id, c->dt);
     wcc_tid = wcc_id;
     wcc_probe_left = 0;
     vkb_dish_slot *db_slot = NULL; /* the bound compute pipeline's hash counters (db_live) */
@@ -2495,6 +2740,7 @@ void vkb_sv_vkEndCommandBuffer(vkb_srv_call *c)
     if (__builtin_expect(vkb_drawsig_on(c->table), 0)) vkb_drawsig_begin(c->table, &dsa);
     if (vkb_emu_bc_batch_open) vkb_emu_bcn_batch_drop(); /* never left open by a stream; to be sure */
     vkb_srv_replay_cb = cb;
+    if (__builtin_expect(vkb_fcap_any, 0)) vkb_fcap_cb_begin(c->table, cb); /* DIAG frame capture (server_fcap.c) */
     vkb_bstore_cb = VK_NULL_HANDLE; /* the barrier store (server_barrierpin.c): set by this recording's begin when it wants it */
     vkb_bstore_arena = NULL;
     uint8_t bsm = c->table && c->table->id < VKB_MAX_TABLES ? vkb_bstore_mode[c->table->id] : 0;
@@ -2525,10 +2771,30 @@ void vkb_sv_vkEndCommandBuffer(vkb_srv_call *c)
         __atomic_store_n(&c->conn->replay_total, total, __ATOMIC_RELAXED);
     }
     const int sc = vkb_srvcall_on(c->table); /* SRVCALL: the cheaper per-command steps below, same commands to the driver */
-    while (s && pos + 8 <= len) {
+    /* layer8 (server_layer8.c): a rendering run part by part: [l8_start, l8_end) of the stream again for parts 1..l8_n-1 */
+    int l8_n = 0, l8_k = 0;
+    size_t l8_start = 0, l8_end = 0;
+    int l8_live = c->table && c->table->id < VKB_MAX_TABLES && __atomic_load_n(&vkb_layer8_live[c->table->id], __ATOMIC_ACQUIRE);
+    vkb_layer8_chunk = -1;
+    while (s && (pos + 8 <= len || (l8_n && pos == l8_end))) {
+        if (__builtin_expect(l8_n && pos == l8_end, 0)) {
+            vkb_layer8_chunk = -1;
+            if (++l8_k < l8_n) {
+                layer8_state(c, s, l8_start, &scratch);
+                vkb_layer8_chunk = l8_k;
+                pos = l8_start;
+            } else
+                l8_n = 0;
+            if (pos + 8 > len) break;
+        }
         uint32_t id, n;
         memcpy(&id, s + pos, 4);
         memcpy(&n, s + pos + 4, 4);
+        if (__builtin_expect(l8_live && !l8_n && id == VKB_CMD_vkCmdBeginRendering, 0)) {
+            size_t e = 0;
+            int parts = vkb_layer8_plan(c->table, cb, s, len, pos, c->d.arena, &e);
+            if (parts > 1) l8_n = parts, l8_k = 0, l8_start = pos, l8_end = e, vkb_layer8_chunk = 0;
+        }
         pos += 8;
         if (id >= VKB_CMD_COUNT || !(sc ? stream_cmd_fast(id) : is_stream_cmd(id)) || n > len - pos) {
             VKB_ERR("command stream: bad entry (id %u, %u bytes) after %u commands", id, n, ncmds);
@@ -2589,6 +2855,19 @@ void vkb_sv_vkEndCommandBuffer(vkb_srv_call *c)
             pos += (n + 7) & ~(size_t)7;
             ncmds++;
             continue;
+        }
+        if (id == VKB_CMD_vkCmdBeginRenderPass || id == VKB_CMD_vkCmdBeginRenderPass2) rp_open = 1;
+        else if (id == VKB_CMD_vkCmdBeginRendering) dr_open = 1;
+        else if (id == VKB_CMD_vkCmdEndRenderPass || id == VKB_CMD_vkCmdEndRenderPass2 || id == VKB_CMD_vkCmdNextSubpass ||
+                 id == VKB_CMD_vkCmdNextSubpass2 || id == VKB_CMD_vkCmdEndRendering) {
+            int *open = id == VKB_CMD_vkCmdEndRendering ? &dr_open : &rp_open;
+            if (!*open) {
+                nopass_say(c, cb, id);
+                pos += (n + 7) & ~(size_t)7;
+                ncmds++;
+                continue;
+            }
+            if (id != VKB_CMD_vkCmdNextSubpass && id != VKB_CMD_vkCmdNextSubpass2) *open = 0;
         }
         if (!sc || __builtin_expect(__atomic_load_n(&test_want, __ATOMIC_RELAXED) != -1, 0)) test_delay(id);
         ll_draws += need == 1 && id != VKB_CMD_vkCmdBeginTransformFeedbackEXT;
@@ -2673,6 +2952,7 @@ void vkb_sv_vkEndCommandBuffer(vkb_srv_call *c)
                 }
             }
         }
+        if (__builtin_expect(vkb_fcap_any, 0)) vkb_fcap_cmd(id, ncmds); /* DIAG frame capture: the command's place */
         vkb_srv_handlers[id](&sub);
         if (__builtin_expect((db_rep || db_cpt) && need == 2, 0)) {
             db_lastp = vkb_srv_replay_comp;
@@ -2755,6 +3035,7 @@ void vkb_sv_vkEndCommandBuffer(vkb_srv_call *c)
         pos += (n + 7) & ~(size_t)7;
         ncmds++;
     }
+    vkb_layer8_chunk = -1;
     vkb_enc_free(&scratch);
     if (vkb_emu_bc_batch_open) vkb_emu_bcn_batch_flush();
     vkb_srv_current_cmd = "vkEndCommandBuffer (the driver's, after the stream)";
@@ -2770,6 +3051,7 @@ void vkb_sv_vkEndCommandBuffer(vkb_srv_call *c)
 #undef DB_SLOT_NOW
     if (__builtin_expect(db_live, 0)) vkb_dish_tick(c->table);
     test_delay(VKB_CMD_COUNT);
+    if (__builtin_expect(vkb_fcap_any, 0)) vkb_fcap_cb_end(c->table, cb, rp_open || dr_open, ncmds); /* DIAG frame capture */
     VkResult r = c->dt->vkEndCommandBuffer(cb);
     vkb_srv_current_cmd = vkb_cmd_names[VKB_CMD_vkEndCommandBuffer];
     vkb_srv_replay_cb = VK_NULL_HANDLE;
@@ -2781,6 +3063,7 @@ void vkb_sv_vkEndCommandBuffer(vkb_srv_call *c)
         VKB_WARN("VKBRIDGE_TEST_END_FAIL: vkEndCommandBuffer failed on purpose");
     }
     if (begin_r != VK_SUCCESS) r = begin_r;
+    if (r == VK_SUCCESS) vkb_pooltrim_cb_recorded(cb, len);
     if (r == VK_SUCCESS) vkb_ll_cb_recorded(cb, ncmds, len, ll_draws, ll_disp, ll_copies, ll_pl, ll_np);
     if (r == VK_SUCCESS && dsa.on) vkb_drawsig_recorded(c->table, cb, &dsa);
     if (r != VK_SUCCESS) {
@@ -2858,6 +3141,7 @@ void vkb_sv_vkbHello(vkb_srv_call *c)
                 snprintf(pr->comm, sizeof(pr->comm), "%.*s", at ? (int)(at - comm) : (int)len, comm);
                 if (at && at + 1 < comm + len) snprintf(pr->pkey, sizeof(pr->pkey), "%.*s", (int)(comm + len - at - 1), at + 1);
             }
+            vkb_warm_client_hello(c->conn->proc->pkey); /* W2 S2: a program starts: the server's own warm replay stops */
             vkb_preset_load(c->conn->proc); /* the app id is known: its preset, before its first request */
             vkb_report_hello(c->conn->proc);
         }
@@ -3138,10 +3422,20 @@ static void run_request(vkb_srv_conn *conn, vkb_srv_call *c, uint32_t cmd, uint3
     }
     test_delay(cmd);
     vkb_srv_count_work(conn->proc, cmd);
+    if (cmd == VKB_CMD_vkUpdateDescriptorSets && conn->proc) /* the perf line's desc_writes_s (a peek: the handler decodes it untouched) */
+        __atomic_add_fetch(&conn->proc->wk_dwrites, vkb_desc_writes_peek(&c->d), __ATOMIC_RELAXED);
     uint8_t hk = vkb_hk_cmd[cmd]; /* server_heapkind.c: a create/destroy is counted, a rare kind's growth measured */
     long hk0 = hk ? vkb_hk_begin(hk) : 0;
     vkb_srv_handlers[cmd](c);
-    if (hk) vkb_hk_end(hk, conn->proc, hk0);
+    if (hk) {
+        int refused = c->status != VKB_ST_OK;
+        if (!refused && vkb_cmd_result[cmd] && c->r.len >= sizeof(int32_t)) {
+            int32_t vr;
+            memcpy(&vr, c->r.buf, sizeof(vr));
+            refused = vr < 0;
+        }
+        vkb_hk_end(hk, conn->proc, hk0, refused);
+    }
     __atomic_store_n(&conn->running, 0, rseq == 1 ? __ATOMIC_RELAXED : __ATOMIC_RELEASE);
     if (vkb_trail_enabled()) vkb_trail_note(&conn->trail, started, cmd, c->status, c->r.buf, c->r.len);
     tl = &vkb_srv_tl; /* the handler may have left this thread's TLS block where it was; re-read is the safe form */
@@ -3278,9 +3572,10 @@ static void conn_loop(void *arg)
         int fc_cmd = h.cmd == VKB_CMD_vkCreateImage || h.cmd == VKB_CMD_vkCreateBuffer;
         /* maintenance4's requirements: taken ahead the same way, not counted in the creates' line */
         int fc_req = h.cmd == VKB_CMD_vkGetDeviceImageMemoryRequirements || h.cmd == VKB_CMD_vkGetDeviceBufferMemoryRequirements;
-        int fc_take = (fc_cmd || fc_req) && (h.flags & VKB_F_FAST_CREATE) && h.barrier && conn->proc &&
+        int fv_cmd = h.cmd == VKB_CMD_vkCreateImageView; /* VKBRIDGE_FAST_VIEWS (client/fastview.c, vkb_srv_fast_view_pre) */
+        int fc_take = (fc_cmd || fc_req || fv_cmd) && (h.flags & VKB_F_FAST_CREATE) && h.barrier && conn->proc &&
                       __atomic_load_n(&conn->proc->fast_create, __ATOMIC_ACQUIRE) == 2;
-        fc_tail = h.cmd == VKB_CMD_vkCreateImage && (h.flags & VKB_F_CREATE_REQS);
+        fc_tail = (h.cmd == VKB_CMD_vkCreateImage || h.cmd == VKB_CMD_vkCreateBuffer) && (h.flags & VKB_F_CREATE_REQS);
         fc_owed = 0, fc_ahead = 0, fc_wait_ns = 0;
         uint64_t fc_t0 = fc_cmd ? mono_ns() : 0, fc_t1 = 0;
         /* the swapchain's own wait for a frame (VKB_F_PRESENT_WAIT): its queue wait and its handler timed for the
@@ -3325,7 +3620,7 @@ static void conn_loop(void *arg)
         if (__atomic_load_n(&running_seq, __ATOMIC_RELAXED)) conn->n_single++;
         run_request(conn, &st->c, h.cmd, h.table, wait_ns, NULL);
         if (rts_on) rts_t2 = mono_ns();
-        if (fc_req) fc_owed = 0, fc_ahead = 0;
+        if (fc_req || fv_cmd) fc_owed = 0, fc_ahead = 0;
         if (fc_cmd) {
             fc_owed = 0, fc_tail = 0;
             uint64_t t2 = mono_ns();
@@ -3352,6 +3647,7 @@ static void conn_loop(void *arg)
                 for (int i = 0; i < st->c.nclose; i++) close(st->c.close_after[i]);
                 break;
             }
+            if (conn->proc) vkb_uifps_note(conn->proc->pid, conn->proc->comm, h.cmd); /* the Steam UI's frame rate (server_uifps.c) */
             if (rts_on) {
                 uint64_t t3 = mono_ns();
                 /* a fast create's wait inside its handler (fc_wait_ns) is order time, not handler time */

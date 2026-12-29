@@ -5,6 +5,7 @@
  * they are shared).
  */
 #define _GNU_SOURCE
+#include <stdio.h>
 #include "vkb_page.h"
 #include "vkb_client.h"
 #include "gen/vkb_client_gen.h"
@@ -37,7 +38,7 @@ typedef struct rq_entry {
     VkBufferCreateFlags flags;
     int shareable;
     int have, have_dedicated;     /* answers known: requirements; dedicated (VkMemoryDedicatedRequirements) */
-    int owned;                    /* one image's own answers (from its create's reply, rq_image_reqs): freed with the image */
+    int owned;                    /* one image's or buffer's own answers (from its create's reply, rq_image_reqs / rq_buffer_reqs): freed with it */
     VkMemoryRequirements req;
     VkBool32 prefers_dedicated, requires_dedicated;
     struct rq_entry *next;
@@ -89,6 +90,41 @@ typedef struct dq_entry {
 #define DQ_HB 512
 #define DQ_MAX 4096
 
+/* own allocations asked for at most this many live textures: Mali allows 16384 allocations a process and a map-count blowup
+ * (GTA V) came from too many; over it a texture is suballocated as without the switch (TEXLAZY design sec 7) */
+#define TEX_DED_MAX 2048u
+
+/* <app id>:1|0,... (the app's per-game rows: VKBRIDGE_TEXLAZY_GAMES, VKBRIDGE_QUERY_BATCH_GAMES): 1 / 0 for app id, -1 when not listed */
+int vkb_game_choice(const char *g, const char *id)
+{
+    if (!g || !id || !*id) return -1;
+    size_t n = strlen(id);
+    for (const char *c = g; *c;) {
+        if (!strncmp(c, id, n) && c[n] == ':' && (c[n + 1] == '0' || c[n + 1] == '1') && (!c[n + 2] || c[n + 2] == ',')) return c[n + 1] - '0';
+        const char *comma = strchr(c, ',');
+        if (!comma) break;
+        c = comma + 1;
+    }
+    return -1;
+}
+
+/* RAM in MB (MemTotal; VKBRIDGE_FAKE_MEMTOTAL_MB for tests, as the server), UINT64_MAX when unknown */
+static uint64_t tex_ram_mb(void)
+{
+    const char *f = getenv("VKBRIDGE_FAKE_MEMTOTAL_MB");
+    if (f && *f) return strtoull(f, NULL, 10);
+    FILE *m = fopen("/proc/meminfo", "re");
+    if (!m) return UINT64_MAX;
+    char line[128];
+    uint64_t kb = 0;
+    while (fgets(line, sizeof(line), m))
+        if (!strncmp(line, "MemTotal:", 9)) {
+            kb = strtoull(line + 9, NULL, 10);
+            break;
+        }
+    fclose(m);
+    return kb ? kb >> 10 : UINT64_MAX;
+}
 typedef struct vkb_rq_cache {
     pthread_mutex_t lock;
     dq_entry *dq[DQ_HB];
@@ -104,6 +140,11 @@ typedef struct vkb_rq_cache {
     int ded_clear;                /* clear prefersDedicatedAllocation where safe */
     int ded_imitate;              /* VKBRIDGE_TEST_PREFER_DEDICATED: report it set, as Mali does (host tests) */
     vkb_map ded_keep;             /* VkBuffer/VkImage the app made for external memory -> (void*)1 */
+    int tex_ded;                  /* VKBRIDGE_TEXLAZY_DED=1 or VKBRIDGE_TEXLAZY=1/force: sampled-only textures ask for their own memory */
+    vkb_map tex_ded_imgs;         /* VkImage -> (void*)1: eligible at its create, (void*)2: told to take its own memory */
+    uint64_t tex_ded_n, tex_ded_bytes;
+    uint32_t tex_ded_live;        /* images told so and not destroyed: at most TEX_DED_MAX (Mali's allocation count) */
+    uint64_t tex_ded_capped;      /* answers left alone at the cap */
     uint64_t ded_cleared;         /* answers changed (one log line at the first) */
 } vkb_rq_cache;
 
@@ -145,6 +186,19 @@ void vkb_memory_init_device(vkb_device *d)
         vkb_map_init(&c->buffers);
         vkb_map_init(&c->images);
         vkb_map_init(&c->ded_keep);
+        vkb_map_init(&c->tex_ded_imgs);
+        const char *tx = getenv("VKBRIDGE_TEXLAZY_DED"), *tl = getenv("VKBRIDGE_TEXLAZY");
+        /* TEXLAZY (server_texlazy.c) defers only textures in memory of their own: its switch asks for that too, the same way the
+         * server reads it: this game's choice (VKBRIDGE_TEXLAZY_GAMES, the app's per-game row) first, then the switch; auto = under
+         * 8.3 GB of RAM (the server's line) */
+        int game = vkb_game_choice(getenv("VKBRIDGE_TEXLAZY_GAMES"), getenv("SteamAppId"));
+        if (game == 1) tl = "force";
+        if (game == 0) tl = "0";
+        c->tex_ded = (tx && !strcmp(tx, "1")) || (tl && (!strcmp(tl, "1") || !strcmp(tl, "force") || (!strcmp(tl, "auto") && tex_ram_mb() < 8500)));
+        if (c->tex_ded)
+            VKB_WARN("TEXLAZY: sampled-only textures of 256 KB or more ask for their own memory, at most %u at once (%s)", TEX_DED_MAX,
+                     game == 1 ? "this game On" : tx && !strcmp(tx, "1") ? "VKBRIDGE_TEXLAZY_DED=1" : !strcmp(tl, "force") ? "VKBRIDGE_TEXLAZY=force" :
+                     !strcmp(tl, "auto") ? "VKBRIDGE_TEXLAZY=auto, under 8.3 GB" : "VKBRIDGE_TEXLAZY=1");
         const char *e = getenv("VKBRIDGE_DEDICATED_HINT");
         c->ded_clear = e && *e ? atoi(e) != 0 : arm_driver(d->pd);
         c->ded_imitate = getenv("VKBRIDGE_TEST_PREFER_DEDICATED") && atoi(getenv("VKBRIDGE_TEST_PREFER_DEDICATED")) == 1;
@@ -207,6 +261,49 @@ static void ded_hint(vkb_device *dev, VkMemoryRequirements2 *pReq, int keep)
     }
 }
 
+/* TEXLAZY gate G0 (VKBRIDGE_TEXLAZY_DED=1, off by default; a test switch): can DXVK be made to give each texture its own memory?
+ * A texture the game only samples (no colour/depth/storage/input-attachment use), optimal, single-sample, not sparse/alias, not made
+ * for external memory, gets prefersDedicatedAllocation set when its size is 256 KB or more. Counted in a line every 256 such answers. */
+#define TEX_DED_MIN ((VkDeviceSize)256 << 10)
+static void tex_ded_track(vkb_device *dev, VkImage img, const VkImageCreateInfo *ci)
+{
+    vkb_rq_cache *c = dev->buf_reqs;
+    if (!c || !c->tex_ded) return;
+    const VkImageUsageFlags rw = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_STORAGE_BIT |
+                                 VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT;
+    if (!(ci->usage & VK_IMAGE_USAGE_SAMPLED_BIT) || (ci->usage & rw) || ci->tiling != VK_IMAGE_TILING_OPTIMAL ||
+        ci->samples != VK_SAMPLE_COUNT_1_BIT || (ci->flags & (VK_IMAGE_CREATE_SPARSE_BINDING_BIT | VK_IMAGE_CREATE_ALIAS_BIT)) ||
+        ded_external(ci->pNext))
+        return;
+    vkb_map_put(&c->tex_ded_imgs, (uint64_t)img, (void *)1);
+}
+
+static void tex_ded_hint(vkb_device *dev, VkMemoryRequirements2 *pReq, VkImage img)
+{
+    vkb_rq_cache *c = dev->buf_reqs;
+    if (!c || !c->tex_ded || pReq->memoryRequirements.size < TEX_DED_MIN) return;
+    void *have = vkb_map_get(&c->tex_ded_imgs, (uint64_t)img);
+    if (!have) return;
+    for (VkBaseOutStructure *b = pReq->pNext; b; b = b->pNext) {
+        if (b->sType != VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS) continue;
+        if (have == (void *)1) { /* the first answer for it: counted against the cap (a second query answers the same) */
+            pthread_mutex_lock(&c->lock);
+            int room = c->tex_ded_live < TEX_DED_MAX;
+            if (room) c->tex_ded_live++, vkb_map_put(&c->tex_ded_imgs, (uint64_t)img, (void *)2);
+            pthread_mutex_unlock(&c->lock);
+            if (!room) {
+                if (__atomic_fetch_add(&c->tex_ded_capped, 1, __ATOMIC_RELAXED) == 0)
+                    VKB_WARN("TEXLAZY: %u textures have their own memory; more are suballocated as without the switch", TEX_DED_MAX);
+                return;
+            }
+        }
+        ((VkMemoryDedicatedRequirements *)b)->prefersDedicatedAllocation = VK_TRUE;
+        uint64_t n = __atomic_add_fetch(&c->tex_ded_n, 1, __ATOMIC_RELAXED);
+        uint64_t mb = (__atomic_add_fetch(&c->tex_ded_bytes, pReq->memoryRequirements.size, __ATOMIC_RELAXED)) >> 20;
+        if (n == 1 || !(n & 255)) VKB_WARN("TEXLAZY gate G0: own memory asked for %llu textures, %llu MB so far", (unsigned long long)n, (unsigned long long)mb);
+    }
+}
+
 static int ded_kept(vkb_device *dev, uint64_t handle)
 {
     vkb_rq_cache *c = dev->buf_reqs;
@@ -235,6 +332,7 @@ void vkb_memory_destroy_device(vkb_device *d)
     vkb_map_destroy(&c->buffers);
     vkb_map_destroy(&c->images);
     vkb_map_destroy(&c->ded_keep);
+    vkb_map_destroy(&c->tex_ded_imgs);
     pthread_mutex_destroy(&c->lock);
     free(c);
     d->buf_reqs = NULL;
@@ -339,6 +437,47 @@ static void rq_store_in(vkb_device *dev, int images, uint64_t handle, const VkMe
 
 static int image_shareable(vkb_device *dev, VkImage i);
 static void fix_reqs(vkb_device *dev, VkMemoryRequirements *r, int allow_shared);
+
+static int buffer_shareable(vkb_device *dev, VkBuffer b);
+static void fix_buf_reqs(vkb_device *dev, VkMemoryRequirements *r, int allow_shared);
+
+/* VKB_KNOB_BUF_REQS_SHIFT: the requirements vkCreateBuffer's reply carried (q), kept for the buffer as vkGetBufferMemoryRequirements2
+ * would have kept them (the driver's answer with the client's memory-type translation). A buffer of a create info the cache keys gets
+ * them in that entry; any other (a pNext, the cache full at RQ_MAX) an entry of its own, freed with the buffer. */
+static void rq_buffer_reqs(vkb_device *dev, VkBuffer buffer, const vkb_fast_reqs *q)
+{
+    vkb_rq_cache *c = dev->buf_reqs;
+    if (!c || !q->have || !buffer) return;
+    if (!vkb_map_get(&c->buffers, (uint64_t)buffer)) {
+        rq_entry *e = calloc(1, sizeof(*e));
+        if (!e) return;
+        e->owned = 1;
+        vkb_map_put(&c->buffers, (uint64_t)buffer, e);
+    }
+    VkMemoryRequirements r = q->req;
+    fix_buf_reqs(dev, &r, buffer_shareable(dev, buffer));
+    VkMemoryDedicatedRequirements ded = {VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS, NULL, q->prefers, q->requires};
+    rq_store_in(dev, 0, (uint64_t)buffer, &r, &ded);
+    /* VKBRIDGE_TEST_FAST_CREATE_VERIFY=1 (a proof run): the reply's answer against the server's vkGetBufferMemoryRequirements2 asked as before */
+    static int verify = -1;
+    if (verify < 0) verify = getenv("VKBRIDGE_TEST_FAST_CREATE_VERIFY") && !strcmp(getenv("VKBRIDGE_TEST_FAST_CREATE_VERIFY"), "1");
+    if (!verify) return;
+    VkMemoryDedicatedRequirements wd = {VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS};
+    VkMemoryRequirements2 w = {VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2, &wd};
+    VkBufferMemoryRequirementsInfo2 info = {VK_STRUCTURE_TYPE_BUFFER_MEMORY_REQUIREMENTS_INFO_2, NULL, buffer};
+    vkb_wire_vkGetBufferMemoryRequirements2((VkDevice)dev, &info, &w);
+    fix_buf_reqs(dev, &w.memoryRequirements, buffer_shareable(dev, buffer));
+    int same = !memcmp(&w.memoryRequirements, &r, sizeof(r)) && wd.prefersDedicatedAllocation == q->prefers &&
+               wd.requiresDedicatedAllocation == q->requires;
+    static uint64_t n, bad;
+    uint64_t k = __atomic_add_fetch(&n, 1, __ATOMIC_RELAXED), b = same ? __atomic_load_n(&bad, __ATOMIC_RELAXED) : __atomic_add_fetch(&bad, 1, __ATOMIC_RELAXED);
+    if (!same)
+        VKB_WARN("fast create verify: buffer %llx: reply %llu/%llu/0x%x, server %llu/%llu/0x%x", (unsigned long long)(uint64_t)buffer,
+                 (unsigned long long)r.size, (unsigned long long)r.alignment, r.memoryTypeBits, (unsigned long long)w.memoryRequirements.size,
+                 (unsigned long long)w.memoryRequirements.alignment, w.memoryRequirements.memoryTypeBits);
+    if (!(k & (k - 1))) vkb_log_info_always("fast create verify: %llu buffer answers from create replies compared with the server's, %llu differ",
+                                            (unsigned long long)k, (unsigned long long)b);
+}
 
 /* VKBRIDGE_FAST_CREATE: the requirements vkCreateImage's reply carried (q), kept for the image as vkGetImageMemoryRequirements2
  * would have kept them (the driver's answer with the client's memory-type translation; the dedicated hint is applied when asked).
@@ -457,6 +596,10 @@ static int fast_buffer(const VkBufferCreateInfo *ci)
     return fast;
 }
 
+/* the requirements the last synchronous vkCreateBuffer reply of this thread carried (VKB_F_CREATE_REQS): create_buffer may send the
+ * create twice (shareable first), and the last one is the buffer made */
+static __thread vkb_fast_reqs buf_got;
+
 static VkResult wire_create_buffer(VkDevice device, const VkBufferCreateInfo *ci, const VkAllocationCallbacks *a, VkBuffer *pBuffer)
 {
     /* t112: the synchronous create sends *pBuffer too, and the server takes a tagged value there for a name the client chose
@@ -464,8 +607,13 @@ static VkResult wire_create_buffer(VkDevice device, const VkBufferCreateInfo *ci
      * are on (pvbgra_check's hostbuf). That stale name was filed again for the new buffer: two app buffers, one handle, the older
      * one's copies landing in the newer one (pvbgra_test 5/8, bufnames_check). As create_view does for texel buffer views. */
     *pBuffer = VK_NULL_HANDLE;
-    if (fast_buffer(ci)) vkb_call_fast_next(VKB_F_FAST_CREATE);
-    return vkb_wire_vkCreateBuffer(device, ci, a, pBuffer);
+    buf_got.have = 0;
+    int reqs = vkb_buf_reqs();
+    uint32_t fl = (fast_buffer(ci) ? VKB_F_FAST_CREATE : 0) | (reqs ? VKB_F_CREATE_REQS : 0);
+    if (fl) vkb_call_fast_next(fl);
+    VkResult r = vkb_wire_vkCreateBuffer(device, ci, a, pBuffer);
+    if (reqs) vkb_fast_reqs_take(&buf_got);
+    return r;
 }
 
 static int rq_lookup(vkb_device *dev, VkBuffer buffer, VkMemoryRequirements *req, VkMemoryDedicatedRequirements *dedicated)
@@ -567,6 +715,7 @@ VkResult vkb_create_buffer_sync(VkDevice device, const VkBufferCreateInfo *pCrea
     VkResult r = create_buffer(device, pCreateInfo, pAllocator, pBuffer);
     if (r == VK_SUCCESS) {
         rq_buffer_created(dev, pCreateInfo, *pBuffer, can_share(dev) && !vkb_map_get(&dev->unshared, (uint64_t)*pBuffer));
+        rq_buffer_reqs(dev, *pBuffer, &buf_got); /* the create's reply carried them (VKB_KNOB_BUF_REQS_SHIFT) */
         ded_track(dev, (uint64_t)*pBuffer, pCreateInfo->pNext, 0);
         /* a driver handle that looks like a name (server_bufmap.c) would be taken for one: no names on this device */
         if (((uint64_t)*pBuffer & VKB_BUFMAP_MASK) == VKB_BUFMAP_TAG && !__atomic_exchange_n(&dev->bn_off, 1, __ATOMIC_RELAXED))
@@ -702,7 +851,10 @@ VKAPI_ATTR void VKAPI_CALL vkb_ep_vkDestroyBuffer(VkDevice device, VkBuffer buff
 {
     if (!buffer) return;
     vkb_bufview_buffer_destroyed(vkb_dev(device), buffer);
-    if (vkb_dev(device)->buf_reqs) vkb_map_remove(&vkb_dev(device)->buf_reqs->buffers, (uint64_t)buffer);
+    if (vkb_dev(device)->buf_reqs) {
+        rq_entry *e = vkb_map_remove(&vkb_dev(device)->buf_reqs->buffers, (uint64_t)buffer);
+        if (e && e->owned) free(e); /* its own answers (rq_buffer_reqs), not a create info's */
+    }
     ded_forget(vkb_dev(device), (uint64_t)buffer);
     vkb_map_remove(&vkb_dev(device)->unshared, (uint64_t)buffer);
     vkb_wire_vkDestroyBuffer(device, buffer, pAllocator);
@@ -748,6 +900,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkb_ep_vkCreateImage(VkDevice device, const VkIma
     if (r == VK_SUCCESS) {
         rq_image_created(dev, &ci, pCreateInfo->format, *pImage);
         vkb_emu_image_created(dev, pCreateInfo, *pImage);
+        tex_ded_track(dev, *pImage, pCreateInfo);
         ded_track(dev, (uint64_t)*pImage, pCreateInfo->pNext, pCreateInfo->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT);
         rq_image_reqs(dev, *pImage, &q);
     }
@@ -764,6 +917,12 @@ VKAPI_ATTR void VKAPI_CALL vkb_ep_vkDestroyImage(VkDevice device, VkImage image,
         if (e && e->owned) free(e);
     }
     ded_forget(dev, (uint64_t)image);
+    if (dev->buf_reqs && dev->buf_reqs->tex_ded) {
+        vkb_rq_cache *c = dev->buf_reqs;
+        pthread_mutex_lock(&c->lock);
+        if (vkb_map_remove(&c->tex_ded_imgs, (uint64_t)image) == (void *)2 && c->tex_ded_live) c->tex_ded_live--;
+        pthread_mutex_unlock(&c->lock);
+    }
     vkb_emu_image_destroyed(dev, image);
     vkb_wire_vkDestroyImage(device, image, pAllocator);
 }
@@ -851,6 +1010,7 @@ VKAPI_ATTR void VKAPI_CALL vkb_ep_vkGetImageMemoryRequirements2(VkDevice device,
     }
     /* A plane of a disjoint image (VkImagePlaneMemoryRequirementsInfo) is treated alike. */
     ded_hint(dev, pReq, ded_kept(dev, (uint64_t)pInfo->image));
+    tex_ded_hint(dev, pReq, pInfo->image);
 }
 
 VKAPI_ATTR void VKAPI_CALL vkb_ep_vkGetDeviceBufferMemoryRequirements(VkDevice device, const VkDeviceBufferMemoryRequirements *pInfo,
@@ -1285,6 +1445,7 @@ VKAPI_ATTR void VKAPI_CALL vkb_ep_vkFreeMemory(VkDevice device, VkDeviceMemory m
     (void)pAllocator;
     if (!memory) return;
     vkb_device *dev = vkb_dev(device);
+    vkb_uicache_memfd_drop(device, memory); /* before the free is sent: the handle cannot come back with this fd */
     vkb_memory *m = vkb_map_remove(&dev->memories, (uint64_t)memory);
     vkb_call c;
     vkb_call_begin(&c, VKB_CMD_vkFreeMemory, dev->obj.table);

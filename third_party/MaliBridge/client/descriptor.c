@@ -365,8 +365,7 @@ VKAPI_ATTR void VKAPI_CALL vkb_ep_vkGetPrivateData(VkDevice device, VkObjectType
 
 VKAPI_ATTR VkResult VKAPI_CALL vkb_ep_vkSetDebugUtilsObjectNameEXT(VkDevice device, const VkDebugUtilsObjectNameInfoEXT *pNameInfo)
 {
-    (void)device;
-    (void)pNameInfo;
+    vkb_hudtap_name(device, pNameInfo); /* hudtap.c: vkd3d's HUD-tap slot names only, when the server takes them; else nothing */
     return VK_SUCCESS;
 }
 
@@ -830,6 +829,36 @@ static int ds_oversize(const ds_pool *p, const VkDescriptorSetAllocateInfo *ai)
     return 0;
 }
 
+/* A set with a descriptor type the pool never listed (its pPoolSizes has none of it). The spec
+ * lets a driver refuse it, but desktop drivers allocate it from the pool's shared memory and
+ * native Vulkan games count on that (a Vulkan renderer whose compute sets take a storage image
+ * from a pool without storage images quit with an error dialog on the refusal). The books cannot
+ * know what this driver says, so such an allocation goes to the driver as it is. ds_lock held. */
+static int ds_missing_type(const ds_pool *p, const VkDescriptorSetAllocateInfo *ai)
+{
+    for (uint32_t i = 0; i < ai->descriptorSetCount; i++) {
+        const ds_layout *l = layout_find(ai->pSetLayouts[i]);
+        if (!l || !l->known) continue;
+        for (int t = 0; t < DS_TYPES; t++)
+            if (l->count[t] && !p->size[t]) return 1;
+    }
+    return 0;
+}
+
+/* After the driver allocated such sets: the books take off what they can see (the sets and the
+ * listed types), never below zero. ds_lock held. */
+static void ds_books_take(ds_pool *p, const VkDescriptorSetAllocateInfo *ai)
+{
+    uint32_t n = ai->descriptorSetCount;
+    p->sets_left = p->sets_left > n ? p->sets_left - n : 0;
+    for (uint32_t i = 0; i < n; i++) {
+        const ds_layout *l = layout_find(ai->pSetLayouts[i]);
+        if (!l || !l->known) continue;
+        for (int t = 0; t < DS_TYPES; t++)
+            p->left[t] = p->left[t] > l->count[t] ? p->left[t] - l->count[t] : 0;
+    }
+}
+
 /* Set by ds_allocate on this thread: the refusal was a pool full after its growth, the normal
  * "pool full" DXVK and vkd3d-proton answer by moving on to another pool. Not a failure. */
 static __thread int ds_full_answer;
@@ -958,6 +987,17 @@ static VkResult ds_allocate(VkDevice device, const VkDescriptorSetAllocateInfo *
     if (!p || p->max_batch <= 1) {
         pthread_mutex_unlock(&ds_lock);
         return vkb_wire_vkAllocateDescriptorSets(device, ai, out);
+    }
+    if (p->books && ds_missing_type(p, ai)) {
+        /* Under the lock, so the books and the driver's pool stay in step. */
+        VkResult r = vkb_wire_vkAllocateDescriptorSets(device, ai, out);
+        if (r == VK_SUCCESS) ds_books_take(p, ai);
+        static int said;
+        if (!__atomic_exchange_n(&said, 1, __ATOMIC_RELAXED))
+            VKB_INFO("descriptor set of a type its pool never listed: left to the driver (%s; not said again)",
+                     r == VK_SUCCESS ? "allocated" : "refused");
+        pthread_mutex_unlock(&ds_lock);
+        return r;
     }
     if (p->books) {
         VkResult nr = ds_alloc_named(device, p, ai, out);

@@ -195,7 +195,11 @@ VKAPI_ATTR VkResult VKAPI_CALL vkb_ep_vkGetSemaphoreFdKHR(VkDevice device, const
 
 VKAPI_ATTR VkResult VKAPI_CALL vkb_ep_vkGetMemoryFdKHR(VkDevice device, const VkMemoryGetFdInfoKHR *pGetFdInfo, int *pFd)
 {
-    VkResult r = vkb_wire_vkGetMemoryFdKHR(device, pGetFdInfo, pFd);
+    /* a memory exported before: a dup of its kept fd, the same dma-buf (uicache.c) */
+    uint64_t seq;
+    int kept = vkb_uicache_memfd_get(device, pGetFdInfo, pFd, &seq);
+    VkResult r = kept ? VK_SUCCESS : vkb_wire_vkGetMemoryFdKHR(device, pGetFdInfo, pFd);
+    if (!kept && r == VK_SUCCESS && pFd) vkb_uicache_memfd_put(device, pGetFdInfo, *pFd, seq);
     if (r == VK_SUCCESS && pFd) vkb_dmabuf_sync_memory_export(pGetFdInfo, *pFd);
     return r;
 }

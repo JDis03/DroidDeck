@@ -4,5 +4,5 @@ set -euo pipefail
 root=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
 . "${root}/tools/malibridge/release.env"
 bash "${root}/third_party/MaliBridge/scripts/build-client-linux.sh" "$@"
-# app/build.gradle compares this with the server's version: both speak the same protocol, so a stale client would not fail.
+# app/build.gradle compares this with the server's version: a stale client may not connect, or may connect and run old code.
 echo "${MALIBRIDGE_VERSION}" > "$1/usr/local/share/vkbridge/version"

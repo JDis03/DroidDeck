@@ -10,12 +10,14 @@ void vkb_emu_install_features(vkb_srv_table *dev)
     vkb_emu_cmdstate_install(dev);
     vkb_emu_shader_install(dev);
     vkb_emu_bcn_install(dev);
+    vkb_emu_depth_clamp_install(dev); /* beneath the divisor and polygon variants: their binds pass it unchanged */
     vkb_emu_divisor_install(dev);
 }
 
 void vkb_emu_uninstall_features(vkb_srv_table *dev)
 {
     vkb_emu_divisor_uninstall(dev);
+    vkb_emu_depth_clamp_uninstall(dev);
     vkb_emu_bcn_uninstall(dev);
     vkb_emu_shader_uninstall(dev);
     vkb_emu_cmdstate_uninstall(dev);

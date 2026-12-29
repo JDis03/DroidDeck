@@ -58,6 +58,11 @@ typedef struct {
     PFN_vkUpdateDescriptorSetWithTemplate update_tmpl;
     PFN_vkCreateImageView create_view;
     PFN_vkDestroyImageView destroy_view;
+    PFN_vkUpdateDescriptorSets update_sets;
+    /* null descriptors the driver itself got in vkUpdateDescriptorSets (the hang record's line): where the driver has
+     * robustness2 the app's nulls reach it as they are (the stand-ins, server_nulldesc.c, are below no one there) */
+    uint64_t nulls, descs;
+    uint32_t sec[8], per_sec[8]; /* nulls per second, the last 8 seconds (sec: which second a slot holds) */
 } dr_dev;
 
 static dr_dev devs[VKB_MAX_TABLES];
@@ -190,6 +195,61 @@ static VKAPI_ATTR void VKAPI_CALL dr_UpdateDescriptorSetWithTemplate(VkDevice d,
     __atomic_store_n(&cur_upd.tmpl, 0, __ATOMIC_RELEASE);
 }
 
+/* A write's descriptors: how many are null (a view, buffer or texel view the app left VK_NULL_HANDLE) */
+static uint32_t write_nulls(const VkWriteDescriptorSet *w, uint32_t *total)
+{
+    uint32_t n = 0, c = w->descriptorCount;
+    *total += c;
+    for (uint32_t i = 0; i < c; i++) {
+        uint32_t ty = w->descriptorType;
+        if (ty == VK_DESCRIPTOR_TYPE_SAMPLER) n += w->pImageInfo && !w->pImageInfo[i].sampler;
+        else if (ty == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER || ty == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE ||
+                 ty == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE || ty == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT)
+            n += w->pImageInfo && !w->pImageInfo[i].imageView;
+        else if (ty == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER || ty == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER ||
+                 ty == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC || ty == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC)
+            n += w->pBufferInfo && !w->pBufferInfo[i].buffer;
+        else if (ty == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER || ty == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER)
+            n += w->pTexelBufferView && !w->pTexelBufferView[i];
+    }
+    return n;
+}
+
+static VKAPI_ATTR void VKAPI_CALL dr_UpdateDescriptorSets(VkDevice d, uint32_t nw, const VkWriteDescriptorSet *w, uint32_t nc,
+                                                          const VkCopyDescriptorSet *cp)
+{
+    dr_dev *x = dev_of(d);
+    if (!x || !x->update_sets) return;
+    uint32_t nulls = 0, total = 0;
+    for (uint32_t i = 0; w && i < nw; i++) nulls += write_nulls(&w[i], &total);
+    __atomic_add_fetch(&x->descs, total, __ATOMIC_RELAXED);
+    if (nulls) {
+        __atomic_add_fetch(&x->nulls, nulls, __ATOMIC_RELAXED);
+        uint32_t sec = (uint32_t)(now_ms() / 1000), k = sec & 7;
+        if (__atomic_load_n(&x->sec[k], __ATOMIC_RELAXED) != sec) { /* a new second for this slot (a race loses a few counts: a log line) */
+            __atomic_store_n(&x->per_sec[k], 0, __ATOMIC_RELAXED);
+            __atomic_store_n(&x->sec[k], sec, __ATOMIC_RELAXED);
+        }
+        __atomic_add_fetch(&x->per_sec[k], nulls, __ATOMIC_RELAXED);
+    }
+    x->update_sets(d, nw, w, nc, cp);
+}
+
+/* The hang record's line (server_lostlog.c): the null descriptors device id's driver got itself; 0 bytes when not recorded */
+int vkb_descrec_nulls_line(uint32_t id, char *buf, size_t cap)
+{
+    if (!buf || !cap || off > 0 || !id || id >= VKB_MAX_TABLES) return 0;
+    dr_dev *x = &devs[id];
+    if (!x->update_sets) return 0;
+    uint32_t now = (uint32_t)(now_ms() / 1000), recent = 0;
+    for (int k = 0; k < 8; k++)
+        if (now - __atomic_load_n(&x->sec[k], __ATOMIC_RELAXED) < 8) recent += __atomic_load_n(&x->per_sec[k], __ATOMIC_RELAXED);
+    return snprintf(buf, cap, "null descriptors the driver got itself (vkUpdateDescriptorSets writes; copies and templates not counted): "
+                    "%u in the last 8 s, %llu of %llu written since the device was made", recent,
+                    (unsigned long long)__atomic_load_n(&x->nulls, __ATOMIC_RELAXED),
+                    (unsigned long long)__atomic_load_n(&x->descs, __ATOMIC_RELAXED));
+}
+
 #define DR_HOOK(field, fn, save)                                                                     \
     do {                                                                                             \
         if (t->real.field && t->dt.field == t->real.field) {                                        \
@@ -214,6 +274,7 @@ void vkb_descrec_device_init(vkb_srv_table *t)
     DR_HOOK(vkUpdateDescriptorSetWithTemplate, dr_UpdateDescriptorSetWithTemplate, update_tmpl);
     DR_HOOK(vkCreateImageView, dr_CreateImageView, create_view);
     DR_HOOK(vkDestroyImageView, dr_DestroyImageView, destroy_view);
+    DR_HOOK(vkUpdateDescriptorSets, dr_UpdateDescriptorSets, update_sets);
     __atomic_store_n(&x->device, t->device, __ATOMIC_RELEASE);
     for (uint32_t top = __atomic_load_n(&devs_top, __ATOMIC_RELAXED); top <= t->id;)
         if (__atomic_compare_exchange_n(&devs_top, &top, t->id + 1, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) break;

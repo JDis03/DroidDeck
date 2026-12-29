@@ -607,3 +607,60 @@ int vkb_spv_clip_discard(spv_mod *m, uint32_t loc, uint32_t n, uint32_t var)
     }
     return m->err ? -1 : 0;
 }
+
+int vkb_spv_clip_fs(spv_mod *m, uint32_t loc, uint32_t n)
+{
+    /* OpCapability Shader; OpMemoryModel Logical GLSL450; OpEntryPoint Fragment %4 "main";
+     * OpExecutionMode %4 OriginUpperLeft; %2 void; %3 fn; %4 = OpFunction; %5 = OpLabel; return */
+    static const uint32_t words[] = {0x07230203u, 0x00010000u, 0, 6, 0,
+                                     (2u << 16) | SpvOpCapability, 1,
+                                     (3u << 16) | SpvOpMemoryModel, 0, 1,
+                                     (5u << 16) | SpvOpEntryPoint, SpvExecutionModelFragment, 4, 0x6e69616du, 0,
+                                     (3u << 16) | SpvOpExecutionMode, 4, 7,
+                                     (2u << 16) | SpvOpTypeVoid, 2,
+                                     (3u << 16) | SpvOpTypeFunction, 3, 2,
+                                     (5u << 16) | SpvOpFunction, 2, 4, 0, 3,
+                                     (2u << 16) | SpvOpLabel, 5,
+                                     (1u << 16) | SpvOpReturn,
+                                     (1u << 16) | SpvOpFunctionEnd};
+    if (spv_parse(m, words, sizeof(words)) != 0 || vkb_spv_clip_discard(m, loc, n, 0) != 0) {
+        spv_free(m);
+        return -1;
+    }
+    return 0;
+}
+
+/* The storage class a pointer id points into, or 0. */
+static uint32_t ptr_storage(const spv_mod *m, uint32_t id)
+{
+    int d = spv_find_def(m, id);
+    if (d < 0) return 0;
+    const spv_inst *in = &m->ins[d];
+    if (in->op == SpvOpVariable) return in->w[2];
+    int t = spv_find_def(m, in->w[0]);
+    return t >= 0 && m->ins[t].op == SpvOpTypePointer ? m->ins[t].w[1] : 0;
+}
+
+int vkb_spv_clip_late_tests(spv_mod *m)
+{
+    int early = -1;
+    for (uint32_t i = 0; i < m->count; i++)
+        if (m->ins[i].op == SpvOpExecutionMode && m->ins[i].n >= 3 && m->ins[i].w[1] == 9 /* EarlyFragmentTests */) early = (int)i;
+    if (early < 0) return 0;
+    for (uint32_t i = 0; i < m->count; i++) /* PostDepthCoverage needs the early tests */
+        if (m->ins[i].op == SpvOpExecutionMode && m->ins[i].n >= 3 && m->ins[i].w[1] == 4446) return -1;
+    for (uint32_t i = 0; i < m->count; i++) {
+        const spv_inst *in = &m->ins[i];
+        uint32_t op = in->op;
+        if (op == 99 /* ImageWrite */ || (op >= 227 && op <= 242) /* atomics */ || op == 318 || op == 319 ||
+            op == 5614 || op == 5615 || op == 6035)
+            return -1;
+        if ((op == SpvOpStore || op == 63 /* CopyMemory */) && in->n >= 3) {
+            uint32_t sc = ptr_storage(m, in->w[0]);
+            /* Uniform (a BufferBlock), Image, StorageBuffer, PhysicalStorageBuffer */
+            if (sc == 2 || sc == 11 || sc == 12 || sc == 5349) return -1;
+        }
+    }
+    spv_remove(m, (uint32_t)early);
+    return 1;
+}

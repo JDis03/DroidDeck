@@ -22,8 +22,9 @@
  * /proc/self/task/<tid>/{stat,schedstat} (and wchan when asleep) every SAMPLE_MS until the present, and sends what each did
  * over that time: on a core, waiting for one, asleep (in what), in uninterruptible sleep (the disk), major page faults. So a
  * hitch outside the bridge (cause=other/outside) names the game's thread and how it was held. Cost: one wakeup per threshold
- * of frames (none per present beyond two stores); the reads only while a frame is already over the threshold, and none once
- * the server's per-process budget of lines is spent (VKB_HITCH_TH_LINES + 1 windows sent: it drops the rest).
+ * of frames (none per present beyond two stores); the reads only while a frame is already over the threshold (every SAMPLE_MS
+ * for its first 2 s, then every 2 s: a load or a quit is not a hitch), and none once the server's per-process budget of lines
+ * is spent (VKB_HITCH_TH_LINES + 1 windows sent: it drops the rest).
  */
 #define _GNU_SOURCE
 #include "vkb_client.h"
@@ -100,6 +101,12 @@ static void decide_env(void)
 #define SAMPLE_MS 20u
 #define TS_MAX 256
 #define TS_LONGEST_NS 10000000000ull /* a frame sampled at most this long (a load screen) */
+/* past this much of one frame (a load or a quit: no present, not a hitch) the threads are read only every SPARSE_NS, the present
+ * still looked for every SPARSE_TICK_MS ( 12-11: RE3's 13 s quit on the X820 had vkb-hitchsamp at 27-31 % of a core, reading
+ * 53 threads every 20 ms until the 10 s cap) */
+#define DENSE_NS 2000000000ull
+#define SPARSE_NS 2000000000ull
+#define SPARSE_TICK_MS 50u
 static uint64_t s_start, s_frame; /* atomic: the current frame's start (the last present) and the presents before it */
 static int s_started;
 
@@ -202,7 +209,8 @@ static int read_bytes(uint64_t *v)
     return 1;
 }
 
-static uint32_t th_sent; /* windows sent (the sampler thread only) */
+static uint32_t th_sent;      /* windows sent (the sampler thread only) */
+static uint32_t th_long_sent; /* ... of them after the budget, for frames of VKB_HITCH_TH_LONG_MS and longer */
 
 static void *sampler(void *arg)
 {
@@ -220,7 +228,8 @@ static void *sampler(void *arg)
         struct timespec ts;
         /* a process that stopped presenting (a launcher, a wait screen): after its one window (at most TS_LONGEST_NS)
          * wait for the next present, instead of sampling every SAMPLE_MS again (11-21: 15-20 % of a core) */
-        if (th_sent > VKB_HITCH_TH_LINES) { /* the server's line budget is spent for good (its "the rest not" line came with the last window):
+        int late = th_sent > VKB_HITCH_TH_LINES; /* the server's budget of lines is spent: from now only frames of 1 s and longer */
+        if (late && th_long_sent > VKB_HITCH_TH_LONG_LINES) { /* ... and theirs too (its "the rest not" line came with the last window):
                                              * more windows are dropped there, so no more /proc reads (a save load of long frames: 21 % of a core) */
             ts.tv_sec = 1, ts.tv_nsec = 0;
             nanosleep(&ts, NULL);
@@ -231,6 +240,7 @@ static void *sampler(void *arg)
             nanosleep(&ts, NULL);
             continue;
         }
+        if (late && thr < VKB_HITCH_TH_LONG_MS) thr = VKB_HITCH_TH_LONG_MS; /* one wakeup a frame, no /proc read unless it reaches 1 s */
         uint64_t due = st + (uint64_t)thr * 1000000ull;
         ts.tv_sec = (time_t)(due / 1000000000ull), ts.tv_nsec = (long)(due % 1000000000ull);
         clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, NULL);
@@ -240,11 +250,18 @@ static void *sampler(void *arg)
         int io = read_bytes(&rb0);
         sample_tasks(a, &na, 1, self, tick_ns);
         uint32_t ns = 0;
+        uint64_t last_sample = t0;
         do {
-            ts.tv_sec = 0, ts.tv_nsec = SAMPLE_MS * 1000000L;
+            uint64_t now = vkb_hitch_now();
+            int dense = now - t0 < DENSE_NS;
+            ts.tv_sec = 0, ts.tv_nsec = (long)(dense ? SAMPLE_MS : SPARSE_TICK_MS) * 1000000L;
             nanosleep(&ts, NULL);
-            sample_tasks(a, &na, 0, self, tick_ns);
-            ns++;
+            now = vkb_hitch_now();
+            if (dense || now - last_sample >= SPARSE_NS) { /* past DENSE_NS: one read every SPARSE_NS, the present still seen on time */
+                sample_tasks(a, &na, 0, self, tick_ns);
+                ns++;
+                last_sample = now;
+            }
         } while (__atomic_load_n(&s_frame, __ATOMIC_ACQUIRE) == fr && vkb_hitch_now() - t0 < TS_LONGEST_NS);
         vkb_hitch_msg m;
         memset(&m, 0, sizeof(m));
@@ -290,7 +307,8 @@ static void *sampler(void *arg)
             m.th[k].wc = (uint16_t)(t->wc[best] ? best : 0);
         }
         send_msg(&m);
-        th_sent++;
+        if (late) th_long_sent++;
+        else th_sent++;
         done_st = st;
     }
     return NULL;

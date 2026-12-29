@@ -52,7 +52,8 @@ typedef struct {
     spv_mod m;
     const char *why;
     uint32_t bound0;
-    uint8_t *qual; /* by function id: takes a UniformConstant pointer parameter */
+    uint8_t *qual; /* by function id: takes a UniformConstant pointer parameter (or, with all: any function but an entry point) */
+    int all;       /* vkb_spv_inline_all: every function called is inlined (the compile-timeout fallback, server_guard.c FB_INLINE) */
 } ictx;
 
 static int def_idx(const spv_mod *m, uint32_t id) { return spv_find_def(m, id); }
@@ -66,6 +67,13 @@ static int is_uc_pointer(const spv_mod *m, uint32_t type)
 static void mark_qualifying(ictx *c)
 {
     spv_mod *m = &c->m;
+    if (c->all) { /* every function but the entry points */
+        for (uint32_t i = 0; i < m->count; i++)
+            if (m->ins[i].op == SpvOpFunction && m->ins[i].w[1] < c->bound0) c->qual[m->ins[i].w[1]] = 1;
+        for (uint32_t i = 0; i < m->count; i++)
+            if (m->ins[i].op == 15 /* OpEntryPoint */ && m->ins[i].n >= 2 && m->ins[i].w[1] < c->bound0) c->qual[m->ins[i].w[1]] = 0;
+        return;
+    }
     for (uint32_t i = 0; i < m->count; i++) {
         if (m->ins[i].op != SpvOpFunction) continue;
         uint32_t fid = m->ins[i].w[1];
@@ -312,10 +320,12 @@ static void drop_function(ictx *c, uint32_t fid)
     free(ids);
 }
 
-int vkb_spv_inline(const uint32_t *code, size_t size, uint32_t **out, size_t *out_size, unsigned *calls, unsigned *funcs, const char **why)
+static int inline_mode(const uint32_t *code, size_t size, uint32_t **out, size_t *out_size, unsigned *calls, unsigned *funcs, const char **why,
+                       int all)
 {
     ictx c;
     memset(&c, 0, sizeof(c));
+    c.all = all;
     *calls = *funcs = 0;
     if (spv_parse(&c.m, code, size) != 0) { *why = "the module does not parse"; spv_free(&c.m); return -1; }
     c.bound0 = c.m.header[3];
@@ -350,4 +360,14 @@ int vkb_spv_inline(const uint32_t *code, size_t size, uint32_t **out, size_t *ou
     free(c.qual);
     spv_free(&c.m);
     return rc;
+}
+
+int vkb_spv_inline(const uint32_t *code, size_t size, uint32_t **out, size_t *out_size, unsigned *calls, unsigned *funcs, const char **why)
+{
+    return inline_mode(code, size, out, out_size, calls, funcs, why, 0);
+}
+
+int vkb_spv_inline_all(const uint32_t *code, size_t size, uint32_t **out, size_t *out_size, unsigned *calls, unsigned *funcs, const char **why)
+{
+    return inline_mode(code, size, out, out_size, calls, funcs, why, 1);
 }

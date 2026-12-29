@@ -16,6 +16,12 @@
 typedef struct vkb_pv3d_fns {
     PFN_vkCmdPipelineBarrier barrier;
     PFN_vkCmdCopyImage copy;
+    /* the barriers' destination stages: 0 = ALL_COMMANDS (the probe); the fix gives the image stage set (server_bxdst.c: a
+     * destination without vertex/index input or indirect reads costs Arm's driver nothing, ALL_COMMANDS ~0.5 ms a junction) */
+    VkPipelineStageFlags dst;
+    /* told of each barrier recorded (the barrier census), or NULL */
+    void (*said)(void *ctx, VkPipelineStageFlags dst);
+    void *ctx;
 } vkb_pv3d_fns;
 
 typedef struct vkb_pv3d_pair {

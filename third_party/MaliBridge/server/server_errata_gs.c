@@ -16,6 +16,10 @@
  * geometry shaders (DXVK requires geometryShader), so a game's own geometry shaders still reach
  * this driver - the crash containment is all they have, as before.
  *
+ * Huawei's Maleoon 910 (4 players' logs, 0.5.7) crashes the same way on the geometry shaders Zink makes for Steam's windows: Steam
+ * never shows. There it is told by the instance, Zink's with the app name steam or steamwebhelper (t->zink_steam): Steam's process is
+ * called "exe" in one of those logs, a name a game may have too. Xwayland and every game keep what the driver has.
+ *
  * The process is told by its name in the hello (the process's comm, server_conn.c), at
  * vkCreateInstance: the wrappers are installed only on the listed processes' instances, so no
  * other process pays for them. They go over every other query wrapper (installed last), so what
@@ -61,8 +65,9 @@ int vkb_errata_gs_process(const vkb_srv_proc *p)
 int vkb_errata_gs_hidden(const vkb_srv_table *t, VkPhysicalDevice pd, char *why, size_t cap)
 {
     if (why && cap) why[0] = 0;
-    if (!t || !vkb_errata_gs_process(t->proc)) return 0;
-    return vkb_errata_gs_driver(t, pd, why, cap);
+    if (!t) return 0;
+    if (vkb_errata_gs_process(t->proc) && vkb_errata_gs_driver(t, pd, why, cap)) return 1;
+    return vkb_errata_gs_maleoon(t, pd, why, cap);
 }
 
 /* ------------------------------------------------------------------ what the process is shown */
@@ -113,7 +118,7 @@ static const vkb_srv_table *query_inst(void)
 static int hidden(const vkb_srv_table *t, VkPhysicalDevice pd)
 {
     char why[320];
-    if (!vkb_errata_gs_driver(t, pd, why, sizeof(why))) return 0;
+    if (!vkb_errata_gs_hidden(t, pd, why, sizeof(why))) return 0;
     vkb_errata_info_once("errata: gs_hide: geometry shaders hidden from %s (%s) - issue #11", t->proc ? t->proc->comm : "?", why);
     return 1;
 }
@@ -152,7 +157,7 @@ static VKAPI_ATTR void VKAPI_CALL gs_GetPhysicalDeviceProperties2(VkPhysicalDevi
 
 void vkb_errata_gs_instance_install(vkb_srv_table *t)
 {
-    if (!vkb_errata_gs_process(t->proc)) return;
+    if (!vkb_errata_gs_process(t->proc) && !t->zink_steam) return;
     /* the driver half is asked per query (per physical device); a driver outside the range costs
      * these processes a properties query per feature query, nothing else */
     if (t->dt.vkGetPhysicalDeviceFeatures) t->gs_f1 = t->dt.vkGetPhysicalDeviceFeatures, t->dt.vkGetPhysicalDeviceFeatures = gs_GetPhysicalDeviceFeatures;

@@ -8,7 +8,9 @@
  *   - the built-in preset, presets_builtin.inc, compiled in (data only: one line per game), taken
  *     only on a GPU it was tested on: each entry lists deviceName substrings ("Mali-G720"); when
  *     none of them is in the name of a GPU the server drives (its self-test's), or the list is
- *     empty, the entry is not applied and its lines are said once, to copy into the file.
+ *     empty, the entry is not applied and its lines are said once, to copy into the file;
+ *     a list that starts with "lead/" is a lead row (never shown on a device): taken on its GPUs only with VKBRIDGE_LEADS=1,
+ *     else said there as off ("a built-in lead preset ... exists; off").
  *
  * Where a switch comes from, first found wins (vkb_srv_env_src, server_pcache.c):
  *   1. <cache dir>/presets/<appid>.env   the user's own choice for that one game
@@ -65,7 +67,8 @@ struct vkb_preset {
     preset_kv kv[PRESET_MAX];
     char untested[512]; /* built-in lines not applied: not tested on this GPU */
     int builtin_taken;  /* a built-in line tested on this GPU was taken: the untested ones are not said */
-    char note[1100];    /* the line saying so, or "" */
+    char lead_off[512]; /* lead rows ("lead/" GPUs) for this GPU, not applied: VKBRIDGE_LEADS is not 1 */
+    char note[2300];    /* the line(s) saying so, or "" */
 };
 
 static const struct {
@@ -82,18 +85,29 @@ static const char *const keys[] = {
     /* textures, descriptors, shaders */
     "VKBRIDGE_BC_TRANSCODE", "VKBRIDGE_BC_TRANSCODE_QUALITY", "VKBRIDGE_BC_ASTC_BLOCK", "VKBRIDGE_TEX_MAXDIM",
     "VKBRIDGE_BC_TX_BUDGET", "VKBRIDGE_BC_TX_FALLBACK_MB", "VKBRIDGE_BC_SPLIT_SUBMIT",
-    "VKBRIDGE_DESC_CUT", "VKBRIDGE_VIEW_QUARANTINE", "VKBRIDGE_SPIRV_FIX", "VKBRIDGE_SHARED_BARRIER", "VKBRIDGE_SHARED_BARRIER_DUMP",
+    "VKBRIDGE_DESC_CUT", "VKBRIDGE_VIEW_QUARANTINE", "VKBRIDGE_SPIRV_FIX", "VKBRIDGE_SPV_ROBUST_SSBO", "VKBRIDGE_SPV_HEAP_CLAMP", "VKBRIDGE_SPV_LIVE_SAMPLES", "VKBRIDGE_SPV_LIVE_SAMPLES_ONLY", "VKBRIDGE_SPV_ROBUST_IMAGE", "VKBRIDGE_RE4_CULL_ALL", "VKBRIDGE_PERF_FAULTS", "VKBRIDGE_SHARED_BARRIER", "VKBRIDGE_SHARED_BARRIER_DUMP",
     "VKBRIDGE_SHARED_BARRIER_DUMP_MAX", "VKBRIDGE_SHARED_BARRIER_ONLY", "VKBRIDGE_SHARED_BARRIER_SKIP", "VKBRIDGE_SHARED_BARRIER_LOCKSTEP",
-    "VKBRIDGE_WAVE32",
-    "VKBRIDGE_SPIRV_SUBST",
-    "VKBRIDGE_SSBO_ALIGN",
+    "VKBRIDGE_WAVE32", "VKBRIDGE_CLIP_DEPTH", "VKBRIDGE_WLS_GUARD",
+    "VKBRIDGE_SPIRV_SUBST", "VKBRIDGE_UNPACK_HALF",
+    "VKBRIDGE_SSBO_ALIGN", "VKBRIDGE_SSBO_VKD3D_FITS", "VKBRIDGE_PERFPLUS_LEARN",
     "VKBRIDGE_NO_XFB_FOLD", "VKBRIDGE_NO_NULLDESC", "VKBRIDGE_NULLDESC_2D", "VKBRIDGE_NO_ELASTIC_POOLS", "VKBRIDGE_FLIP_RETAIN_MB",
     "VKBRIDGE_BITWISE_ALL", "VKBRIDGE_NO_COMPRESSION", "VKBRIDGE_NO_FORCED_ROBUSTNESS", "VKBRIDGE_NO_PCACHE",
     /* extensions */
     "VKBRIDGE_HIDE_CALIBRATED_TS", "VKBRIDGE_NO_FP16", "VKBRIDGE_HIDE_VRS",
     /* pipeline compiles */
     "VKBRIDGE_ASYNC_COMPILE", "VKBRIDGE_ASYNC_COMPILE_WAIT_MS", "VKBRIDGE_CACHE_FEEDBACK", "VKBRIDGE_NO_CACHE_FEEDBACK",
-    "VKBRIDGE_RECIPE", "VKBRIDGE_RECIPE_YIELD", /* pipeline recipes (server_recipe_layer.c): 1 record + replay, 2 record only, 0 off */
+    "VKBRIDGE_RECIPE", "VKBRIDGE_RECIPE_YIELD", "VKBRIDGE_RECIPE_MAX_MB", /* pipeline recipes (server_recipe_layer.c): 1 record + replay, 2 record only, 0 off; record cap in MB */
+    "VKBRIDGE_RECIPE_WORLD_RPASSES", "VKBRIDGE_RECIPE_PHASE2_MAX_S", "VKBRIDGE_RECIPE_PHASE2", "VKBRIDGE_RECIPE_PHASE2_LOW_MB", /* phase 2 memory line; phase 2: the game's world by render passes per frame (ER 150); its cap in s */
+    "VKBRIDGE_LAZY_PIPES", /* found pipelines made at their first bind (server_lazypipe.c): 1 on, "count" (default) only counts, 0 off */
+    "VKBRIDGE_LAZY_NEW", /* creates no cache lists deferred too (server_lazypipe.c): 1 made-good only, 2 + new graphics, 3 all; off by default */
+    "VKBRIDGE_LAZY_CODEFILE", "VKBRIDGE_LAZY_CODEFILE_MB", /* deferred creates' code in <name>.code (server_codefile.c), read at the device's start */
+    /* added since s7t, read on the client's connection thread at its device's start (12-08 sweep). Not taken, server-wide or read
+     * on another thread (stay <cache dir>/env only): VKBRIDGE_GPU_MEMLAT (the counter thread), VKBRIDGE_RAM_CENSUS_S and _PIPE_KB,
+     * VKBRIDGE_DRAWSIG_S (one value for all devices), VKBRIDGE_HEAP_PURGE_END(_MB), VKBRIDGE_BC_SCRATCH_IDLE_ANY_S,
+     * VKBRIDGE_PCACHE_PARK_BACKOFF, VKBRIDGE_SYSMEM_* (read once for the server) */
+    "VKBRIDGE_WLS_AUTO",      /* the shared-memory guard learned per game (server_wlsauto.c) */
+    "VKBRIDGE_STORE_CENSUS", "VKBRIDGE_RAM_CENSUS", "VKBRIDGE_MEMREPORT", /* log-only diagnostics, per device */
+    "VKBRIDGE_DRAWSIG", "VKBRIDGE_DRAWSIG_PROC", /* draw signatures (server_drawsig.c), per device */
     /* hangs */
     "VKBRIDGE_HANG_DETECT", "VKBRIDGE_HANG_AFTER_MS", "VKBRIDGE_SKIP_SHADERS",
     /* the client's (vkb_preset_client_knobs) */
@@ -101,7 +115,7 @@ static const char *const keys[] = {
     "VKBRIDGE_DMABUF_SYNC_MS", "VKBRIDGE_DMABUF_SYNC_FAKE_OLD", "VKBRIDGE_PRESENT_RELEASE_THREAD", "VKBRIDGE_ASYNC_ACQUIRE",
     "VKBRIDGE_SKIP_REDUNDANT_BINDS",
     /* what the app is shown (vkb_preset_client_values) */
-    "VKBRIDGE_HEAP_MAX_MB", "VKBRIDGE_SPOOF_GPU",
+    "VKBRIDGE_HEAP_MAX_MB", "VKBRIDGE_HEAP_FOLLOW_FREE", "VKBRIDGE_HEAP_DXVK1_FIT", "VKBRIDGE_SPOOF_GPU",
     /* the client's frame wait (vkb_preset_client_values) */
     "VKBRIDGE_PRESENT_TIMEOUT_S",
     /* the per-hitch line (server_hitch.c, sent to the client in vkbQueryServer) */
@@ -114,11 +128,23 @@ static const char *const keys[] = {
     "VKBRIDGE_PACER",
     /* a crasher's stand-in with a stand-in vertex shader, one strike per create (server_guard.c; Forza Horizon 4 on the G925) */
     "VKBRIDGE_VS_STANDIN",
+    /* one pipeline compile at a time on the game's devices (server_guard.c, read at device creation): FH4 on the G925 r49p1 */
+    "VKBRIDGE_COMPILE_SERIAL",
     /* the tessellation stand-in after a second contained compile crash (server_guard.c; default on, a preset may set =0) */
     "VKBRIDGE_TESS_STANDIN",
     /* arm B: a global barrier after compute dispatches (server_conn.c), mode 3 = only after the listed shaders' (server_dishash.c);
      * read with vkb_srv_env at device creation and at each recording's start, so a game's preset reaches them */
     "VKBRIDGE_DISPATCH_BARRIER", "VKBRIDGE_DISPATCH_BARRIER_HASHES",
+    /* pv_view3d_base's copy form for views of a 3D image from slice 0 too (server_errata_view3d.c, read when the fix installs at device
+     * creation): Silent Hill 2's fog grid on Arm's driver */
+    "VKBRIDGE_PV3D_ANYBASE",
+    /* renderings of more than 8 layers drawn in 8-layer parts (server_layer8.c, read at device creation): Arm's driver drops layers 8+ */
+    "VKBRIDGE_LAYER8",
+    /* big RGBA8 textures of DXVK programs at a fixed rate on phones under 9 GB (server_halftex.c, read at device creation): a game's
+     * preset may turn it off (=0) or on (=1) */
+    "VKBRIDGE_HALFTEX", "VKBRIDGE_HALFTEX_EXACT_MB",
+    /* our catch-all barriers' exact destination (default on) and the barrier census (default off): server_bxdst.c, read at device creation */
+    "VKBRIDGE_BARRIER_EXACT", "VKBRIDGE_BARRIER_CENSUS",
 };
 
 static int allowed(const char *k)
@@ -306,6 +332,16 @@ static int tested_here(const char *tested)
             if (*t) t++;
             continue;
         }
+        /* "multiViewport=0": any GPU whose driver lacks multiViewport (every Arm Mali; the server emulates it there, and the
+         * vs_vpindex erratum hides shaderOutputViewportIndex: a game whose shaders pick a viewport may need a row on that cause,
+         * whatever the GPU's name) */
+        if (!strcmp(one, "multiViewport=0")) {
+            for (int i = 0; i < vkb_npds; i++)
+                if (vkb_pds[i].no_multiviewport) return 1;
+            t += n;
+            if (*t) t++;
+            continue;
+        }
         for (int i = 0; one[0] && i < vkb_npds; i++)
             if (strstr(vkb_pds[i].name, one)) return 1;
         t += n;
@@ -314,16 +350,38 @@ static int tested_here(const char *tested)
     return 0;
 }
 
+/* Lead rows: a GPU list that starts with "lead/" ("lead/Mali-G720,Mali-G925") marks a row whose code or line was never shown on a
+ * device (no measured 'no loss' yet). On a GPU it names it is taken only with VKBRIDGE_LEADS=1 (<cache dir>/env or the server's
+ * environment; not a preset key); otherwise it is said, with its lines, and not applied, so a player's session is the same as
+ * without the row. On a GPU it does not name it is an untested row like any other. */
+#define LEAD_PREFIX "lead/"
+static int leads_on(void)
+{
+    const char *v = vkb_srv_env_global("VKBRIDGE_LEADS");
+    return v && !strcmp(v, "1");
+}
+
+static void add_words(char *buf, size_t cap, const char *kv)
+{
+    size_t o = strlen(buf);
+    if (o < cap - 1) snprintf(buf + o, cap - o, "%s%s", o ? " " : "", kv);
+}
+
 /* One built-in entry: taken on a GPU it was tested on, else kept aside to be said */
 static void take_entry(struct vkb_preset *p, const char *gpus, const char *kv, const char *where)
 {
+    int lead = gpus && !strncmp(gpus, LEAD_PREFIX, strlen(LEAD_PREFIX));
+    if (lead) gpus += strlen(LEAD_PREFIX);
+    if (lead && tested_here(gpus) && !leads_on()) {
+        add_words(p->lead_off, sizeof(p->lead_off), kv);
+        return;
+    }
     if (tested_here(gpus)) {
         take_words(p, kv, VKB_ENV_SRC_PRESET_BUILTIN, where);
         p->builtin_taken = 1;
         return;
     }
-    size_t o = strlen(p->untested);
-    if (o < sizeof(p->untested) - 1) snprintf(p->untested + o, sizeof(p->untested) - o, "%s%s", o ? " " : "", kv);
+    add_words(p->untested, sizeof(p->untested), kv);
 }
 
 static void load_builtin(struct vkb_preset *p)
@@ -392,33 +450,59 @@ static size_t text_of(const struct vkb_preset *p, char *out, size_t cap)
     return o < cap ? o : cap - 1;
 }
 
-void vkb_preset_load(vkb_srv_proc *pr)
+int vkb_preset_appid(const vkb_srv_proc *pr, char *id, size_t cap)
 {
-    char id[24], exe[260] = "", fbuf[24];
-    app_id(pr->pkey, id, sizeof(id));
+    char exe[260] = "", fbuf[24];
+    app_id(pr->pkey, id, cap);
     /* no Steam app id, or a Steam shortcut's (>= 2^31: a non-Steam copy started from Steam): the game by its exe */
     if (!id[0] || strtoull(id, NULL, 10) >= 2147483648ull) {
         exe_of(pr, exe, sizeof(exe));
         const char *m = exe_appid(exe, fbuf, sizeof(fbuf));
-        if (!m) return;
-        snprintf(id, sizeof(id), "%s", m);
+        if (!m) return id[0] = 0, 0;
+        snprintf(id, cap, "%s", m);
     }
+    return 1;
+}
+
+void vkb_preset_load(vkb_srv_proc *pr)
+{
+    char id[24], exe[260] = "";
+    if (!vkb_preset_appid(pr, id, sizeof(id))) return;
+    app_id(pr->pkey, exe, sizeof(exe));
+    if (!exe[0] || strtoull(exe, NULL, 10) >= 2147483648ull) exe_of(pr, exe, sizeof(exe)); /* matched by its exe: named in the line */
+    else exe[0] = 0;
     struct vkb_preset *p = calloc(1, sizeof(*p));
     if (!p) return;
     snprintf(p->appid, sizeof(p->appid), "%s", id);
     load_builtin(p);
     load_file(p);
+    if (p->lead_off[0]) { /* said whether or not another row applied (a different row for this very GPU); first in the note (the
+                          * session report keeps its first 1100 bytes) */
+        char gpu[300], one[1100];
+        gpu_names(gpu, sizeof(gpu));
+        const char *dir = vkb_pcache_dir();
+        snprintf(one, sizeof(one),
+                 "preset for steam%s: a built-in lead preset for %s exists (not shown on a device yet); off. VKBRIDGE_LEADS=1 takes it, or "
+                 "copy it to %s/presets/%s.env: %s",
+                 p->appid, gpu, dir ? dir : "<cache dir>", p->appid, p->lead_off);
+        if (first_time(one)) VKB_INFO("%s", one);
+        size_t o = strlen(p->note);
+        if (o < sizeof(p->note) - 1) snprintf(p->note + o, sizeof(p->note) - o, "%s%s", o ? "; " : "", one);
+    }
     /* Said only when no built-in line for this title applied: next to a GPU row that applied, a generic untested row's
      * 'not applied' read as if the title ran with no preset (RE3 / DMC5 on a Mali-G925, both lines one after the other) */
     if (p->untested[0] && !p->builtin_taken) {
         char gpu[300];
         gpu_names(gpu, sizeof(gpu));
         const char *dir = vkb_pcache_dir();
-        snprintf(p->note, sizeof(p->note),
+        char one[1100];
+        snprintf(one, sizeof(one),
                  "preset for steam%s: a built-in preset exists but was not tested on %s; not applied. To try it, copy it to "
                  "%s/presets/%s.env: %s",
                  p->appid, gpu, dir ? dir : "<cache dir>", p->appid, p->untested);
-        if (first_time(p->note)) VKB_INFO("%s", p->note);
+        if (first_time(one)) VKB_INFO("%s", one);
+        size_t o = strlen(p->note);
+        if (o < sizeof(p->note) - 1) snprintf(p->note + o, sizeof(p->note) - o, "%s%s", o ? "; " : "", one);
     }
     if (!p->n && !p->note[0]) {
         free(p);
@@ -508,6 +592,9 @@ uint32_t vkb_preset_client_knobs(void)
     const char *fc = vkb_srv_env("VKBRIDGE_FAST_CREATE");
     w |= (fc && *fc ? knob(fc) : VKB_KNOB_ON) << VKB_KNOB_FAST_CREATE_SHIFT;
     w |= (vkb_emu_bcn_rules_wanted() ? VKB_KNOB_OFF : VKB_KNOB_ON) << VKB_KNOB_FAST_CREATE_BC_SHIFT;
+    /* a buffer's requirements in its create's reply (server_conn.c): said either way, so the client knows this server adds them */
+    const char *br = vkb_srv_env("VKBRIDGE_BUF_REQS");
+    w |= (br && *br ? knob(br) : VKB_KNOB_ON) << VKB_KNOB_BUF_REQS_SHIFT;
     /* the frame pacer (client/pacer.c): read only by the client's getenv before, so a line in <cache dir>/env (what the
      * app's Performance setting writes) never reached the game; the guest's VKBRIDGE_PACER still wins */
     const char *pc = vkb_srv_env("VKBRIDGE_PACER");
@@ -553,10 +640,11 @@ static void bad_value(const char *key, const char *v, const char *want)
 }
 
 /* A /proc/meminfo line in KB (fake: the variable that stands in for it in tests, in MB, fractions
- * too), 0 when unknown */
+ * too), 0 when unknown. The fake is read from <cache dir>/env too: on a phone the server's process environment
+ * holds only HOME and that file's MALI_* lines, so a test there can only write the file. */
 static uint64_t meminfo_kb(const char *key, const char *fake)
 {
-    const char *f_ = getenv(fake);
+    const char *f_ = vkb_srv_env_global(fake);
     char from_file[32];
     if (f_ && f_[0] == '@') {
         /* tests only: the number is read from that file at every call, so a host test can change it mid-run */
@@ -594,7 +682,7 @@ uint64_t vkb_memavail_kb(void) { return meminfo_kb("MemAvailable", "VKBRIDGE_FAK
 uint64_t vkb_swaptotal_mb(void) { return meminfo_kb("SwapTotal", "VKBRIDGE_FAKE_SWAPTOTAL_MB") >> 10; }
 uint64_t vkb_swapfree_mb(void)
 {
-    const char *f = getenv("VKBRIDGE_FAKE_SWAPFREE_MB");
+    const char *f = vkb_srv_env_global("VKBRIDGE_FAKE_SWAPFREE_MB");
     if (f && *f) return strtoull(f, NULL, 10); /* 0 is a value here (swap used up) */
     return meminfo_kb("SwapFree", "VKBRIDGE_FAKE_SWAPFREE_MB") >> 10;
 }
@@ -620,7 +708,7 @@ uint32_t vkb_heap_default_cap_mb(int mode, uint64_t ram_mb)
  * free for the game. A Mali driver has no VK_EXT_memory_budget (none in any player's log), so the heap
  * size is all DXVK and vkd3d-proton go by: DXGI's DedicatedVideoMemory is the largest device-local heap
  * (4064 MB under the 4096 cap) and games size their texture pools from it; on Mali (an integrated GPU)
- * DXVK enforces no budget, so a smaller heap refuses nothing, it only changes what the game is told.
+ * DXVK 2.x enforces no budget, so a smaller heap refuses nothing there (DXVK 1.x does: see heap_follow_free).
  * a player log (vivo X300, 11350 MB, 2.9-3.5 GB free at the game's start): Gas Station Simulator
  * (UE5) took 3.0-3.3 GB of GPU memory under the 4096 cap and the system killed the bridge (exit 137)
  * both times. With as much free as the cap or more nothing changes. Fixed per process at its first query,
@@ -634,6 +722,25 @@ static uint32_t heap_free_cap_mb(uint32_t cap_mb, uint64_t free_mb)
     uint64_t mb = free_mb & ~(uint64_t)511;
     if (mb < VKB_HEAP_FREE_FLOOR_MB) mb = VKB_HEAP_FREE_FLOOR_MB;
     return mb < cap_mb ? (uint32_t)mb : cap_mb;
+}
+
+/* A process shown more device-local memory than it had free when it started, because its preset (or <cache dir>/env) says so
+ * (VKBRIDGE_HEAP_FOLLOW_FREE=0 or an explicit VKBRIDGE_HEAP_MAX_MB): one line, so a low-memory kill after it is readable in the
+ * upload (GTA V Enhanced, an 11.5 GB tablet, 12-11: 3170 MB free at its start, its video-memory warning gone at 4096). */
+static void heap_over_free_note(vkb_srv_proc *proc, uint64_t shown_mb, uint64_t free_mb, const char *why)
+{
+    if (!proc || !shown_mb || !free_mb || free_mb >= shown_mb) return;
+    VKB_INFO("heap cap: process %d (%s) shown %llu MB with only %llu MB free when it started (%s): a low-memory kill is more "
+             "likely than at the default", proc->pid, proc->comm, (unsigned long long)shown_mb, (unsigned long long)free_mb, why);
+}
+
+static uint64_t proc_free_mb(vkb_srv_proc *proc)
+{
+    uint64_t avail = vkb_memavail_kb() >> 10;
+    if (!avail) return 0;
+    int64_t own = 0, total, images, bc_images, bc_src;
+    if (proc) vkb_memstat_query(proc->pid, &own, &total, &images, &bc_images, &bc_src);
+    return avail + (own > 0 ? (uint64_t)own >> 20 : 0);
 }
 
 static uint32_t heap_follow_free(uint32_t cap, vkb_srv_proc *proc)
@@ -652,19 +759,34 @@ static uint32_t heap_follow_free(uint32_t cap, vkb_srv_proc *proc)
      * with the cap free or more, and every process on a device without the default cap, does not. */
     if (proc && free_mb < cap) __atomic_store_n(&proc->start_short, 1, __ATOMIC_RELAXED);
     if (!follow) {
-        if (proc) __atomic_store_n(&proc->heap_free_mb, cap + 1, __ATOMIC_RELAXED);
+        uint32_t want = 0;
+        if (proc && __atomic_compare_exchange_n(&proc->heap_free_mb, &want, cap + 1, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+            heap_over_free_note(proc, cap, free_mb, "VKBRIDGE_HEAP_FOLLOW_FREE=0");
         return cap;
     }
     uint32_t mb = heap_free_cap_mb(cap, free_mb);
+    /* DXVK 1.x keeps its allocations under 80 % of a device-local heap on a unified-memory GPU (every Mali; DXVK 2.x's
+     * allocator does not): a player log (American Truck Simulator, Mali-G610, DXVK 1.10.3, 3483 MB free at its start): shown
+     * 3072 MB here, it refused its own 4 MB allocation at 2456 MB and the game crashed. Such a process is shown the cap / 0.8,
+     * never more than the RAM class's cap, so the most DXVK takes is the cap meant. VKBRIDGE_HEAP_DXVK1_FIT=0: as before. */
+    const char *fit = vkb_srv_env("VKBRIDGE_HEAP_DXVK1_FIT");
+    uint32_t meant = mb;
+    if (mb < cap && proc && __atomic_load_n(&proc->dxvk1, __ATOMIC_RELAXED) && !(fit && !strcmp(fit, "0"))) {
+        uint64_t f = (uint64_t)mb * 5 / 4;
+        mb = f < cap ? (uint32_t)f : cap;
+    }
     if (proc) {
         uint32_t want = 0;
         if (!__atomic_compare_exchange_n(&proc->heap_free_mb, &want, mb + 1, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
             return want - 1 < cap ? want - 1 : cap; /* another of its threads was first */
     }
-    if (mb < cap)
+    if (meant < cap)
         VKB_INFO("heap cap: process %d (%s) shown device-local heaps of at most %u MB, not %u: %llu MB free when it started "
-                 "(VKBRIDGE_HEAP_FOLLOW_FREE=0 turns this off)", proc ? proc->pid : 0, proc ? proc->comm : "?", mb, cap,
+                 "(VKBRIDGE_HEAP_FOLLOW_FREE=0 turns this off)", proc ? proc->pid : 0, proc ? proc->comm : "?", meant, cap,
                  (unsigned long long)free_mb);
+    if (mb != meant)
+        VKB_INFO("heap cap: process %d (%s) is DXVK 1.x, which keeps itself under 80 %% of a heap: shown %u MB so it may take %u "
+                 "(VKBRIDGE_HEAP_DXVK1_FIT=0 turns this off)", proc ? proc->pid : 0, proc ? proc->comm : "?", mb, meant);
     return mb;
 }
 
@@ -677,6 +799,11 @@ void vkb_preset_client_values(vkb_server_pd_info *info, vkb_srv_proc *proc)
         unsigned long long mb = strtoull(h, &end, 10);
         if (*end || *h == '-') bad_value("VKBRIDGE_HEAP_MAX_MB", h, "a number of MB");
         else heap = mb > 0xffffffffull ? 0xffffffffu : (uint32_t)mb;
+        /* once per process (the marker the default cap's follow-free path keeps; that path is not taken here) */
+        uint32_t want = 0;
+        if (heap != UINT64_MAX && heap && proc &&
+            __atomic_compare_exchange_n(&proc->heap_free_mb, &want, (uint32_t)heap + 1, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+            heap_over_free_note(proc, heap, proc_free_mb(proc), "VKBRIDGE_HEAP_MAX_MB");
     }
     if (heap == UINT64_MAX) {
         uint64_t ram = vkb_memtotal_mb();

@@ -278,6 +278,7 @@ int vkb_crashctx_describe(char *buf, size_t cap, const char *cmd)
     }
     if (n >= 0 && (size_t)n < cap) n += vkb_descrec_describe(buf + n, cap - (size_t)n);
     if (n >= 0 && (size_t)n < cap) n += vkb_qcopy_describe(buf + n, cap - (size_t)n);
+    if (n >= 0 && (size_t)n < cap) n += vkb_rprec_describe(buf + n, cap - (size_t)n);
     if (vkb_srv_replay_cb && is_draw(cmd)) {
         ADD("vkbridge-server E   state: ");
         int compute = !strncmp(cmd, "vkCmdDispatch", 13);
@@ -686,6 +687,16 @@ static VKAPI_ATTR VkResult VKAPI_CALL test_EndCommandBuffer(VkCommandBuffer cb)
     return test_end_next[test_id()](cb);
 }
 
+/* "vkCmdBeginRendering": the driver's begin of a render pass in a client's replayed command buffer reads address 0x18, as a
+ * player log's did (Xiaomi XRing O3, Mali-G2-Ultra-NX, libGLES_mali.so+0x1213810: The Adventures of Elliot, UE5 under vkd3d-proton) */
+static PFN_vkCmdBeginRendering test_br_next[VKB_MAX_TABLES];
+
+static VKAPI_ATTR void VKAPI_CALL test_CmdBeginRendering(VkCommandBuffer cb, const VkRenderingInfo *ri)
+{
+    if (vkb_srv_replay_cb == cb) test_fault_at(0x18, 1);
+    test_br_next[test_id()](cb, ri);
+}
+
 /* "vkUpdateDescriptorSetWithTemplate": a client's template update faults in the driver with a read of 0x50, as the
  * Pixel 10 (PowerVR D-Series) web helper's did (vulkan.powervr.so+0x192420 in vkbDescUpdateRaw); only inside a client's
  * vkbDescUpdateRaw request (the server's own updates go on). */
@@ -898,6 +909,7 @@ void vkb_crashctx_test_init(vkb_srv_table *t)
     TEST_HOOK(vkCmdDraw, test_CmdDraw, test_draw_next);
     TEST_HOOK(vkCmdDrawIndexed, test_CmdDrawIndexed, test_drawi_next);
     TEST_HOOK(vkEndCommandBuffer, test_EndCommandBuffer, test_end_next);
+    TEST_HOOK(vkCmdBeginRendering, test_CmdBeginRendering, test_br_next);
     TEST_HOOK(vkQueueSubmit, test_QueueSubmit, test_submit_next);
     TEST_HOOK(vkQueueSubmit2, test_QueueSubmit2, test_submit2_next);
     TEST_HOOK(vkUpdateDescriptorSetWithTemplate, test_UpdateDescriptorSetWithTemplate, test_dut_next);

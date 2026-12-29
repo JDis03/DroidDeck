@@ -314,4 +314,7 @@ void vkb_sv_vkbBatch(vkb_srv_call *c);
 void vkb_sv_vkbHitch(vkb_srv_call *c);
 void vkb_sv_vkbLatency(vkb_srv_call *c);
 void vkb_sv_vkbAcquireSignal(vkb_srv_call *c);
+void vkb_sv_vkbQueryAhead(vkb_srv_call *c);
+void vkb_sv_vkbHudSlot(vkb_srv_call *c);
+void vkb_sv_vkbHudTap(vkb_srv_call *c);
 #endif

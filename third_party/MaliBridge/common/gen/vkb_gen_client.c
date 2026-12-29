@@ -6149,11 +6149,6 @@ static VKAPI_ATTR VkResult VKAPI_CALL vkb_ep_vkCreateGraphicsPipelines(VkDevice 
     return vkb_wire_vkCreateGraphicsPipelines(device, pipelineCache, createInfoCount, pCreateInfos, pAllocator, pPipelines);
 }
 
-static VKAPI_ATTR VkResult VKAPI_CALL vkb_ep_vkCreateImageView(VkDevice device, const VkImageViewCreateInfo* pCreateInfo, const VkAllocationCallbacks* pAllocator, VkImageView* pView)
-{
-    return vkb_wire_vkCreateImageView(device, pCreateInfo, pAllocator, pView);
-}
-
 static VKAPI_ATTR VkResult VKAPI_CALL vkb_ep_vkCreatePipelineCache(VkDevice device, const VkPipelineCacheCreateInfo* pCreateInfo, const VkAllocationCallbacks* pAllocator, VkPipelineCache* pPipelineCache)
 {
     return vkb_wire_vkCreatePipelineCache(device, pCreateInfo, pAllocator, pPipelineCache);

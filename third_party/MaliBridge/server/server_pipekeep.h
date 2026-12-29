@@ -29,6 +29,9 @@ int vkb_pk_render_pass_destroy(vkb_pk *s, VkRenderPass rp);
 vkb_pk_ci *vkb_pk_keep(vkb_pk *s, VkDevice dev, const VkGraphicsPipelineCreateInfo *ci);
 void vkb_pk_release(vkb_pk *s, vkb_pk_ci *k);
 size_t vkb_pk_size(const vkb_pk_ci *k); /* bytes held (create info and shader code) */
+/* The kept stages' code moved to a code file (server_codefile.c), its RAM references dropped; read back at the make.
+ * Returns the bytes of code moved. A stage the file did not take stays in RAM. */
+size_t vkb_pk_spill(vkb_pk *s, vkb_pk_ci *k, vkb_codefile *cf);
 /* The SPIR-V of a module made through the layer (valid while the module lives; NULL: not seen), and of a kept create info's
  * stage i (valid while k is kept; NULL: the stage's code is inline, in the encoding) - server_vpreplay.c rewrites them. */
 const uint32_t *vkb_pk_code_of(vkb_pk *s, VkShaderModule m, size_t *size);

@@ -40,6 +40,8 @@
 #include <string.h>
 #include <time.h>
 
+long vkb_vmawatch_count(void); /* server_vmawatch.c (declared in server_emu.h): the server's memory mappings at the last read */
+
 typedef struct ct_dev ct_dev;
 typedef struct ct_pool ct_pool;
 typedef struct ct_cb {
@@ -65,6 +67,7 @@ struct ct_pool {
 struct ct_dev {
     vkb_srv_table *t;
     VkDevice dev;
+    int release; /* this device's pool resets add RELEASE_RESOURCES (g_release, and for 2 its instance is vkd3d-proton) */
     ct_dev *next;
     uint32_t pools;
     /* what the device's dispatch had before */
@@ -89,6 +92,17 @@ static ct_dev *g_devs;
 static ct_dev g_first; /* the first device's entry points: a command buffer never noted still reaches a driver */
 static int g_have_first;
 static int g_mode = -1;
+static int g_release; /* VKBRIDGE_CMDPOOL_RESET_RELEASE: 1 = every device's pool resets give the driver's command memory back,
+                       * 2 (=vkd3d) = only a vkd3d-proton device's (DXVK games unchanged until measured) */
+static unsigned long g_rel_n;
+/* Reset release by the server's mappings (every RAM size; the app's switch reaches only phones under 12.8 GB): with the switch unset,
+ * once vkb_vmawatch_count() passes VKBRIDGE_CMDPOOL_RELEASE_MAPS_AT (default 20,000; 0 = never) every pool reset releases from then on.
+ * Why: 16 GB phones (Mali-G2-Ultra-NX, Deiland / DDDA, 0.5.7 logs): the server's heap grew ~30 MB/min while the game's
+ * objects stayed flat, until 65,642 mappings and a scudo map failure in the driver after ~73 min (the same class as Elden Ring's
+ * recycled command memory); on smaller phones the low-memory killer comes first. */
+static long g_maps_at;
+static int g_rel_off; /* VKBRIDGE_CMDPOOL_RESET_RELEASE=0 written: never by mappings either */
+static int g_rel_auto; /* the mappings passed g_maps_at: releasing from now on */
 static uint64_t g_idle_ns;
 static uint64_t g_trims, g_rounds; /* trims (or would-be trims) so far, rounds that had any */
 
@@ -108,6 +122,12 @@ static void mode_read(void)
     const char *i = vkb_srv_env_global("VKBRIDGE_CMDPOOL_TRIM_IDLE_MS");
     g_idle_ns = (uint64_t)(i && *i ? atol(i) : 3000) * 1000000ull;
     g_mode = !v || !*v ? 1 : *v == '0' ? 0 : *v == '2' ? 2 : 1;
+    const char *rl = vkb_srv_env_global("VKBRIDGE_CMDPOOL_RESET_RELEASE");
+    g_release = !rl || !*rl || *rl == '0' ? 0 : !strcmp(rl, "vkd3d") ? 2 : 1;
+    g_rel_off = rl && *rl == '0';
+    const char *ma = vkb_srv_env_global("VKBRIDGE_CMDPOOL_RELEASE_MAPS_AT");
+    g_maps_at = ma && *ma ? atol(ma) : 20000;
+    __atomic_store_n(&g_rel_auto, 0, __ATOMIC_RELAXED);
 }
 
 /* under g_lock */
@@ -271,8 +291,33 @@ static VKAPI_ATTR VkResult VKAPI_CALL ct_ResetCommandPool(VkDevice d, VkCommandP
     pthread_mutex_lock(&g_lock);
     ct_dev *x = dev_find(d);
     PFN_vkResetCommandPool next = x ? x->reset_pool : g_first.reset_pool;
+    int release = x ? x->release : 0;
     pthread_mutex_unlock(&g_lock);
     ct_pool *p = busy_begin((uint64_t)(uintptr_t)pool);
+    /* VKBRIDGE_CMDPOOL_RESET_RELEASE=1 (default off; Elden Ring on an 11 GB tablet): vkd3d resets its allocators with flags 0 so the
+     * driver keeps every recycled command buffer's CPU memory (~1.2 MB each; ER ~1,600 buffers = ~1.9 GB of the server's heap, most
+     * of it in zram and faulted back in while recording, 7.4k majors/s). With the switch the reset releases it (spec-legal: the
+     * buffers stay valid in the initial state); the next recording allocates fresh (zero-filled) pages instead of swapping in. */
+    if (!release && !g_rel_off && g_maps_at > 0) {
+        if (__atomic_load_n(&g_rel_auto, __ATOMIC_RELAXED)) release = 3;
+        else {
+            long maps = vkb_vmawatch_count();
+            if (maps > g_maps_at) {
+                release = 3;
+                if (!__atomic_exchange_n(&g_rel_auto, 1, __ATOMIC_ACQ_REL))
+                    VKB_INFO("command pools: reset release by mappings: the server holds %ld memory mappings, past %ld "
+                             "(VKBRIDGE_CMDPOOL_RELEASE_MAPS_AT; 0 = never): pool resets give the driver's command memory back from now on",
+                             maps, g_maps_at);
+            }
+        }
+    }
+    if (release && !(f & VK_COMMAND_POOL_RESET_RELEASE_RESOURCES_BIT)) {
+        f |= VK_COMMAND_POOL_RESET_RELEASE_RESOURCES_BIT;
+        unsigned long n = __atomic_add_fetch(&g_rel_n, 1, __ATOMIC_RELAXED);
+        if (n == 1 || n == 1000 || n == 100000)
+            VKB_INFO("command pools: reset release (%s): %lu pool resets gave the driver's command memory back",
+                     release == 3 ? "by mappings" : g_release == 2 ? "VKBRIDGE_CMDPOOL_RESET_RELEASE=vkd3d" : "VKBRIDGE_CMDPOOL_RESET_RELEASE=1", n);
+    }
     VkResult r = next(d, pool, f);
     if (p) {
         pthread_mutex_lock(&g_lock);
@@ -378,6 +423,7 @@ void vkb_cmdtrim_device_init(vkb_srv_table *t)
     if (!x) return;
     x->t = t;
     x->dev = t->device;
+    x->release = g_release == 1 || (g_release == 2 && t->parent && t->parent->vkd3d);
 #define SW(field, saved, fn)    \
     do {                        \
         x->saved = r->field;    \

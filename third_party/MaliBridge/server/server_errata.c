@@ -15,7 +15,9 @@
  *      driverInfo build string ("v1.r44p1-01eac0", "v1.r49p1-03bet0" for a beta), against the
  *      erratum's affected ranges, some of them for one GPU family only (job manager GPUs, told by
  *      maxDrawIndirectCount <= 1, or command stream frontend ones) or one GPU;
- *   3  the mode: safe (the default) or performance (server_mode.c).
+ *   3  the mode: safe (the default) or performance (server_mode.c);
+ *   4  for an erratum that is about what the driver offers (msaa2_as_4), whether the driver's
+ *      answers call for it at all: off where they do not ("not needed"), unless forced on.
  * Each erratum says per mode which of these turn it on: always, a failed probe, the driver in an
  * affected range, an Arm driver whose version cannot be decoded. One line per erratum that ends up
  * on says why, and one line sums up the device - in full once per server process for each (GPU,
@@ -54,7 +56,8 @@
  * view_quarantine (MK-06), view_counts (MK-07), clamp_zero (MK-32), cull_nontri (MK-16),
  * pv_names (PV-01, PowerVR), pv_view3d_base (PV-04, PowerVR), pv_fbloop_split (PV-06, PowerVR), pv_zink_name (PV-08, PowerVR),
  * dedicated_import (MK-39), fp16_hide (MK-20), stencil_layout (MK-11), gs_hide (issue #11), split_varying (MK-47), import_serial (MK-48),
- * dtest_never (MK-52), fmt4444 (A4R4G4B4 textures held as B4G4R4A4 where the probe saw them sampled wrong), vs_vpindex (MK-50), vp_replay (MK-51), and example: a no-op on
+ * dtest_never (MK-52), fmt4444 (A4R4G4B4 textures held as B4G4R4A4 where the probe saw them sampled wrong), vs_vpindex (MK-50), vp_replay (MK-51), ahb_twin and
+ * msaa2_as_4 (ideas from PR #35 by yujikaido, Mali-G77 r32p1), and example: a no-op on
  * vkCreateImageView that counts the calls reaching it (and its imitation the calls beneath it),
  * the pattern a fix follows.
  */
@@ -90,6 +93,8 @@ typedef struct {
     int vendor;           /* VEND_*: left out, Arm's */
 } erratum_range;
 
+typedef struct drv_version drv_version;
+
 typedef struct {
     const char *name, *mk;
     const char *probe;      /* the startup probe that tests it, or NULL */
@@ -101,7 +106,12 @@ typedef struct {
     const char *elsewhere; /* fixed outside this layer (its own switch) */
     uint64_t pattern;      /* VKB_PROBE_FLAG_* (any of them): with a failed probe it counts as the bug's own only when the probe set one
                             * (pv_view3d_base shares view3d_layers with view_counts, whose failure is another pattern) */
+    /* NULL, or why the driver does not call for it (NULL: it does) - an erratum about what the
+     * driver offers is off where it offers the thing itself, unless forced on */
+    const char *(*not_needed)(const drv_version *d);
 } erratum;
+
+static const char *msaa2_not_needed(const drv_version *d);
 
 static void example_install(vkb_srv_table *t, vkb_errata_dev *e);
 static void example_imitate(vkb_srv_table *t, vkb_errata_dev *e);
@@ -224,6 +234,15 @@ static const erratum errata[VKB_ERRATA_COUNT] = {
     [VKB_ERRATUM_FRAGDEPTH_NODEPTH] = {"fragdepth_nodepth", "MK-49", NULL, 0, G_IN_RANGE, G_IN_RANGE,
         {{V(49, 1), V(49, 2), FAM_ANY, "G925", "player logs: RE Village, The Witcher 3 (vkd3d-proton's layered copy)"}},
         vkb_errata_fragdepth_install, vkb_errata_fragdepth_imitate},
+    /* RE3 (DX12) on the Mali-G925 r49 (the S11 Ultra,  Build 4, 12-08): the whole game black. The full-screen pass right
+     * after the G-buffer binds albedo + normals LOAD/STORE beside a new target; after it both read 0 in 364 of 364 sampled
+     * recordings; the G720 (X820) keeps them, RE3 lit. Such attachments' values are undefined in Vulkan, kept in D3D (DXVK masks
+     * them itself; vkd3d-proton takes the mask from the D3D12 blend state alone). Write mask 0 + blend off where no fragment
+     * output covers the attachment = kept: exact on any driver; keyed to the GPU it was seen on, every version, both modes.
+     * VKBRIDGE_ERRATA=+/-unwritten_rt forces it. */
+    [VKB_ERRATUM_UNWRITTEN_RT] = {"unwritten_rt", "MK-53", NULL, 0, G_IN_RANGE, G_IN_RANGE,
+        {{V(0, 0), V_MAX, FAM_ANY, "G925", "RE3 DX12 black on Mali-G925 r49"}},
+        vkb_errata_unwrit_install, vkb_errata_unwrit_imitate},
     [VKB_ERRATUM_IMPORT_SERIAL] = {"import_serial", "MK-48", NULL, 0, G_IN_RANGE, G_IN_RANGE,
         {{V(44, 1), V(44, 2), FAM_ANY, "G615 MC6", "a player log"}}, vkb_errata_import_install, NULL},
     /* PowerVR: the image-format query for a LINEAR, dma-buf shareable, mutable-format RGBA8 / BGRA8
@@ -304,6 +323,25 @@ static const erratum errata[VKB_ERRATA_COUNT] = {
     [VKB_ERRATUM_DTEST_NEVER] = {"dtest_never", "MK-52", NULL, 0, G_IN_RANGE, G_IN_RANGE,
         {{V(0, 0), V_MAX, FAM_ANY, "G610", "Mali-G610 report, DroidDeck PR #3102"}},
         vkb_errata_dtest_install, vkb_errata_dtest_imitate},
+    /* PR #35 (yujikaido, Retroid Pocket 4 Pro: Mali-G77, r32p1, the AHardwareBuffer memory strategy
+     * for want of a dma-heap): the client makes its mappable LINEAR images with the AHB handle type,
+     * and Vulkan gives such an image no memory requirements or layout until a buffer is bound
+     * (VUID-vkGetImageMemoryRequirements-image-04004, vkGetImageSubresourceLayout's likewise).
+     * r32p1 answers size 0 and faults in vkGetImageSubresourceLayout (address 0x18), taking the
+     * server down. The fix answers from a twin made without the handle type
+     * (server_errata_ahb.c); it touches nothing else. Newer drivers: not seen on the AHB strategy. */
+    [VKB_ERRATUM_AHB_TWIN] = {"ahb_twin", "#35", NULL, 0, G_IN_RANGE, G_IN_RANGE,
+        {{V(0, 0), V(33, 0), FAM_ANY, NULL, "r32p1: no requirements or layout for an unbound AHardwareBuffer image"}},
+        vkb_errata_ahb_install, vkb_errata_ahb_imitate},
+    /* PR #35: Mali offers 1x and 4x MSAA only, and DXVK 1.10's D3D9 offers games 2x anyway (Tales
+     * of Symphonia quits making its 2x targets). Where the driver has 4x and not 2x, 2x is offered
+     * and made as 4x (server_errata_msaa.c); a driver with 2x is left alone (not_needed). Off by
+     * default: on only for Arm r32p1 (the Retroid Pocket 4 Pro / Anbernic RG556 class the PR
+     * targeted), so what apps see on every other Mali stays as it was; VKBRIDGE_ERRATA=+msaa2_as_4
+     * forces it on anywhere, -msaa2_as_4 off. */
+    [VKB_ERRATUM_MSAA2_AS_4] = {"msaa2_as_4", "#35", NULL, 0, G_IN_RANGE, G_IN_RANGE,
+        {{V(32, 1), V(32, 2), FAM_ANY, NULL, "r32p1: 2x MSAA asked by DXVK's D3D9, not offered by the driver"}},
+        vkb_errata_msaa_install, vkb_errata_msaa_imitate, NULL, 0, msaa2_not_needed},
     [VKB_ERRATUM_EXAMPLE] = {"example", NULL, NULL, 0, G_IN_RANGE, G_IN_RANGE,
         {{1, 2, FAM_ANY, NULL, "a test range no real PowerVR driver is in", 0, 0, VEND_PVR},
          {V(999, 0), V(1000, 0), FAM_ANY, NULL, "a test range no real Arm driver is in"}},
@@ -311,7 +349,7 @@ static const erratum errata[VKB_ERRATA_COUNT] = {
 };
 
 /* The driver, as the version gates see it */
-typedef struct {
+struct drv_version {
     int arm;           /* Arm's driver (driverID ARM_PROPRIETARY, else vendor 0x13B5), or a faked version */
     int arm_vendor;    /* vendor 0x13B5, whichever driver (Mesa PanVK too) */
     int pvr;           /* Imagination's PowerVR driver (a faked one too: VKBRIDGE_FAKE_DRIVER_VERSION=pvr...) */
@@ -324,7 +362,8 @@ typedef struct {
     const char *from;  /* where the version came from */
     char build[VK_MAX_DRIVER_INFO_SIZE];
     char gpu[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE]; /* VKBRIDGE_FAKE_DRIVER_VERSION's "@<deviceName>": the GPU name the gates match */
-} drv_version;
+    VkSampleCountFlags fb_color_samples; /* limits.framebufferColorSampleCounts (as imitated, host) */
+};
 
 static int (*probe_source)(const char *probe);
 static vkb_errata_dev *last_dev;
@@ -414,6 +453,8 @@ static void version_from(const VkPhysicalDeviceProperties *pr, const char *info,
         }
     }
     snprintf(d->build, sizeof(d->build), "%s", info ? info : "");
+    d->fb_color_samples = pr->limits.framebufferColorSampleCounts;
+    if (vkb_errata_imitated(VKB_ERRATUM_MSAA2_AS_4)) d->fb_color_samples &= VKB_MSAA_IMITATED_COUNTS;
 
     const char *fake_env = vkb_srv_env("VKBRIDGE_FAKE_DRIVER_VERSION");
     if (fake_env && (fake_env[0] | 32) == 'p' && (fake_env[1] | 32) == 'v' && (fake_env[2] | 32) == 'r') {
@@ -633,6 +674,19 @@ static uint32_t imitated_set(int warn)
     return imitate;
 }
 
+int vkb_errata_imitated(int id)
+{
+    return id >= 0 && id < VKB_ERRATA_COUNT && (imitated_set(0) >> id & 1);
+}
+
+/* msaa2_as_4 is for a driver with 4x and without 2x */
+static const char *msaa2_not_needed(const drv_version *d)
+{
+    if (d->fb_color_samples & VK_SAMPLE_COUNT_2_BIT) return "the driver offers 2x MSAA";
+    if (!(d->fb_color_samples & VK_SAMPLE_COUNT_4_BIT)) return "the driver offers no 4x MSAA";
+    return NULL;
+}
+
 /* The switches every decision reads: VKBRIDGE_ERRATA, and v0.4's VKBRIDGE_WAIT_FIX=0 */
 typedef struct {
     uint32_t plus, minus;
@@ -717,6 +771,8 @@ static int decide_erratum(int i, const drv_version *d, const char *gpu, int perf
     if (unverified) want = 1, CAT("%sprobe %s %s", o ? "; " : "", x->probe, pr == VKB_ERRATA_PROBE_FAIL ? "failed" : "not passed");
     int unknown = (gates & G_VERSION_UNKNOWN) && d->arm && !d->known;
     if (unknown) want = 1, CAT("%sdriver version unknown", o ? "; " : "");
+    const char *nn = x->not_needed ? x->not_needed(d) : NULL; /* also where no gate matched: the report says why */
+    if (nn) want = 0, o = 0, CAT("not needed: %s", nn);
     /* the range's part of the fix, when the range alone turned it on */
     unsigned sc = want && !(gates & G_ALWAYS) && !by_probe && !unverified && !unknown && !(w->plus >> i & 1) ? range_scope(x, d, gpu, perf) : 0;
     if (sc && i == VKB_ERRATUM_DYN_REEMIT) CAT("; the EDS3 states only");
@@ -727,6 +783,7 @@ static int decide_erratum(int i, const drv_version *d, const char *gpu, int perf
     if (w->plus >> i & 1) {
         char sw[64];
         if (!want) o = 0, why[0] = 0;
+        if (nn) CAT("%s", nn);
         CAT("%s%s", o ? "; " : "", forced_by(w, i, 1, sw, sizeof(sw)));
         on = 1;
     }
@@ -980,8 +1037,11 @@ void vkb_errata_device_destroy(vkb_srv_table *t)
     vkb_errata_vbbake_destroy(e);
     vkb_errata_splitvary_destroy(t, e);
     vkb_errata_fragdepth_destroy(t, e);
+    vkb_errata_unwrit_destroy(t, e);
     vkb_errata_pvbgra_destroy(t, e);
     vkb_errata_fmt4444_destroy(t, e);
+    vkb_errata_ahb_destroy(t, e);
+    vkb_errata_msaa_destroy(t, e);
     if ((e->on | e->imitated) >> VKB_ERRATUM_EXAMPLE & 1)
         VKB_INFO("errata: example: %llu vkCreateImageView call(s) through the fix, %llu through the imitation beneath it",
                  (unsigned long long)e->example_calls, (unsigned long long)e->example_imitated);
@@ -1079,6 +1139,21 @@ int vkb_errata_vpindex_hidden(const vkb_srv_table *t, VkPhysicalDevice pd, char 
     return 1;
 }
 
+int vkb_errata_msaa2_on(const vkb_srv_table *t, VkPhysicalDevice pd, char *why, size_t cap)
+{
+    char buf[320];
+    if (!why) why = buf, cap = sizeof(buf);
+    why[0] = 0;
+    if (!t || !t->real.vkGetPhysicalDeviceProperties) return 0;
+    char gpu[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE];
+    drv_version d;
+    driver_version(t, pd, &d, gpu, sizeof(gpu));
+    switches w;
+    read_switches(&w);
+    int targeted, forced_off;
+    return decide_erratum(VKB_ERRATUM_MSAA2_AS_4, &d, gpu, performance_mode(), &w, &targeted, why, cap, &forced_off, NULL);
+}
+
 /* gs_hide's driver half: the erratum's decision for this physical device (the range, or
  * VKBRIDGE_ERRATA=+/-gs_hide); the process half is server_errata_gs.c's */
 int vkb_errata_gs_driver(const vkb_srv_table *t, VkPhysicalDevice pd, char *why, size_t cap)
@@ -1094,6 +1169,22 @@ int vkb_errata_gs_driver(const vkb_srv_table *t, VkPhysicalDevice pd, char *why,
     read_switches(&w);
     int targeted, forced_off;
     return decide_erratum(VKB_ERRATUM_GS_HIDE, &d, gpu, performance_mode(), &w, &targeted, why, cap, &forced_off, NULL);
+}
+
+/* gs_hide on Huawei's Maleoon 910, for Steam's own Zink instances only (server_errata_gs.c). Told by the GPU's name: its driver's
+ * version is often not readable. VKBRIDGE_ERRATA=-gs_hide turns it off. */
+int vkb_errata_gs_maleoon(const vkb_srv_table *t, VkPhysicalDevice pd, char *why, size_t cap)
+{
+    if (!t || !t->zink_steam || !t->real.vkGetPhysicalDeviceProperties) return 0;
+    char gpu[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE];
+    drv_version d;
+    driver_version(t, pd, &d, gpu, sizeof(gpu));
+    if (strcmp(gpu, "Maleoon 910")) return 0;
+    switches w;
+    read_switches(&w);
+    if (w.minus >> VKB_ERRATUM_GS_HIDE & 1) return 0;
+    if (why && cap) snprintf(why, cap, "Maleoon 910: its compiler crashes on Zink's geometry shaders");
+    return 1;
 }
 
 /* pv_mutable_linear's decision for this physical device (the instance's image-format query asks it) */
@@ -1199,8 +1290,11 @@ void vkb_errata_probe_end(void *handle)
     vkb_errata_ds_destroy(&h->t, h->e);
     vkb_errata_splitvary_destroy(&h->t, h->e);
     vkb_errata_fragdepth_destroy(&h->t, h->e);
+    vkb_errata_unwrit_destroy(&h->t, h->e);
     vkb_errata_pvbgra_destroy(&h->t, h->e);
     vkb_errata_fmt4444_destroy(&h->t, h->e);
+    vkb_errata_ahb_destroy(&h->t, h->e);
+    vkb_errata_msaa_destroy(&h->t, h->e);
     free(h->e);
     free(h);
 }

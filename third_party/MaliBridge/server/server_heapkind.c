@@ -16,7 +16,9 @@
  *     (divided by how many were in flight). Images, buffers, memory and descriptor sets are only counted:
  *     their device memory is on the mem: line already, and they can be made every frame;
  *   - "memkind:" line, by the mem: thread (server_memory.c), at most every VKBRIDGE_MEMKIND_S (60) seconds
- *     and only when a count moved: per kind the live count (creates - destroys) and the growth (M);
+ *     and only when a count moved: per kind the live count (creates - destroys) and the growth (M); a create the driver
+ *     refused (a VkResult below 0) is not live: "(refused N, MM)" after its kind says how many and what grew while they ran
+ *     (Imagination's driver keeps ~2 MB per refused pipeline: No Man's Sky's 236 were ~0.5 GB of the server's heap for good);
  *   - the measured kinds' GPU pages too: what the process's statm "shared" (RssFile + RssShmem) grew by while the handler ran,
  *     less what the apps' own allocations of those classes grew by meanwhile (vkb_memstat_native_kb): Mali's kbase books
  *     the driver's GPU pages to the server's RssFile, so this is the driver's own GPU memory per kind (a player log, GYLT on
@@ -35,6 +37,7 @@
 #include "vkb_server.h"
 
 #include <fcntl.h>
+#include <dirent.h>
 #include <malloc.h>
 #include <sys/mman.h>
 #include <stdio.h>
@@ -76,11 +79,19 @@ static const uint8_t hk_probe[HK_N] = {[HK_PIPELINE] = 1, [HK_SHADER] = 1,     [
 uint8_t vkb_hk_cmd[VKB_CMD_COUNT];
 
 static int64_t k_n[HK_N], k_bytes[HK_N], k_calls[HK_N], k_gpu[HK_N];
+/* creates the driver (or the server) refused: no object, so not live; what grew while they ran (part of k_bytes) */
+static int64_t k_ref_n[HK_N], k_ref_bytes[HK_N];
 typedef struct {
     int pid; /* 0: free (claimed with a compare-exchange) */
     char comm[32];
     int64_t n[HK_N], bytes[HK_N], gpu[HK_N];
+    int64_t sw_n0; /* stuck-submitter window: live command pools + buffers at its start, */
+    uint64_t sw_t0; /* when it began (s, coarse; 0: not begun), */
+    int sw_said;    /* and the line written for this process */
 } hk_slot;
+/* VKBRIDGE_STUCKSUB_N: command pools + buffers more alive within 60 s that make the stuck-submitter line (0: off) */
+static int64_t stucksub_n = 400;
+#define STUCKSUB_WINDOW_S 60
 static hk_slot slots[HK_SLOTS + 1]; /* the last: every client after the table filled */
 static int statm_fd = -1;
 static long page_kb = 4;
@@ -144,6 +155,8 @@ void vkb_hk_init(void)
         int d, k = vkb_cmd_names[i] ? kind_of(vkb_cmd_names[i], &d) : HK_NONE;
         if (k) vkb_hk_cmd[i] = (uint8_t)(k | (d ? 0x40 : 0) | (hk_probe[k] && statm_fd >= 0 ? 0x80 : 0));
     }
+    const char *sn = vkb_srv_env_global("VKBRIDGE_STUCKSUB_N");
+    if (sn && *sn) stucksub_n = atol(sn);
     const char *g = getenv("VKBRIDGE_TEST_HEAPKIND_GROW");
     if (g && *g) {
         const char *c = strchr(g, ':');
@@ -222,8 +235,11 @@ static hk_slot *slot_for(vkb_srv_proc *p)
     if (s) return &slots[s - 1];
     for (int i = 0; i < HK_SLOTS; i++) {
         int want = 0;
-        if (__atomic_compare_exchange_n(&slots[i].pid, &want, p->pid, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        if (__atomic_compare_exchange_n(&slots[i].pid, &want, p->pid, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
             snprintf(slots[i].comm, sizeof(slots[i].comm), "%s", p->comm[0] ? p->comm : "?");
+            __atomic_store_n(&slots[i].sw_t0, 0, __ATOMIC_RELAXED);
+            __atomic_store_n(&slots[i].sw_said, 0, __ATOMIC_RELAXED);
+        }
         else if (want != p->pid) continue;
         __atomic_store_n(&p->hk_slot, i + 1, __ATOMIC_RELAXED);
         return &slots[i];
@@ -232,14 +248,111 @@ static hk_slot *slot_for(vkb_srv_proc *p)
     return &slots[HK_SLOTS];
 }
 
-void vkb_hk_end(uint8_t hk, vkb_srv_proc *p, long before_kb)
+/* One thread of pid as "comm S wchan" (state letter; the kernel function it sleeps in, or 'sys N' its syscall number when wchan
+ * is hidden, as on Android): into buf; 0 when it is gone. */
+static int thread_state(int pid, const char *tid, char *buf, size_t cap)
+{
+    char path[96], comm[24] = "?", st[512], wc[64] = "", sc[64] = "";
+    int fd;
+    ssize_t n;
+    snprintf(path, sizeof(path), "/proc/%d/task/%s/stat", pid, tid);
+    if ((fd = open(path, O_RDONLY | O_CLOEXEC)) < 0) return 0;
+    n = read(fd, st, sizeof(st) - 1);
+    close(fd);
+    if (n <= 0) return 0;
+    st[n] = 0;
+    char *lp = strchr(st, '('), *rp = strrchr(st, ')');
+    if (lp && rp && rp > lp) snprintf(comm, sizeof(comm), "%.*s", (int)(rp - lp - 1 < 15 ? rp - lp - 1 : 15), lp + 1);
+    char state = rp && rp[1] && rp[2] ? rp[2] : '?';
+    for (char *c = comm; *c; c++)
+        if (*c == ' ' || *c == ',') *c = '_';
+    snprintf(path, sizeof(path), "/proc/%d/task/%s/wchan", pid, tid);
+    if ((fd = open(path, O_RDONLY | O_CLOEXEC)) >= 0) {
+        n = read(fd, wc, sizeof(wc) - 1);
+        close(fd);
+        wc[n > 0 ? n : 0] = 0;
+    }
+    if (!wc[0] || !strcmp(wc, "0")) {
+        snprintf(path, sizeof(path), "/proc/%d/task/%s/syscall", pid, tid);
+        if ((fd = open(path, O_RDONLY | O_CLOEXEC)) >= 0) {
+            n = read(fd, sc, sizeof(sc) - 1);
+            close(fd);
+            sc[n > 0 ? n : 0] = 0;
+            char *sp = strchr(sc, ' ');
+            if (sp) *sp = 0;
+            sc[strcspn(sc, "\n")] = 0;
+        }
+        snprintf(buf, cap, "%s %c %s%s", comm, state, sc[0] && strcmp(sc, "running") ? "sys " : "", sc[0] ? sc : "-");
+    } else
+        snprintf(buf, cap, "%s %c %s", comm, state, wc);
+    return 1;
+}
+
+/* A client whose command pools + buffers grow STUCKSUB_N in under a minute, once per process. Two player logs (Xwayland, Mesa
+ * 25.2.8 zink): a batch state (2 command pools, 2 command buffers, 1 descriptor pool) made at every flush and never reused,
+ * while its dma-buf handover calls had stopped and no wait reached the server: zink reuses a state only once its flush thread
+ * has submitted it, so that thread had stopped returning (one session's descriptor pools 42 -> 2520 in 3 min and a 4.5 GB
+ * heap; the other 4628 pools and the mapping limit). Which call it stopped in was in no log: this line says, from the
+ * process's threads (state, wchan or syscall) and what the server is running for it. Log only. */
+static void stucksub_check(hk_slot *s, vkb_srv_proc *p)
+{
+    if (stucksub_n <= 0 || !p || s == &slots[HK_SLOTS] || __atomic_load_n(&s->sw_said, __ATOMIC_RELAXED)) return;
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC_COARSE, &ts);
+    uint64_t now = (uint64_t)ts.tv_sec + 1;
+    int64_t cur = __atomic_load_n(&s->n[HK_CMDPOOL], __ATOMIC_RELAXED);
+    uint64_t t0 = __atomic_load_n(&s->sw_t0, __ATOMIC_RELAXED);
+    if (!t0 || now - t0 > STUCKSUB_WINDOW_S) {
+        __atomic_store_n(&s->sw_n0, cur, __ATOMIC_RELAXED);
+        __atomic_store_n(&s->sw_t0, now, __ATOMIC_RELAXED);
+        return;
+    }
+    int64_t grew = cur - __atomic_load_n(&s->sw_n0, __ATOMIC_RELAXED);
+    int want = 0;
+    if (grew < stucksub_n || !__atomic_compare_exchange_n(&s->sw_said, &want, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) return;
+    char thr[2400], run[400];
+    size_t len = 0;
+    int nthr = 0, listed = 0;
+    char dpath[48];
+    snprintf(dpath, sizeof(dpath), "/proc/%d/task", p->pid);
+    DIR *d = opendir(dpath);
+    struct dirent *e;
+    thr[0] = 0;
+    while (d && (e = readdir(d))) {
+        if (e->d_name[0] < '0' || e->d_name[0] > '9') continue;
+        nthr++;
+        char one[160];
+        if (len + 8 >= sizeof(thr) || !thread_state(p->pid, e->d_name, one, sizeof(one))) continue;
+        int w = snprintf(thr + len, sizeof(thr) - len, "%s%s", listed ? ", " : "", one);
+        if (w < 0 || (size_t)w >= sizeof(thr) - len) {
+            thr[len] = 0;
+            continue;
+        }
+        len += (size_t)w, listed++;
+    }
+    if (d) closedir(d);
+    if (!vkb_srv_proc_running(p, run, sizeof(run))) snprintf(run, sizeof(run), "no connection");
+    VKB_WARN("stuck submitter? %s(pid %d): command pools/buffers +%lld in under %d s (%lld alive), descriptor pools %lld; "
+             "requests the server runs for it: %s; threads %d (%d listed: name state wchan or syscall): %s",
+             p->comm[0] ? p->comm : "?", p->pid, (long long)grew, STUCKSUB_WINDOW_S, (long long)cur,
+             (long long)__atomic_load_n(&s->n[HK_DESCPOOL], __ATOMIC_RELAXED), run[0] ? run : "-", nthr, listed,
+             listed ? thr : (d ? "-" : "unreadable"));
+}
+
+void vkb_hk_end(uint8_t hk, vkb_srv_proc *p, long before_kb, int refused)
 {
     int k = hk & 0x1f;
-    int64_t d1 = (hk & 0x40) ? -1 : 1;
+    /* a refused create made nothing: counted as refused, not live (an upload's 'pipeline 820/580M' held 236 refusals that
+     * never existed: 335 + ~260 other clients' were alive). Descriptor sets keep their old count (their line is the allocations). */
+    if (refused && (hk & 0x40)) refused = 0;
+    if (k == HK_DESCSET) refused = 0;
+    int64_t d1 = (hk & 0x40) ? -1 : refused ? 0 : 1;
+    if (refused) __atomic_add_fetch(&k_ref_n[k], 1, __ATOMIC_RELAXED);
     hk_slot *s = slot_for(p);
     __atomic_add_fetch(&k_n[k], d1, __ATOMIC_RELAXED);
     __atomic_add_fetch(&k_calls[k], 1, __ATOMIC_RELAXED);
     __atomic_add_fetch(&s->n[k], d1, __ATOMIC_RELAXED);
+    if (k == HK_CMDPOOL && d1 > 0) stucksub_check(s, p);
     if (!(hk & 0x80)) return;
     long res, shr, after = -1, shr0 = tl_shared0;
     int got = hk_statm(&res, &shr);
@@ -263,6 +376,7 @@ void vkb_hk_end(uint8_t hk, vkb_srv_proc *p, long before_kb)
     if (after < 0 || before_kb < 0) return;
     int64_t grew = (int64_t)(after - before_kb) * 1024 / (now ? now : 1);
     __atomic_add_fetch(&k_bytes[k], grew, __ATOMIC_RELAXED);
+    if (refused) __atomic_add_fetch(&k_ref_bytes[k], grew, __ATOMIC_RELAXED);
     __atomic_add_fetch(&s->bytes[k], grew, __ATOMIC_RELAXED);
 }
 
@@ -316,6 +430,10 @@ int vkb_hk_kind_line(char *buf, size_t cap, int force)
             n += snprintf(buf + n, cap - (size_t)n, " descset_allocs %lld", (long long)(c + live) / 2);
         else if (hk_probe[k]) n += snprintf(buf + n, cap - (size_t)n, " %s %lld/%lldM", hk_name[k], (long long)live, mb(__atomic_load_n(&k_bytes[k], __ATOMIC_RELAXED)));
         else n += snprintf(buf + n, cap - (size_t)n, " %s %lld", hk_name[k], (long long)live);
+        int64_t rn = __atomic_load_n(&k_ref_n[k], __ATOMIC_RELAXED);
+        if (rn && n < (int)cap) /* refused creates: how many, and what grew while they ran (in the total before it) */
+            n += hk_probe[k] ? snprintf(buf + n, cap - (size_t)n, " (refused %lld, %lldM)", (long long)rn, mb(__atomic_load_n(&k_ref_bytes[k], __ATOMIC_RELAXED)))
+                             : snprintf(buf + n, cap - (size_t)n, " (refused %lld)", (long long)rn);
     }
     if (n < (int)cap) n += snprintf(buf + n, cap - (size_t)n, " | probes %llu", (unsigned long long)__atomic_load_n(&probes, __ATOMIC_RELAXED));
     int said_gpu = 0;

@@ -18,6 +18,7 @@
 #define _GNU_SOURCE
 #include "vkb_server.h"
 
+#include <dlfcn.h>
 #include <elf.h>
 #include <link.h>
 #include <signal.h>
@@ -184,4 +185,43 @@ int vkb_crash_frames(char *out, size_t cap, void *ucv)
     if (pfd[0] >= 0) close(pfd[0]), close(pfd[1]);
     if (n > (int)cap - 1) n = (int)cap - 1;
     return n;
+}
+
+/* An abort (SIGABRT): the module that called abort(), into name (its path, cap bytes); 1 when found. The stack from the signal's
+ * context (the unwinder the frames above use) is walked to the frame inside abort() itself (dladdr names it; bionic raises the
+ * signal inside abort, glibc a frame or two below it) and the frame after that is the caller: Arm's driver for its own assertion
+ * (player logs, Mali-G2-Ultra r56p0: crash-frame #01 libGLES_mali.so), libc for an allocator's heap check, Scudo or FORTIFY.
+ * No abort() frame found: 0. Not async-signal-safe (dladdr, the unwinder), as the frames are not; only for a SIGABRT. */
+int vkb_crash_abort_caller(void *ucv, char *name, size_t cap)
+{
+    uintptr_t pc = 0;
+#if defined(__aarch64__)
+    if (ucv) pc = (uintptr_t)((const ucontext_t *)ucv)->uc_mcontext.pc;
+#elif defined(__x86_64__) && defined(REG_RIP)
+    if (ucv) pc = (uintptr_t)((const ucontext_t *)ucv)->uc_mcontext.gregs[REG_RIP];
+#endif
+    if (!name || !cap) return 0;
+    name[0] = 0;
+    if (!pc) return 0;
+    cs_trace t;
+    t.n = 0;
+    _Unwind_Backtrace(trace_cb, &t);
+    int at = -1;
+    for (int i = 0; i < t.n; i++)
+        if (t.ip[i] == pc || t.ip[i] == pc + 1) {
+            at = i;
+            break;
+        }
+    if (at < 0) return 0;
+    for (int i = at; i + 1 < t.n && i < at + 6; i++) {
+        Dl_info d, c;
+        memset(&d, 0, sizeof(d));
+        memset(&c, 0, sizeof(c));
+        uintptr_t a = i > at ? t.ip[i] - 1 : t.ip[i]; /* a return address: the call before it */
+        if (!dladdr((void *)a, &d) || !d.dli_sname || strcmp(d.dli_sname, "abort") != 0) continue;
+        if (!dladdr((void *)(t.ip[i + 1] - 1), &c) || !c.dli_fname) return 0;
+        snprintf(name, cap, "%s", c.dli_fname);
+        return 1;
+    }
+    return 0;
 }

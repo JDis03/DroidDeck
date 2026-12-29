@@ -110,7 +110,7 @@
 #endif
 
 /* Bump when a probe is added, removed or its pass criterion changes: cached profiles are re-run. */
-#define PROBE_VERSION 8
+#define PROBE_VERSION 9 /* 9: dmabuf_export exports and imports back every claimed shape (PR #48's idea) */
 #define MAX_RESULTS 48
 #define DETAIL 640
 
@@ -376,10 +376,19 @@ static void track(pctx *c, int kind, uint64_t h)
     if (h && c->nobjs < (int)(sizeof(c->objs) / sizeof(c->objs[0]))) c->objs[c->nobjs++] = (pobj){kind, h};
 }
 
+/* What the probes made, newest first, and the memory after everything else: a probe makes a
+ * resource and then its memory, so newest first alone freed memory under its live image. */
 static void release(pctx *c)
 {
     const vkb_dispatch *d = &c->d;
     VkDevice v = c->dev;
+    pobj order[sizeof(c->objs) / sizeof(c->objs[0])];
+    int n = 0;
+    for (int k = 0; k < c->nobjs; k++)
+        if (c->objs[k].kind == O_MEM) order[n++] = c->objs[k];
+    for (int k = 0; k < c->nobjs; k++)
+        if (c->objs[k].kind != O_MEM) order[n++] = c->objs[k];
+    memcpy(c->objs, order, (size_t)n * sizeof(pobj));
     while (c->nobjs > 0) {
         pobj o = c->objs[--c->nobjs];
         switch (o.kind) {
@@ -1008,53 +1017,179 @@ static void p_dma_heaps(pctx *c)
     outcome(c, ok ? PS_PASS : c->dmabuf ? PS_SKIP : PS_FAIL);
 }
 
-/* A real export of an image's memory as a dma-buf, where the driver says it can (gamescope's need). */
-static void p_dmabuf_export(pctx *c)
+/*
+ * dma-buf export done, not asked (the idea from PR #48, kb7b8z5k9d-creator): a driver may claim
+ * export in its format answer and fail the export itself - PanVK on the Retroid Pocket 4 Pro
+ * answered gamescope's LINEAR-modifier question exportable and importable, then vkGetMemoryFdKHR
+ * returned -2, and gamescope stopped at start. Each shape the driver claims is exported for real:
+ *   optimal          RGBA8 at OPTIMAL tiling (DXVK's and the bridge's own shared images);
+ *   linear_modifier  RGBA8 at DRM-modifier tiling with the LINEAR modifier, asked as gamescope asks;
+ * the image's memory dedicated and exported, the dma-buf imported back into a second image laid
+ * out alike (the explicit modifier at the exporter's plane layout), a clear through the first read
+ * back through the second. A claimed shape that fails: the probe fails, and what stands in for the
+ * driver's export is decided in decide_export - dma-bufs over AHardwareBuffers where their start's
+ * check passes (run here, server_dmabuf_ahb.c), else the export emulation.
+ */
+#define EXPORT_W 64u
+#define EXPORT_H 64u
+#define EXPORT_CLEAR 0xffbf8040u /* RGBA8 (0.25, 0.5, 0.75, 1.0) as bytes 40 80 bf ff */
+
+/* The driver's answer for a shape: its external features (0 refused). */
+static VkExternalMemoryFeatureFlags export_claim(pctx *c, int modifier, VkImageUsageFlags usage)
 {
-    VkPhysicalDeviceExternalImageFormatInfo ei = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO, NULL,
+    VkPhysicalDeviceImageDrmFormatModifierInfoEXT mi = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT, NULL,
+                                                        0 /* DRM_FORMAT_MOD_LINEAR */, VK_SHARING_MODE_EXCLUSIVE, 0, NULL};
+    VkPhysicalDeviceExternalImageFormatInfo ei = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO, modifier ? &mi : NULL,
                                                   VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT};
     VkPhysicalDeviceImageFormatInfo2 ii = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2, &ei, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_2D,
-                                           VK_IMAGE_TILING_OPTIMAL, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, 0};
+                                           modifier ? VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT : VK_IMAGE_TILING_OPTIMAL, usage, 0};
     VkExternalImageFormatProperties ep = {VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES};
     VkImageFormatProperties2 ip = {VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2, &ep};
-    VkResult r = c->idt->vkGetPhysicalDeviceImageFormatProperties2(c->pd, &ii, &ip);
-    VkExternalMemoryFeatureFlags ef = r == VK_SUCCESS ? ep.externalMemoryProperties.externalMemoryFeatures : 0;
-    say(c, "query (optimal RGBA8): %d, features 0x%x", r, ef);
-    if (!(ef & VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT)) {
+    if (c->idt->vkGetPhysicalDeviceImageFormatProperties2(c->pd, &ii, &ip) != VK_SUCCESS) return 0;
+    return ep.externalMemoryProperties.externalMemoryFeatures;
+}
+
+/* One claimed shape exported and imported back. 1 passed, 0 failed (said where). */
+static int export_roundtrip(pctx *c, int modifier)
+{
+    const VkImageUsageFlags claimed = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    VkImageUsageFlags usage = claimed | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    /* the read-back needs transfers; without them the export and the import still count */
+    int readback = (export_claim(c, modifier, usage) & VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT) != 0;
+    if (!readback) usage = claimed;
+    uint64_t mod = 0; /* DRM_FORMAT_MOD_LINEAR */
+    VkImageDrmFormatModifierListCreateInfoEXT ml = {VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT, NULL, 1, &mod};
+    VkExternalMemoryImageCreateInfo emi = {VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO, modifier ? &ml : NULL,
+                                           VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT};
+    VkImageCreateInfo ci = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, &emi, 0, VK_IMAGE_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM, {EXPORT_W, EXPORT_H, 1}, 1, 1,
+                            VK_SAMPLE_COUNT_1_BIT, modifier ? VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT : VK_IMAGE_TILING_OPTIMAL, usage,
+                            VK_SHARING_MODE_EXCLUSIVE, 0, NULL, VK_IMAGE_LAYOUT_UNDEFINED};
+    VkImage ex = VK_NULL_HANDLE, im = VK_NULL_HANDLE;
+    VkResult r = c->d.vkCreateImage(c->dev, &ci, NULL, &ex);
+    if (r != VK_SUCCESS) return say(c, "image refused (%d)", r), 0;
+    track(c, O_IMG, H(ex));
+    VkMemoryRequirements mr;
+    c->d.vkGetImageMemoryRequirements(c->dev, ex, &mr);
+    VkMemoryDedicatedAllocateInfo ded = {VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, NULL, ex, VK_NULL_HANDLE};
+    VkExportMemoryAllocateInfo xa = {VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO, &ded, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT};
+    VkDeviceMemory exm = alloc(c, &mr, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &xa);
+    if (!exm) return say(c, "exportable allocation refused"), 0;
+    if ((r = c->d.vkBindImageMemory(c->dev, ex, exm, 0)) != VK_SUCCESS) return say(c, "binding refused (%d)", r), 0;
+    /* the importer's layout: the exporter's plane 0 (modifier), or the driver's own (OPTIMAL) */
+    VkSubresourceLayout plane = {0};
+    VkImageDrmFormatModifierExplicitCreateInfoEXT xm = {VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT, NULL, 0, 1, &plane};
+    if (modifier) {
+        VkImageDrmFormatModifierPropertiesEXT mp = {VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_PROPERTIES_EXT};
+        if (!c->d.vkGetImageDrmFormatModifierPropertiesEXT || c->d.vkGetImageDrmFormatModifierPropertiesEXT(c->dev, ex, &mp) != VK_SUCCESS)
+            return say(c, "no modifier for the image"), 0;
+        VkImageSubresource sub = {VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT, 0, 0};
+        c->d.vkGetImageSubresourceLayout(c->dev, ex, &sub, &plane);
+        plane.size = plane.arrayPitch = plane.depthPitch = 0;
+        xm.drmFormatModifier = mp.drmFormatModifier;
+        emi.pNext = &xm;
+    }
+    VkMemoryGetFdInfoKHR gi = {VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR, NULL, exm, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT};
+    int fd = -1;
+    r = c->d.vkGetMemoryFdKHR(c->dev, &gi, &fd);
+    if (r != VK_SUCCESS || fd < 0) {
+        if (fd >= 0) close(fd);
+        return say(c, "export FAILED (vkGetMemoryFdKHR %d)", r), 0;
+    }
+    say(c, "exported");
+    if ((r = c->d.vkCreateImage(c->dev, &ci, NULL, &im)) != VK_SUCCESS) {
+        close(fd);
+        return say(c, ", importer image refused (%d)", r), 0;
+    }
+    track(c, O_IMG, H(im));
+    VkMemoryRequirements ir;
+    c->d.vkGetImageMemoryRequirements(c->dev, im, &ir);
+    uint32_t bits = ir.memoryTypeBits;
+    if (c->d.vkGetMemoryFdPropertiesKHR) {
+        VkMemoryFdPropertiesKHR fp = {VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR};
+        if ((r = c->d.vkGetMemoryFdPropertiesKHR(c->dev, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, fd, &fp)) != VK_SUCCESS) {
+            close(fd);
+            return say(c, ", the dma-buf not described (%d)", r), 0;
+        }
+        bits &= fp.memoryTypeBits;
+    }
+    uint32_t t = mem_type(c, bits, 0);
+    if (t == UINT32_MAX) {
+        close(fd);
+        return say(c, ", no memory type takes it back (0x%x)", bits), 0;
+    }
+    VkMemoryDedicatedAllocateInfo ided = {VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, NULL, im, VK_NULL_HANDLE};
+    VkImportMemoryFdInfoKHR imp = {VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR, &ided, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, fd};
+    VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &imp, ir.size, t};
+    VkDeviceMemory imm = VK_NULL_HANDLE;
+    if ((r = c->d.vkAllocateMemory(c->dev, &ai, NULL, &imm)) != VK_SUCCESS) {
+        close(fd); /* an import that failed leaves the fd with the caller */
+        return say(c, ", import refused (%d)", r), 0;
+    }
+    track(c, O_MEM, H(imm));
+    if ((r = c->d.vkBindImageMemory(c->dev, im, imm, 0)) != VK_SUCCESS) return say(c, ", import binding refused (%d)", r), 0;
+    say(c, ", imported");
+    if (!readback) return say(c, " (no transfer usage to read back with)"), 1;
+    void *map = NULL;
+    VkBuffer rb = buf(c, 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, &map);
+    VkCommandBuffer cb = rb ? cmd(c) : VK_NULL_HANDLE;
+    if (!cb) return say(c, ", no read-back buffer"), 0;
+    /* cleared through the exporter and left in GENERAL, as an exporter hands an image over */
+    img_barrier(c, cb, ex, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
+                VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 1);
+    VkClearColorValue col = {.float32 = {0.25f, 0.5f, 0.75f, 1.0f}};
+    VkImageSubresourceRange rng = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    c->d.vkCmdClearColorImage(cb, ex, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &col, 1, &rng);
+    img_barrier(c, cb, ex, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT,
+                VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 1);
+    if ((r = submit(c, cb)) != VK_SUCCESS) return say(c, ", the clear failed (%d)", r), 0;
+    /* read through the importer from GENERAL, as an importer takes it */
+    if (!(cb = cmd(c))) return say(c, ", no command buffer"), 0;
+    img_barrier(c, cb, im, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+                VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 1);
+    VkBufferImageCopy reg = {0, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {EXPORT_W / 2, EXPORT_H / 2, 0}, {1, 1, 1}};
+    c->d.vkCmdCopyImageToBuffer(cb, im, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb, 1, &reg);
+    VkMemoryBarrier hb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT};
+    c->d.vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &hb, 0, NULL, 0, NULL);
+    if ((r = submit(c, cb)) != VK_SUCCESS) return say(c, ", the read-back failed (%d)", r), 0;
+    uint32_t got = *(volatile uint32_t *)map;
+    int same = 1;
+    for (int k = 0; k < 4; k++) {
+        int a = (int)((got >> (8 * k)) & 0xff), b = (int)((EXPORT_CLEAR >> (8 * k)) & 0xff);
+        if (a - b > 1 || b - a > 1) same = 0;
+    }
+    say(c, ", read back 0x%08x%s", got, same ? "" : " WRONG (the import is not the exported memory)");
+    return same;
+}
+
+static void p_dmabuf_export(pctx *c)
+{
+    const VkImageUsageFlags usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    static const char *const shape[2] = {"optimal", "linear modifier"};
+    int claimed = 0, failed = 0;
+    for (int m = 0; m < 2; m++) {
+        if (m && !c->drm_mod) {
+            say(c, "; %s: not asked (no VK_EXT_image_drm_format_modifier)", shape[m]);
+            continue;
+        }
+        VkExternalMemoryFeatureFlags ef = export_claim(c, m, usage);
+        say(c, "%s%s: features 0x%x", m ? "; " : "", shape[m], ef);
+        if (!(ef & VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT)) continue;
+        claimed++;
+        say(c, ", ");
+        if (!export_roundtrip(c, m)) failed++;
+        if (c->gpu_stuck) break;
+    }
+    if (!claimed) {
         say(c, "; not claimed exportable%s%s", (c->emu & VKB_EMU_DMABUF_EXPORT) ? " (emulated, pages from the " : "",
             (c->emu & VKB_EMU_DMABUF_EXPORT) ? vkb_mem_export_backing() == 2 ? "AHardwareBuffer)" : "dma-heap)" : "");
         outcome(c, PS_SKIP);
         return;
     }
-    VkExternalMemoryImageCreateInfo emi = {VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO, NULL, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT};
-    VkImageCreateInfo ci = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, &emi, 0, VK_IMAGE_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM, {64, 64, 1}, 1, 1,
-                            VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_TILING_OPTIMAL, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
-                            VK_SHARING_MODE_EXCLUSIVE, 0, NULL, VK_IMAGE_LAYOUT_UNDEFINED};
-    VkImage i = VK_NULL_HANDLE;
-    r = c->d.vkCreateImage(c->dev, &ci, NULL, &i);
-    if (r != VK_SUCCESS) {
-        say(c, "; image refused: %d", r);
-        outcome(c, PS_FAIL);
-        return;
+    if (failed) {
+        /* what can stand in: the AHardwareBuffer path's own check, on a device of its own */
+        say(c, "; dma-bufs over AHardwareBuffers: %s", vkb_dab_check_on_demand(c->idt, c->inst, c->pd));
     }
-    track(c, O_IMG, H(i));
-    VkMemoryRequirements mr;
-    c->d.vkGetImageMemoryRequirements(c->dev, i, &mr);
-    VkMemoryDedicatedAllocateInfo ded = {VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, NULL, i, VK_NULL_HANDLE};
-    VkExportMemoryAllocateInfo ex = {VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO, &ded, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT};
-    VkDeviceMemory m = alloc(c, &mr, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &ex);
-    if (!m) {
-        say(c, "; exportable allocation refused");
-        outcome(c, PS_FAIL);
-        return;
-    }
-    c->d.vkBindImageMemory(c->dev, i, m, 0);
-    VkMemoryGetFdInfoKHR gi = {VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR, NULL, m, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT};
-    int fd = -1;
-    r = c->d.vkGetMemoryFdKHR(c->dev, &gi, &fd);
-    say(c, "; export: %d (fd %s)", r, fd >= 0 ? "ok" : "none");
-    if (fd >= 0) close(fd);
-    outcome(c, r == VK_SUCCESS && fd >= 0 ? PS_PASS : PS_FAIL);
+    outcome(c, failed ? PS_FAIL : PS_PASS);
 }
 
 /* Shared images at LINEAR tiling without a modifier (Zink's; Mali refused them - Skyrim SE), and
@@ -1591,6 +1726,8 @@ static void p_bc_transcoders(pctx *c)
         outcome(c, g == VKB_GUARD_TIMED_OUT ? PS_HANG : g == VKB_GUARD_CRASHED ? PS_CRASH : PS_FAIL);
         if (g != VKB_GUARD_DONE) { /* the driver may hold a lock now: no more compiles here */
             stuck = 1;
+            /* and the interrupted build is still the driver's: the device is abandoned, never destroyed (probe_one) */
+            c->gpu_stuck = 1;
             /* and those not tried are decoded too (they went on to be used untested before) */
             for (int j = k + 1; j < n; j++) {
                 uint32_t f = 0;
@@ -1789,7 +1926,10 @@ static void p_bc_variants(pctx *c)
         outcome(c, g == VKB_GUARD_TIMED_OUT || b.r == -2 ? PS_HANG : g == VKB_GUARD_CRASHED ? PS_CRASH : PS_FAIL);
         if (g != VKB_GUARD_DONE || b.r == -2) {
             stuck = 1;
-            if (b.r == -2) c->gpu_stuck = 1;
+            /* a GPU hang, or a build interrupted at its limit or faulted: the device is abandoned, never destroyed (probe_one). A Galaxy
+             * A16 G57 (Steam's first start): 'BC7->ASTC table: HANG (interrupted at the limit)', then this device was released and
+             * destroyed as a healthy one, vkDestroyDevice faulted inside the driver (je_free) and the server died. */
+            c->gpu_stuck = 1;
             c->want_flags |= VKB_PROBE_FLAG_BC_ALL; /* the rest not tried */
             say(c, "; the rest not tried");
             break;
@@ -1814,7 +1954,9 @@ static void p_bc_variants(pctx *c)
     outcome(c, PS_PASS);
 }
 
-/* Framebuffer compression (AFBC) of a plain and a STORAGE image (STORAGE loses it on Mali). */
+/* Framebuffer compression (AFBC) of a plain and a STORAGE image (STORAGE loses it on Mali), and of a MUTABLE_FORMAT render target
+ * without a format list and with a one-format list (log only: whether Mali keeps AFBC on the app's screen-effects targets, which
+ * are MUTABLE with no list so Turnip does not compress them). */
 static void p_compression(pctx *c)
 {
     if (!c->compression) {
@@ -1822,22 +1964,29 @@ static void p_compression(pctx *c)
         outcome(c, PS_SKIP);
         return;
     }
-    static const VkImageUsageFlags us[] = {VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
-                                           VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_STORAGE_BIT};
-    for (int k = 0; k < 2; k++) {
-        VkImageCreateInfo ci = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, NULL, 0, VK_IMAGE_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM, {256, 256, 1}, 1, 1,
-                                VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_TILING_OPTIMAL, us[k], VK_SHARING_MODE_EXCLUSIVE, 0, NULL, VK_IMAGE_LAYOUT_UNDEFINED};
+    static const VkImageUsageFlags rt = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    static const struct { const char *name; VkImageUsageFlags usage; VkImageCreateFlags flags; int list; } cs[] = {
+        {"plain", rt, 0, 0},
+        {"storage", rt | VK_IMAGE_USAGE_STORAGE_BIT, 0, 0},
+        {"mutable, no format list", rt, VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT, 0},
+        {"mutable, one-format list", rt, VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT, 1},
+    };
+    const VkFormat one = VK_FORMAT_R8G8B8A8_UNORM;
+    VkImageFormatListCreateInfo fl = {VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO, NULL, 1, &one};
+    for (int k = 0; k < (int)(sizeof(cs) / sizeof(cs[0])); k++) {
+        VkImageCreateInfo ci = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, cs[k].list ? &fl : NULL, cs[k].flags, VK_IMAGE_TYPE_2D, one, {256, 256, 1}, 1, 1,
+                                VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_TILING_OPTIMAL, cs[k].usage, VK_SHARING_MODE_EXCLUSIVE, 0, NULL, VK_IMAGE_LAYOUT_UNDEFINED};
         VkResult r;
         VkImage i = img(c, &ci, &r);
         if (!i) {
-            say(c, "%s%s: %d", k ? "; " : "", k ? "storage" : "plain", r);
+            say(c, "%s%s: %d", k ? "; " : "", cs[k].name, r);
             continue;
         }
         VkImageCompressionPropertiesEXT cp = {VK_STRUCTURE_TYPE_IMAGE_COMPRESSION_PROPERTIES_EXT};
         VkSubresourceLayout2 l = {VK_STRUCTURE_TYPE_SUBRESOURCE_LAYOUT_2, &cp};
         VkImageSubresource2 sub = {VK_STRUCTURE_TYPE_IMAGE_SUBRESOURCE_2, NULL, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0}};
         c->d.vkGetImageSubresourceLayout2(c->dev, i, &sub, &l);
-        say(c, "%s%s: compression 0x%x", k ? "; " : "", k ? "storage" : "plain", cp.imageCompressionFlags);
+        say(c, "%s%s: compression 0x%x", k ? "; " : "", cs[k].name, cp.imageCompressionFlags);
     }
     say(c, " (0x0 default/compressed, 0x4 disabled)");
     outcome(c, PS_PASS);
@@ -5161,8 +5310,8 @@ static int probe_one(pctx *c, const probe_def *p, presult *r, int *dev_lost)
         say(c, " [the bug imitated beneath: VKBRIDGE_ERRATA_IMITATE]");
     }
     if (g == VKB_GUARD_DONE && c->gpu_stuck) {
-        /* a GPU hang (or loss) inside the probe's own work */
-        r->status = PS_HANG;
+        /* a GPU hang (or loss) inside the probe's own work, or a build of the BC probes interrupted or faulted in its own guard */
+        r->status = c->st == PS_CRASH ? PS_CRASH : PS_HANG;
         say(c, "; the probe device is abandoned");
         dev_destroy(c, 1);
         *dev_lost = 1;
@@ -5199,7 +5348,7 @@ static int probe_one(pctx *c, const probe_def *p, presult *r, int *dev_lost)
 static uint32_t emu_possible(const pctx *c)
 {
     uint32_t m = VKB_EMU_IMPLEMENTED;
-    if (!c->feat.depthClamp) m &= ~VKB_EMU_DEPTH_CLIP;
+    if (!c->feat.depthClamp && !(c->emu & VKB_EMU_DEPTH_CLAMP)) m &= ~VKB_EMU_DEPTH_CLIP;
     if (!vkb_emu_bcn_supported(c->idt, c->pd)) m &= ~VKB_EMU_BCN;
     if (!vkb_mem_export_backing()) m &= ~VKB_EMU_DMABUF_EXPORT;
     if (vkb_dab_on()) m &= ~VKB_EMU_DMABUF_EXPORT; /* dma-bufs over AHardwareBuffers instead */
@@ -5213,6 +5362,36 @@ static uint32_t emu_possible(const pctx *c)
 static int safe_gated(const probe_def *p, uint32_t missing, int mode)
 {
     return mode == VKB_MODE_SAFE && p->emu && p->emu != VKB_EMU_DMABUF_EXPORT && !(missing & p->emu);
+}
+
+/* The driver claims dma-buf export and the export does not work (p_dmabuf_export): dma-bufs over
+ * AHardwareBuffers take its place where their start's check passed (they carry imports too, and
+ * the driver's own dma-buf extensions are then not shown), else the export emulation where it has
+ * pages; else nothing can, and the log says so. Nothing changes where either already stands in. */
+static void decide_export(presult *r, uint32_t *emu, uint32_t possible, int apply, int log)
+{
+    if (*emu & (VKB_EMU_DMABUF_AHB | VKB_EMU_DMABUF_EXPORT)) return;
+    const char *env = NULL, *what;
+    uint32_t bit;
+    int ok;
+    if (vkb_dab_ready()) {
+        bit = VKB_EMU_DMABUF_AHB;
+        what = "dma-bufs over AHardwareBuffers";
+        ok = 1;
+    } else {
+        bit = VKB_EMU_DMABUF_EXPORT;
+        emu_name(bit, &env);
+        ok = (possible & bit) && env_on(env, 1);
+        what = ok ? "the export emulation" : "the export emulation (no pages for it here)";
+    }
+    if (ok && apply) {
+        r->emu = bit;
+        *emu = bit == VKB_EMU_DMABUF_AHB ? (*emu | bit) & ~(VKB_EMU_DMABUF_EXPORT | VKB_EMU_OPAQUE_FD) : *emu | bit;
+    }
+    if (log)
+        VKB_WARN("probe: dmabuf_export %s (%s): the driver claims dma-buf export and it does not work; %s %s", ps_name[r->status], r->detail, what,
+                 !ok ? "cannot stand in here either: no dma-buf export for clients (gamescope will not start)"
+                 : apply ? "in its place" : "would take its place (VKBRIDGE_PROBE_APPLY=0)");
 }
 
 /* What a result switches on in a mode: emulation bits and runtime flags, from the raw result
@@ -5234,6 +5413,10 @@ static void decide(const probe_def *p, presult *r, uint32_t *emu, uint32_t possi
     int unverified = !bad && r->status == PS_ERROR && safe_gated(p, missing, mode);
     if (!bad && !unverified) return;
     int apply = env_on("VKBRIDGE_PROBE_APPLY", 1) && env_on("VKBRIDGE_EMULATE", 1);
+    if (p->fn == p_dmabuf_export) {
+        decide_export(r, emu, possible, apply, log);
+        return;
+    }
     if (p->emu && !(*emu & p->emu)) {
         const char *env = NULL;
         const char *what = emu_name(p->emu, &env);
@@ -5469,6 +5652,7 @@ static void ctx_init(pctx *c, const vkb_dispatch *idt, VkInstance inst, VkPhysic
     c->emu = emu;
     idt->vkGetPhysicalDeviceProperties(pd, &c->props);
     idt->vkGetPhysicalDeviceFeatures(pd, &c->feat);
+    if (vkb_emu_faked("depthclamp")) c->feat.depthClamp = VK_FALSE; /* as vkb_emu_detect */
     idt->vkGetPhysicalDeviceMemoryProperties(pd, &c->mp);
     uint32_t n = 0;
     idt->vkEnumerateDeviceExtensionProperties(pd, NULL, &n, NULL);
@@ -5660,6 +5844,12 @@ void vkb_probe_device(vkb_pd_knowledge *k, VkInstance inst, const vkb_dispatch *
     pf->possible = c.possible;
     pf->redo_bcv = pf->n ? bcv_redo_owed(&c, pf) : 0;
     if (complete || pf->n) {
+        /* a recorded export failure: the AHardwareBuffer path's check is not kept, so it runs again
+         * before the decision that may hand clients to it (decide_export) */
+        presult *xr = find_result(pf, "dmabuf_export");
+        if (xr && (xr->status == PS_FAIL || xr->status == PS_CRASH || xr->status == PS_HANG || xr->status == PS_DIED))
+            VKB_INFO("probe: dmabuf_export recorded %s; dma-bufs over AHardwareBuffers: %s", ps_name[xr->status],
+                     vkb_dab_check_on_demand(idt, inst, pd));
         /* the decisions again, from the results as recorded (the switches may have changed) */
         for (int i = 0; i < pf->n; i++)
             for (size_t j = 0; j < NPROBES; j++)
@@ -5699,14 +5889,19 @@ void vkb_probe_device(vkb_pd_knowledge *k, VkInstance inst, const vkb_dispatch *
         uint32_t e = 0;
         decide_all(pf, m, &e, NULL, NULL);
         uint32_t add = e & ~base.emu;
+        /* what the probe took away: the driver's export standing in where dma-bufs over
+         * AHardwareBuffers took over (decide_export) */
+        uint32_t drop = base.emu & ~e & (VKB_EMU_DMABUF_EXPORT | VKB_EMU_OPAQUE_FD);
         k->info_mode[m] = base;
-        k->info_mode[m].emu |= add;
+        k->info_mode[m].emu = (k->info_mode[m].emu | add) & ~drop;
+        k->info_mode[m].emu_available &= ~drop;
         k->info_mode[m].emu_available |= add;
         k->info_mode[m].missing |= add;
     }
     k->per_mode = 1;
     uint32_t added = k->info_mode[cur].emu & ~base.emu;
     k->info = k->info_mode[cur];
+    if ((k->info.emu & VKB_EMU_DMABUF_AHB) && !vkb_dab_on()) vkb_dab_take_over();
     if (added) VKB_WARN("probe: emulations switched on by the probe: 0x%x (emulating 0x%x now, %s mode)", added, k->info.emu, vkb_mode_name(cur));
     if (k->info_mode[!cur].emu != k->info.emu)
         VKB_INFO("probe: %s mode would emulate 0x%x (this mode 0x%x)", vkb_mode_name(!cur), k->info_mode[!cur].emu, k->info.emu);

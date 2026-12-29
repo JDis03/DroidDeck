@@ -115,6 +115,7 @@ typedef struct rp_proc {
     long avail_min_kb;
     unsigned cpu_top_min, cpu_top_max, cpu_cap_min, gpu_min, gpu_max; /* cpu_cap_min 0: not readable */
     int thermal_max, samples;
+    int saver_samples; /* clock-log samples with Android's Power saver on (' saver 1') */
     /* each cluster's clocks while it ran (MHz, samples at it): a cluster that sits at one clock
      * below what it reaches is being held there (a power mode, a per-app policy) */
     uint16_t fq_mhz[RP_POL][RP_FQ], fq_n[RP_POL][RP_FQ];
@@ -923,8 +924,14 @@ static int held_text(const rp_proc *p, char *out, size_t cap)
 /* Android's thermal status from the app's clock log (vkbridge-clocks.log, the "| thermal N" field), else -1.
  * Only that field: the zones that follow it are named by the phone ("soc_thermal 58.0" on a Kirin 990, a player
  * log), and taking the last "thermal " read a temperature as the status (0-6; anything else is not one). */
-static int thermal_status(void)
+static int thermal_status_saver(int *saver);
+static int thermal_status(void) { return thermal_status_saver(NULL); }
+
+/* The same last '| thermal N' segment also carries ' saver 1' while Android's Power saver is on (the app's ClockLogComponent
+ * writes it only then): *saver 1/0, -1 without a clock log. */
+static int thermal_status_saver(int *saver)
 {
+    if (saver) *saver = -1;
     if (!clocks_log[0]) return -1;
     int fd = open(clocks_log, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return -1;
@@ -937,6 +944,12 @@ static int thermal_status(void)
     char *p = NULL, *q = b;
     while ((q = strstr(q, "| thermal "))) p = q++;
     if (!p) return -1;
+    if (saver) {
+        char *eol = strchr(p, '\n'), *z = strstr(p + 1, " | ");
+        if (z && (!eol || z < eol)) eol = z; /* only this field: the zones that follow are named by the phone */
+        if (eol) *eol = 0;
+        *saver = strstr(p, " saver 1") != NULL;
+    }
     int v = atoi(p + 10);
     return v >= 0 && v <= 6 ? v : -1;
 }
@@ -1153,7 +1166,8 @@ static void sample(void)
         gpu = (long)(gw.mhz + 0.5);
         if (gpu_src[0] == '-') snprintf(gpu_src, sizeof(gpu_src), "the GPU counters, average clock");
     }
-    int th = thermal_status();
+    int saver = -1;
+    int th = thermal_status_saver(&saver);
     /* each live process's memory first, outside our lock (the accounting has its own) */
     int pids[RP_PROCS], n = 0;
     int64_t mem[RP_PROCS];
@@ -1170,6 +1184,7 @@ static void sample(void)
         vkb_memstat_query(pids[i], &mem[i], &tot, &im, &bc, &src);
     }
     gpu_mem_state_write(pids, comms, mem, n);
+    vkb_clientwatch_sample(pids, comms, mem, n); /* non-game clients holding much GPU memory: named (server_clientwatch.c) */
     pthread_mutex_lock(&rlock);
     bb_avail_kb = avail;
     bb_rss_kb = rss;
@@ -1211,6 +1226,7 @@ static void sample(void)
         if (gpu > 0 && (!p->gpu_min || (unsigned)gpu < p->gpu_min)) p->gpu_min = (unsigned)gpu;
         if (gpu > 0 && (unsigned)gpu > p->gpu_max) p->gpu_max = (unsigned)gpu;
         if (!p->samples || th > p->thermal_max) p->thermal_max = th;
+        if (saver > 0) p->saver_samples++;
         p->samples++;
         DIRTY_SET();
     }
@@ -1732,6 +1748,10 @@ static int list_issues(FILE *f, int json, int notes)
 {
     issues is = {f, 0, json, notes};
     test_switches(probe_issue, &is);
+    {
+        char tcl[512];
+        if (vkb_texcompress_summary(tcl, sizeof tcl)) note(&is, "%s", tcl);
+    }
     vkb_probe_issues(probe_issue, &is);
     char nm[120];
     for (int lv = VKB_LOG_ERROR; lv <= VKB_LOG_WARN; lv++)
@@ -1827,8 +1847,23 @@ static int list_issues(FILE *f, int json, int notes)
                 issue(&is, "%s: exited %.0f s after its device was created (%llu frames)%s", nm, life < 0 ? 0 : life, fr,
                       p->wine || wine_engine(p->engine) ? "; a Proton log helps: launch options PROTON_LOG=1 %command%" : "");
         }
-        if (p->samples && p->cpu_cap_min && p->cpu_cap_min < 70)
-            issue(&is, "%s: CPU clocks capped to %u%% of their maximum while it ran (thermal)", nm, p->cpu_cap_min);
+        /* A cap is heat only where Android's thermal status says so: with the status NONE the whole run (players' logs:
+         * 'capped ... (thermal)' at 'thermal 0'), it is the phone's power mode, Power saver or a per-app limit. */
+        if (p->samples && p->cpu_cap_min && p->cpu_cap_min < 70) {
+            if (p->thermal_max >= 1)
+                issue(&is, "%s: CPU clocks capped to %u%% of their maximum while it ran (Android thermal status up to %d)", nm,
+                      p->cpu_cap_min, p->thermal_max);
+            else if (p->thermal_max == 0)
+                issue(&is, "%s: CPU clocks capped to %u%% of their maximum while it ran, with Android's thermal status NONE the "
+                      "whole time: not heat; %s", nm, p->cpu_cap_min,
+                      p->saver_samples ? "Power saver was on" : "the phone's power mode or a per-app limit");
+            else
+                issue(&is, "%s: CPU clocks capped to %u%% of their maximum while it ran (thermal status not readable: heat or the "
+                      "phone's power mode)", nm, p->cpu_cap_min);
+        }
+        if (p->samples && p->saver_samples)
+            issue(&is, "%s: Android Power saver was on for %d%% of the time it ran (it lowers the CPU and GPU clocks; off in "
+                  "Android's battery settings)", nm, p->saver_samples * 100 / p->samples);
         char held[200];
         if (p->first_frame_s >= 0 && held_text(p, held, sizeof(held)))
             issue(&is, "%s: CPU held at a fixed clock while it ran: %s of the time (the phone's power mode or a per-app limit may be holding it)", nm, held);
@@ -2517,6 +2552,7 @@ static void write_json(FILE *f, int final)
         char held[200];
         held_text(p, held, sizeof(held));
         js(f, held);
+        fprintf(f, ", \"power_saver_pct\": %d", p->samples ? p->saver_samples * 100 / p->samples : 0);
         if (p->nwin) card_json(f, p);
         if (p->lim.ticks) {
             char lj[1200];

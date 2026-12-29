@@ -231,7 +231,7 @@ static struct {
     st_fmt fmt[ST_FMTS + 1];          /* [ST_FMTS]: the formats past the table */
     struct { int pid; int64_t bytes, cls[CLS_N]; } pid[ST_PIDS];
     /* memowner: per client process, images by kind (VKB_OW_IMG_*) and buffers by usage class (OW_BUF_*), driver/create sizes */
-    struct { int pid; int64_t img[VKB_OW_IMG_N], buf[8]; } ow[ST_PIDS];
+    struct { int pid; int64_t img[VKB_OW_IMG_N], buf[8], bcsrc, peak_bc, peak_bcsrc; } ow[ST_PIDS]; /* peaks: the learned ASTC block */
     uint64_t allocs, frees;           /* cumulative */
     int64_t alloc_bytes, free_bytes;  /* cumulative */
     struct { int64_t size; uint8_t cls, ded; uint32_t type; int pid; } top[ST_TOP]; /* largest since the last line */
@@ -296,6 +296,7 @@ static int ow_slot(int pid) /* under st.lock; -1 when the table is full */
             int64_t any = 0;
             for (int k = 0; k < VKB_OW_IMG_N; k++) any |= st.ow[i].img[k];
             for (int k = 0; k < OW_BUF_N; k++) any |= st.ow[i].buf[k];
+            any |= st.ow[i].bcsrc;
             if (!st.ow[i].pid || !any) free_slot = i;
         }
     }
@@ -308,8 +309,37 @@ void vkb_memstat_owner_image(int pid, uint8_t kind, int64_t bytes)
     if (!bytes || kind >= VKB_OW_IMG_N) return;
     pthread_mutex_lock(&st.lock);
     int i = ow_slot(pid);
-    if (i >= 0) st.ow[i].img[kind] += bytes;
+    if (i >= 0) {
+        st.ow[i].img[kind] += bytes;
+        if (kind == VKB_OW_IMG_BC && st.ow[i].img[kind] > st.ow[i].peak_bc) st.ow[i].peak_bc = st.ow[i].img[kind];
+    }
     pthread_mutex_unlock(&st.lock);
+}
+
+void vkb_memstat_owner_bcsrc(int pid, int64_t bytes)
+{
+    if (!bytes) return;
+    pthread_mutex_lock(&st.lock);
+    int i = ow_slot(pid);
+    if (i >= 0) {
+        st.ow[i].bcsrc += bytes;
+        if (st.ow[i].bcsrc > st.ow[i].peak_bcsrc) st.ow[i].peak_bcsrc = st.ow[i].bcsrc;
+    }
+    pthread_mutex_unlock(&st.lock);
+}
+
+int vkb_memstat_owner_bc_peak(int pid, int64_t *held, int64_t *src)
+{
+    int found = 0;
+    *held = *src = 0;
+    pthread_mutex_lock(&st.lock);
+    for (int i = 0; i < ST_PIDS; i++)
+        if (st.ow[i].pid == pid) {
+            *held = st.ow[i].peak_bc, *src = st.ow[i].peak_bcsrc, found = 1;
+            break;
+        }
+    pthread_mutex_unlock(&st.lock);
+    return found;
 }
 
 void vkb_memstat_owner_buffer(int pid, uint8_t ucls, int64_t bytes)
@@ -557,6 +587,25 @@ static void lbcache_apply_locked(void)
 }
 
 /* The allocator's free pages back to the system (what the heap figure does not count). */
+/* PURGEEND: once device ends have given back VKBRIDGE_HEAP_PURGE_END_MB (100) or more of the heap SINCE THE LAST PURGE (a
+ * running sum: one big device, or many small ones such as Steam's GL devices and vkd3d's second device at ~30 MB each, which
+ * one-device-at-a-time never reached), the heap is purged by the memory thread at its next tick (<= 5 s). Freed memory otherwise stays the process's until memory is LOW: after Lies of P
+ * (Ultra, 12-07) the server kept 649 MB written (228 resident + 421 in zram) with 305 MB in use, and the zram part
+ * stayed through the next game. VKBRIDGE_HEAP_PURGE_END=0: never (as before). Nothing the apps hold changes. */
+static uint32_t purge_dev;   /* the device whose end asks for it, +1 (0: none; atomic) */
+static long long purge_mb;   /* the heap freed by device ends since the last purge, MB, when it asked */
+static long long purge_sum;  /* the heap freed by device ends since the last purge, bytes (atomic) */
+static int purge_end_mb(void)
+{
+    static int mb = -2;
+    if (mb == -2) {
+        const char *v = vkb_srv_env_global("VKBRIDGE_HEAP_PURGE_END");
+        const char *t = vkb_srv_env_global("VKBRIDGE_HEAP_PURGE_END_MB");
+        mb = v && *v == '0' ? -1 : t && *t ? atoi(t) : 100;
+    }
+    return mb;
+}
+
 static void heap_purge(void)
 {
     static time_t lb_said;
@@ -909,6 +958,8 @@ void vkb_mem_live_dir(const char *socket_path)
     if (!len) snprintf(memlive_dir, sizeof(memlive_dir), ".");
 }
 
+const char *vkb_mem_live_dir_get(void) { return memlive_dir; }
+
 static void memlive_write(void)
 {
     static long long last[3] = {-1, -1, -1};
@@ -936,6 +987,70 @@ static void memlive_write(void)
         return;
     }
     last[0] = v[0], last[1] = v[1], last[2] = v[2], last_at = ts.tv_sec;
+}
+
+/*
+ * sysmem: (12-07, RAM study  section 4, lead 5525; LOG ONLY): of the 13.7 GB "used" in a Lies of P
+ * session on the 16 GB G925 tablet, ~6.7 GB was neither the game's, the driver's nor ours by any line (the same ~5.8 GB median
+ * remainder in 70 low-memory player codes), and 8.95 GB sat in swap with the zram pool's real RAM cost unknown. Every
+ * VKBRIDGE_SYSMEM_S (10; 0 = off) seconds, with the mem: lines on, one line: /proc/meminfo's split (MemTotal, MemAvailable, MemFree,
+ * Buffers, Cached, SwapCached, AnonPages, Shmem, Slab, SReclaimable, PageTables, KernelStack, SwapTotal, SwapFree, in MB) and the zram
+ * pool from /sys/block/zram0/mm_stat (orig_data_size, compr_data_size, mem_used_total = the RAM the swapped pages cost; said once
+ * and not read again when SELinux or the device refuses it). Two small reads; nothing is changed. Tests: VKBRIDGE_SYSMEM_MEMINFO /
+ * VKBRIDGE_SYSMEM_ZRAM name other files.
+ */
+static void sysmem_tick(time_t now_s)
+{
+    static long every = -2;
+    static time_t last;
+    static int zstate; /* 0 not tried, 1 readable, -1 not */
+    static const char *mi_path, *z_path;
+    if (every == -2) {
+        const char *e = vkb_srv_env_global("VKBRIDGE_SYSMEM_S");
+        every = e && *e ? atol(e) : 10;
+        mi_path = vkb_srv_env_global("VKBRIDGE_SYSMEM_MEMINFO");
+        if (!mi_path || !*mi_path) mi_path = "/proc/meminfo";
+        z_path = vkb_srv_env_global("VKBRIDGE_SYSMEM_ZRAM");
+        if (!z_path || !*z_path) z_path = "/sys/block/zram0/mm_stat";
+        if (every <= 0) VKB_INFO("sysmem: off (VKBRIDGE_SYSMEM_S=%s)", e);
+    }
+    if (every <= 0 || (last && now_s - last < every)) return;
+    last = now_s;
+    char b[8192];
+    int fd = open(mi_path, O_RDONLY | O_CLOEXEC);
+    ssize_t n = fd >= 0 ? read(fd, b, sizeof(b) - 1) : -1;
+    if (fd >= 0) close(fd);
+    if (n <= 0) return;
+    b[n] = 0;
+    static const char *const keys[] = {"MemTotal:", "MemAvailable:", "MemFree:", "Buffers:", "Cached:", "SwapCached:", "AnonPages:",
+                                       "Shmem:", "Slab:", "SReclaimable:", "PageTables:", "KernelStack:", "SwapTotal:", "SwapFree:"};
+    char line[768];
+    int o = snprintf(line, sizeof(line), "sysmem: MB");
+    for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
+        /* the key at a line start ("Cached:" is also inside "SwapCached:") */
+        const char *p = b;
+        size_t kl = strlen(keys[i]);
+        while (p && strncmp(p, keys[i], kl)) p = strchr(p, '\n') ? strchr(p, '\n') + 1 : NULL;
+        if (p && o < (int)sizeof(line))
+            o += snprintf(line + o, sizeof(line) - (size_t)o, " %.*s %ld", (int)kl - 1, keys[i], strtol(p + kl, NULL, 10) >> 10);
+    }
+    if (zstate >= 0 && o < (int)sizeof(line)) {
+        char z[256];
+        int zfd = open(z_path, O_RDONLY | O_CLOEXEC);
+        ssize_t zn = zfd >= 0 ? read(zfd, z, sizeof(z) - 1) : -1;
+        int e = errno;
+        if (zfd >= 0) close(zfd);
+        unsigned long long orig = 0, compr = 0, used = 0;
+        if (zn > 0 && (z[zn] = 0, sscanf(z, "%llu %llu %llu", &orig, &compr, &used) == 3)) {
+            zstate = 1;
+            o += snprintf(line + o, sizeof(line) - (size_t)o, " | zram data %lluM stored in %lluM, pool %lluM (RAM)", orig >> 20, compr >> 20,
+                          used >> 20);
+        } else {
+            if (!zstate) VKB_INFO("sysmem: %s not readable here (%s): the sysmem: lines show /proc/meminfo only", z_path, zn < 0 ? strerror(e) : "format");
+            zstate = -1;
+        }
+    }
+    VKB_INFO("%s", line);
 }
 
 static void *st_thread(void *arg)
@@ -998,6 +1113,31 @@ static void *st_thread(void *arg)
         if (low && (entered || now.tv_sec - last_purge >= 30)) {
             heap_purge();
             last_purge = now.tv_sec;
+            __atomic_store_n(&purge_sum, 0, __ATOMIC_RELAXED);
+            __atomic_store_n(&purge_dev, 0, __ATOMIC_RELAXED);
+        }
+        uint32_t pd = __atomic_exchange_n(&purge_dev, 0, __ATOMIC_ACQUIRE);
+        if (pd) { /* PURGEEND (see purge_end_mb) */
+            static unsigned purges;
+            __atomic_store_n(&purge_sum, 0, __ATOMIC_RELAXED); /* before the purge: what ends free from now on counts for the next */
+            long a0 = vkb_hk_anon_kb(), s0 = -1, s1 = -1;
+            char sb[4096];
+            int sf = open("/proc/self/status", O_RDONLY | O_CLOEXEC);
+            ssize_t sn = sf >= 0 ? read(sf, sb, sizeof(sb) - 1) : -1;
+            if (sn > 0) sb[sn] = 0, s0 = status_kb(sb, "VmSwap:");
+            if (sf >= 0) close(sf);
+            double p0 = mono_now_s();
+            heap_purge();
+            double pms = (mono_now_s() - p0) * 1e3;
+            long a1 = vkb_hk_anon_kb();
+            sf = open("/proc/self/status", O_RDONLY | O_CLOEXEC);
+            sn = sf >= 0 ? read(sf, sb, sizeof(sb) - 1) : -1;
+            if (sn > 0) sb[sn] = 0, s1 = status_kb(sb, "VmSwap:");
+            if (sf >= 0) close(sf);
+            if (purges++ < 20)
+                VKB_INFO("memory: heap purged after device %u's end (device ends gave back %lld MB of heap since the last purge): resident anon %ld -> %ld MB, swapped %ld -> %ld MB, "
+                         "in %.1f ms (VKBRIDGE_HEAP_PURGE_END=0 keeps it)%s", pd - 1, purge_mb, a0 >> 10, a1 >> 10, s0 >> 10, s1 >> 10, pms,
+                         purges == 20 ? " (said 20 times, not again)" : "");
         }
         if (low) { /* "memory low, who holds it:" (mem_who_say) */
             static time_t last_who;
@@ -1023,6 +1163,8 @@ static void *st_thread(void *arg)
             memowner_say(entered, now.tv_sec);
         }
         memlive_write();
+        if (lines) sysmem_tick(now.tv_sec);
+        if (lines) vkb_ramcensus_tick((long)now.tv_sec); /* VKBRIDGE_RAM_CENSUS=1 only: one flag load otherwise (server_ramcensus.c) */
         if (!lines && !entered) {
             vkb_hk_tick(0, 0); /* memtop on growth with the lines off too (server_heapkind.c) */
             continue;
@@ -1184,19 +1326,25 @@ static void *st_thread(void *arg)
             ADD("%s", ps);
         }
 #undef ADD
+        /* the driver's own GPU memory by kind (server_memreport.c, VKBRIDGE_MEMREPORT=1): "" when no device reports it */
+        char drv[512];
+        int64_t drv_own = 0;
+        int has_drv = vkb_memreport_line(drv, sizeof(drv), &drv_own);
         if (lines) {
             char oom[32];
             vkb_hk_self_oom(oom, sizeof(oom));
-            VKB_INFO("%s | bc scratch %lldM | shader code kept %lluK/%llu, swapped %ldM | %s%s | outside apps' memory %ldM | oom %s", line,
+            VKB_INFO("%s | bc scratch %lldM | shader code kept %lluK/%llu, swapped %ldM | %s%s | outside apps' memory %ldM%s | oom %s", line,
                      MB(vkb_emu_bcn_scratch_live()), (unsigned long long)(spv_bytes >> 10), (unsigned long long)spv_n,
-                     status_kb(sbuf, "VmSwap:") >> 10, held, smt, outside >> 10, oom);
+                     status_kb(sbuf, "VmSwap:") >> 10, held, smt, outside >> 10, drv, oom);
         }
+        char drv_low[64] = "";
+        if (has_drv) snprintf(drv_low, sizeof(drv_low), ", the driver's own %lld MB", MB(drv_own));
         if (entered && ++lows <= 4)
             VKB_WARN("memory low: %llu MB free of %llu MB (swap free %llu MB); the server holds %ld MB (GPU memory %lld MB, heap %lld MB, "
-                     "pipeline caches %llu MB, outside apps' memory %ld MB): free heap pages go back to the system and idle descriptor pools are freed; the system "
+                     "pipeline caches %llu MB, outside apps' memory %ld MB%s): free heap pages go back to the system and idle descriptor pools are freed; the system "
                      "may close apps, and the bridge with the game%s",
                      (unsigned long long)(avail >> 10), (unsigned long long)(total >> 10), (unsigned long long)(swap >> 10), rss >> 10, MB(gpu),
-                     heap, (unsigned long long)(pc_bytes >> 20), outside >> 10, lows == 4 ? " (said 4 times, not again)" : "");
+                     heap, (unsigned long long)(pc_bytes >> 20), outside >> 10, drv_low, lows == 4 ? " (said 4 times, not again)" : "");
         vkb_hk_tick(entered, lines); /* memkind:/memtop: (server_heapkind.c) */
     }
     return NULL;
@@ -1232,6 +1380,14 @@ void vkb_mem_end_say(const vkb_mem_end *e, uint32_t id, const char *why)
 {
     struct mallinfo mi = mallinfo();
     long long heap = (long long)(size_t)mi.uordblks, dh = heap - e->heap_b;
+    int pmb = purge_end_mb();
+    if (pmb >= 0) {
+        long long sum = __atomic_add_fetch(&purge_sum, dh < 0 ? -dh : 0, __ATOMIC_RELAXED);
+        if (sum >= ((long long)pmb << 20)) {
+            purge_mb = sum >> 20;
+            __atomic_store_n(&purge_dev, id + 1, __ATOMIC_RELEASE);
+        }
+    }
     long anon = vkb_hk_anon_kb();
     char m[64] = "";
     if (anon >= 0 && e->anon_kb >= 0) snprintf(m, sizeof(m), ", memory %+ld MB", (anon - e->anon_kb) / 1024);
@@ -1250,15 +1406,41 @@ void vkb_mem_device_test_hold(uint32_t id, int on)
         if (mb > 0) test_hold = calloc(VKB_MAX_TABLES, sizeof(*test_hold));
     }
     if (mb <= 0 || !test_hold || id >= VKB_MAX_TABLES) return;
+    /* VKBRIDGE_TEST_DEVICE_HOLD_SMALL=1: the MB in 16 KiB blocks (the allocator's heap, not a block of its own that goes back
+     * at its free) and a small block after them that is never freed, as a driver's per-object memory under a survivor: the
+     * freed blocks' pages stay the process's until the heap is purged */
+    static int small = -1;
+    if (small < 0) {
+        const char *v = getenv("VKBRIDGE_TEST_DEVICE_HOLD_SMALL");
+        small = v && *v == '1';
+    }
+    enum { SMALL_BLOCK = 16 << 10 };
     if (on && !test_hold[id]) {
         size_t n = (size_t)mb << 20;
-        char *p = malloc(n);
         const char *u = getenv("VKBRIDGE_TEST_DEVICE_HOLD_UNTOUCHED"); /* 1: allocated, never written (not resident) */
         int untouched = u && *u == '1';
-        if (p && !untouched) memset(p, 0x5a, n);
+        char *p;
+        if (small) {
+            size_t nb = n / SMALL_BLOCK;
+            void **blocks = calloc(nb + 1, sizeof(*blocks));
+            for (size_t i = 0; blocks && i < nb; i++) {
+                blocks[i] = malloc(SMALL_BLOCK);
+                if (blocks[i] && !untouched) memset(blocks[i], 0x5a, SMALL_BLOCK);
+            }
+            if (blocks) (void)malloc(64); /* the survivor: never freed (a test switch only) */
+            p = (char *)blocks;
+        } else {
+            p = malloc(n);
+            if (p && !untouched) memset(p, 0x5a, n);
+        }
         test_hold[id] = p;
-        VKB_WARN("test: device %u holds %ld MB%s until its end (VKBRIDGE_TEST_DEVICE_HOLD_MB)", id, mb, untouched ? " (never written)" : "");
+        VKB_WARN("test: device %u holds %ld MB%s%s until its end (VKBRIDGE_TEST_DEVICE_HOLD_MB)", id, mb, small ? " in 16 KiB blocks" : "",
+                 untouched ? " (never written)" : "");
     } else if (!on) {
+        if (small && test_hold[id]) {
+            void **blocks = (void **)test_hold[id];
+            for (size_t i = 0; blocks[i]; i++) free(blocks[i]);
+        }
         free(test_hold[id]);
         test_hold[id] = NULL;
     }
@@ -1324,6 +1506,10 @@ void vkb_mem_release(vkb_srv_table *dev, vkb_srv_mem *m)
     st_account(m, -1);
     if (vkb_memwho_match(dev->proc))
         VKB_INFO("memwho: %s pid %d free %p %llu KB", dev->proc->comm, dev->proc->pid, (void *)m->mem, (unsigned long long)(m->size >> 10));
+    if (VKB_TEXLAZY_FAKE_MEM(m->mem) && vkb_texlazy_mem_free(dev, m->mem)) { /* TEXLAZY's stand-in: the driver never had it */
+        mem_release_backing(m);
+        return;
+    }
     if (m->mapped) {
         smap_del(m->mapped);
         dev->real.vkUnmapMemory(dev->device, m->mem);
@@ -1370,7 +1556,18 @@ static int dmaheap_fd(void)
     return r;
 }
 
-int vkb_mem_dmaheap_available(void) { return dmaheap_fd() >= 0; }
+/* Host builds: VKBRIDGE_SELFTEST_FAKE_DMAHEAP=pass|fail imitates a dma-heap (a desktop's is root's only) with a memfd of the server's
+ * imported by host pointer; fail = the heap is there and every allocation from it fails. 0 none, 1 pass, 2 fail. */
+static int fake_dmaheap(void)
+{
+#ifndef __ANDROID__
+    const char *e = vkb_srv_env_global("VKBRIDGE_SELFTEST_FAKE_DMAHEAP");
+    if (e && *e) return !strcmp(e, "pass") ? 1 : 2;
+#endif
+    return 0;
+}
+
+int vkb_mem_dmaheap_available(void) { return fake_dmaheap() || dmaheap_fd() >= 0; }
 
 /* The cached system heap, for cached readback (opened once; -1 when there is none). */
 static int dmaheap_cached_fd(void)
@@ -1533,6 +1730,21 @@ static VkResult alloc_shared(const vkb_dispatch *dt, VkDevice dev, uint32_t s, c
         break;
     }
     case VKB_MEM_DMAHEAP: {
+        if (fake_dmaheap()) {
+            int ffd = fake_dmaheap() == 1 && !cached ? vkb_memfd("vkbridge-fake-heap", (size_t)ai->allocationSize) : -1;
+            void *fp = ffd >= 0 ? mmap(NULL, (size_t)ai->allocationSize, PROT_READ | PROT_WRITE, MAP_SHARED, ffd, 0) : MAP_FAILED;
+            if (fp != MAP_FAILED) {
+                m->host_ptr = fp;
+                m->host_len = (size_t)ai->allocationSize;
+                VkImportMemoryHostPointerInfoEXT fi = {VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT, info.pNext,
+                                                       VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, fp};
+                info.pNext = &fi;
+                r = dt->vkAllocateMemory(dev, &info, NULL, &m->mem);
+            }
+            if (r == VK_SUCCESS) *out_fd = ffd;
+            else if (ffd >= 0) close(ffd);
+            break;
+        }
         int hfd = cached ? dmaheap_cached_fd() : dmaheap_fd();
         if (hfd < 0) break;
         uint64_t len = (ai->allocationSize + 4095) & ~4095ull;
@@ -3489,6 +3701,7 @@ void vkb_sv_vkFreeMemory(vkb_srv_call *c)
 
 static VkResult ensure_server_map(vkb_srv_table *t, vkb_srv_mem *m)
 {
+    if (VKB_TEXLAZY_FAKE_MEM(m->mem)) return VK_ERROR_MEMORY_MAP_FAILED; /* TEXLAZY's stand-in memory: nothing to map */
     if (m->mapped) return VK_SUCCESS;
     pthread_mutex_lock(&t->lock);
     VkResult r = VK_SUCCESS;
@@ -3736,6 +3949,8 @@ static int test_type(selftest *st, uint32_t s, uint32_t type)
 #ifndef __ANDROID__
         const char *sa = vkb_srv_env_global("VKBRIDGE_SELFTEST_STALE_AT");
         stale_at = sa && *sa ? atoi(sa) : 0;
+        const char *so = vkb_srv_env_global("VKBRIDGE_SELFTEST_STALE_ONLY"); /* only this strategy reads stale */
+        if (so && *so && strcmp(so, vkb_mem_strategy_name(s))) stale_at = 0;
 #endif
         for (; done < want; done++) {
             st->salt = (uint32_t)done * 0x9e3779b9u;
@@ -4239,6 +4454,18 @@ static void ahb_export_check(selftest *st)
 }
 #endif
 
+/* The strategy the client will use, with the types its self-test passed. */
+static void choose_strategy(selftest *st, vkb_pd_knowledge *k, uint32_t s, uint32_t shareable, uint32_t coherent)
+{
+    k->info.strategy = s;
+    k->info.buffer_handle_types = strategy_handle_type(s);
+    k->info.shareable_types = shareable;
+    k->info.coherent_types = coherent;
+    k->info.import_alignment = st->import_align;
+    k->info.cached_types = cached_selftest(st, s, shareable);
+    k->info.dl_types = probe_dl_types(st, k->info.image_types, strategy_handle_type(s), 0);
+}
+
 void vkb_mem_selftest(vkb_pd_knowledge *k, VkInstance inst, const vkb_dispatch *idt, VkPhysicalDevice pd)
 {
     selftest st;
@@ -4372,9 +4599,18 @@ void vkb_mem_selftest(vkb_pd_knowledge *k, VkInstance inst, const vkb_dispatch *
     k->info.strategy = VKB_MEM_NONE;
     k->info.image_types = probe_image_types(&st);
     k->info.dl_types = probe_dl_types(&st, k->info.image_types, 0, 0);
+    /*
+     * Host pointers whose types the driver does not call HOST_COHERENT pass the no-flush test by chance: the same Mali-G625 phone
+     * passed at one start and read stale data at the next. Where there is a dma-heap, its memory is tested first then and taken when
+     * it passes; when it does not, the host pointers are used as before.
+     */
+    int heap_cand = 0, held = 0;
+    uint32_t held_share = 0, held_coh = 0;
+    for (int i = 0; i < nc; i++) heap_cand |= candidates[i] == VKB_MEM_DMAHEAP;
     for (int i = 0; i < nc; i++) {
         uint32_t s = candidates[i];
         uint32_t shareable = 0, coherent = 0;
+        if (held && s != VKB_MEM_DMAHEAP) continue;
         /* The client's buffers carry this strategy's handle type: their masks with it. */
         uint32_t dl = probe_dl_types(&st, k->info.image_types, strategy_handle_type(s), 1);
         st.more_usages = dl != 0;
@@ -4394,20 +4630,32 @@ void vkb_mem_selftest(vkb_pd_knowledge *k, VkInstance inst, const vkb_dispatch *
             shareable = 0;
         }
         if (s == VKB_MEM_AHB && !coherent && ahb_rarely && !vkb_srv_env_global("VKBRIDGE_AHB_RARELY")) ahb_rarely = 0; /* no better: as before */
+        if (coherent && s == VKB_MEM_HOSTPTR && heap_cand && vkb_mem_dmaheap_available()) {
+            uint32_t said = 0; /* the types the driver itself calls coherent */
+            for (uint32_t t = 0; t < st.mp.memoryTypeCount; t++)
+                if ((coherent & (1u << t)) && type_coherent(&st, t)) said |= 1u << t;
+            if (!said) {
+                held = 1;
+                held_share = shareable;
+                held_coh = coherent;
+                VKB_INFO("memory sharing: hostptr passed, but the driver calls none of its types 0x%x coherent: dmaheap is used if it passes", coherent);
+                OUTCOME(" hostptr: passed (types 0x%x not coherent by the driver);", coherent);
+                continue;
+            }
+        }
         if (coherent) {
-            k->info.strategy = s;
-            k->info.buffer_handle_types = strategy_handle_type(s);
-            k->info.shareable_types = shareable;
-            k->info.coherent_types = coherent;
-            k->info.import_alignment = st.import_align;
-            k->info.cached_types = cached_selftest(&st, s, shareable);
-            k->info.dl_types = probe_dl_types(&st, k->info.image_types, strategy_handle_type(s), 0);
+            choose_strategy(&st, k, s, shareable, coherent);
             OUTCOME(" %s: chosen, types 0x%x shared, 0x%x coherent, 0x%x cached readback;", vkb_mem_strategy_name(s), shareable, coherent,
                     k->info.cached_types);
             break;
         }
         VKB_INFO("memory sharing: %s failed the self-test", vkb_mem_strategy_name(s));
         OUTCOME(" %s: failed (types 0x%x shared, none coherent);", vkb_mem_strategy_name(s), shareable);
+    }
+    if (held && k->info.strategy == VKB_MEM_NONE) {
+        st.more_usages = probe_dl_types(&st, k->info.image_types, strategy_handle_type(VKB_MEM_HOSTPTR), 1) != 0;
+        choose_strategy(&st, k, VKB_MEM_HOSTPTR, held_share, held_coh);
+        OUTCOME(" hostptr: chosen, types 0x%x shared, 0x%x coherent, 0x%x cached readback;", held_share, held_coh, k->info.cached_types);
     }
     /*
      * Only when every method failed: the dma-buf methods again, the test buffer made WITHOUT the

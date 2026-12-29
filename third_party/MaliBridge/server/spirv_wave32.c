@@ -165,6 +165,7 @@ typedef struct {
     uint32_t tmp, wg;
     unsigned comps, ops, barriers, kept;
     const char *why;
+    vkb_wave32_audit *au; /* the audit (vkb_spv_wave32_audit): walk and count, never rewrite */
 } ctx;
 
 static uint32_t nid(ctx *c)
@@ -624,8 +625,8 @@ static int uses_flagged(const ctx *c, uint32_t op, const uint32_t *w, uint32_t l
     return 0;
 }
 
-int vkb_spv_wave32(const uint32_t *code, size_t size, unsigned shared_limit, uint32_t **out, size_t *out_size, vkb_wave32_stats *st,
-                   const char **why)
+static int wave32_run(const uint32_t *code, size_t size, unsigned shared_limit, uint32_t **out, size_t *out_size, vkb_wave32_stats *st,
+                      const char **why, vkb_wave32_audit *au)
 {
     vkb_wave32_stats local;
     if (!st) st = &local;
@@ -636,6 +637,7 @@ int vkb_spv_wave32(const uint32_t *code, size_t size, unsigned shared_limit, uin
     if (!st->compute || st->cls != VKB_SG_FIXED) return 0;
     uint32_t bound = code[3];
     ctx cx = {0}, *c = &cx;
+    c->au = au;
     c->code = code, c->n = n, c->bound = c->next = bound;
     c->def = calloc(bound, sizeof(*c->def));
     c->rtype = calloc(bound, sizeof(*c->rtype));
@@ -910,6 +912,12 @@ int vkb_spv_wave32(const uint32_t *code, size_t size, unsigned shared_limit, uin
         }
         if (is_sg_op(op)) {
             int together = in_entry && rs[rn - 1].eff && !diverged;
+            if (c->au) { /* the audit: where each one is, the module as it was */
+                if (!in_entry) c->au->in_calls++;
+                else if (needs_together(op) && !together && op != SG_BROADCAST_FIRST) c->au->apart++;
+                wput(&c->out, code + i - len, len);
+                continue;
+            }
             if (op == SG_BROADCAST_FIRST && !together) {
                 /* the first active lane's value: any lane's when it is uniform (vkd3d-proton's
                  * descriptor indices), and a waterfall loop works at any size; kept as it is */
@@ -953,6 +961,11 @@ int vkb_spv_wave32(const uint32_t *code, size_t size, unsigned shared_limit, uin
             break;
         }
         wput(&c->out, code + i - len, len);
+    }
+    if (c->au && !c->why) {
+        c->au->placed = 1; /* every operation's place is known: the module itself is never changed by an audit */
+        rc = 0;
+        goto done;
     }
     if (c->why) goto done;
     if (c->out.oom || c->pre.oom) {
@@ -1043,5 +1056,56 @@ done:
     free(c->def);
     free(c->rtype);
     free(c->fl);
+    return rc;
+}
+
+int vkb_spv_wave32(const uint32_t *code, size_t size, unsigned shared_limit, uint32_t **out, size_t *out_size, vkb_wave32_stats *st,
+                   const char **why)
+{
+    return wave32_run(code, size, shared_limit, out, out_size, st, why, NULL);
+}
+
+static const char *const sg_names[] = {"elect", "all", "any", "all_equal", "broadcast", "broadcast_first", "ballot", "inverse_ballot",
+                                       "ballot_bit_extract", "ballot_bit_count", "ballot_find_lsb", "ballot_find_msb", "shuffle",
+                                       "shuffle_xor", "shuffle_up", "shuffle_down", "iadd", "fadd", "imul", "fmul", "smin", "umin",
+                                       "fmin", "smax", "umax", "fmax", "and", "or", "xor", "logical_and", "logical_or",
+                                       "logical_xor", "quad_broadcast", "quad_swap"};
+
+const char *vkb_spv_wave32_op_name(unsigned k)
+{
+    if (k < sizeof(sg_names) / sizeof(*sg_names)) return sg_names[k];
+    return k == VKB_W32_OP_ROTATE ? "rotate" : "other";
+}
+
+int vkb_spv_wave32_audit(const uint32_t *code, size_t size, unsigned shared_limit, vkb_wave32_audit *au, vkb_wave32_stats *st,
+                         const char **why)
+{
+    memset(au, 0, sizeof(*au));
+    *why = NULL;
+    size_t n = size / 4;
+    if (n >= 5 && !(size & 3) && code[0] == MAGIC)
+        for (size_t i = 5; i < n;) {
+            uint32_t op = code[i] & 0xffff, len = code[i] >> 16;
+            if (!len || i + len > n) break;
+            if (is_sg_op(op)) {
+                unsigned k = op >= SG_ELECT && op <= SG_QUAD_SWAP ? op - SG_ELECT : op == SG_ROTATE ? VKB_W32_OP_ROTATE : VKB_W32_OP_OTHER;
+                au->op[k]++;
+                au->total++;
+            }
+            i += len;
+        }
+    /* what the rewrite would do (its own answer, nothing kept), then where each operation is */
+    uint32_t *out = NULL;
+    size_t out_size = 0;
+    int rc = wave32_run(code, size, shared_limit, &out, &out_size, st, why, NULL);
+    free(out);
+    if (st && st->compute && st->cls == VKB_SG_FIXED) {
+        vkb_wave32_stats s2;
+        const char *w2 = NULL;
+        uint32_t *o2 = NULL;
+        size_t n2 = 0;
+        wave32_run(code, size, shared_limit, &o2, &n2, &s2, &w2, au);
+        free(o2);
+    }
     return rc;
 }

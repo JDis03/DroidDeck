@@ -24,4 +24,9 @@
 /* 1: rewritten (*out malloc'd, *out_size bytes, *calls inlined, *funcs dropped), 0: nothing to do, -1: not possible (*why). */
 int vkb_spv_inline(const uint32_t *code, size_t size, uint32_t **out, size_t *out_size, unsigned *calls, unsigned *funcs, const char **why);
 
+/* The same pass with every function a call reaches inlined (not only those that take a descriptor): the compile-timeout fallback
+ * FB_INLINE (server_guard.c). Mali-G925 r49p1 never finishes The Witcher 3's water fragment shader (b59a0222, 57 KB, 63 calls of 3
+ * helpers) and builds it inlined in 0.15 s (compile_probe on the device, 12-10). */
+int vkb_spv_inline_all(const uint32_t *code, size_t size, uint32_t **out, size_t *out_size, unsigned *calls, unsigned *funcs, const char **why);
+
 #endif

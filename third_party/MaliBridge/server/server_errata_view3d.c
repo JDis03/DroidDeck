@@ -97,6 +97,7 @@
  */
 #define _GNU_SOURCE
 #include "server_errata.h"
+#include "server_bxdst.h"
 
 #include <pthread.h>
 #include <stdlib.h>
@@ -111,7 +112,7 @@
 #define ADD(x, n) __atomic_add_fetch(&(x), (n), __ATOMIC_RELAXED)
 
 enum { ACT_NONE, ACT_ALIAS, ACT_SHADOW };
-enum { IM_COUNT, IM_ARRAY, IM_ALL, IM_FB };
+enum { IM_COUNT, IM_ARRAY, IM_ALL, IM_FB, IM_BASE0 };
 enum { PC_FB = 1, PC_MV = 2 }; /* what a pass is, for the views that are copied for that reason only */
 
 /* ------------------------------------------------------------------ a small map: handle -> record */
@@ -265,6 +266,7 @@ static void pr_free(pass_rec *pr)
 typedef struct vkb_errata_pv3d {
     pthread_mutex_t lock;
     VkDevice device;
+    const vkb_srv_table *bx_t; /* its table: the barrier census's id (server_bxdst.c) */
     vkb_errata_dev *owner;
     vkb_dispatch below;
     vkb_pv3d_fns fns;
@@ -274,6 +276,7 @@ typedef struct vkb_errata_pv3d {
         int array1, two_d, copy;
         int fb; /* feedback loops in 3D-image views are copied (the probe's sub-cases 5-7), */
         int mv; /* multiview into them too (PowerVR's driver) */
+        int anybase; /* VKBRIDGE_PV3D_ANYBASE=1: views from slice 0 too (Arm's driver: SH2's fog grid, a 2D-array view of all 96 slices) */
     } pol;
     int imode;
     int nosplit; /* VKBRIDGE_PV3D_NOSPLIT=1 (tests): never split, to show what the splits are for */
@@ -285,6 +288,18 @@ typedef struct vkb_errata_pv3d {
     uint64_t splits, unsplit, mv_passes, fb_passes;
     int logged_alias, logged_shadow, logged_imi, logged_fail, logged_split, logged_unsplit, logged_mv, logged_fb;
 } pv3d;
+
+/* The functions for barriers recorded right before a render pass OBJECT begins (not dynamic rendering): ALL_COMMANDS. That
+ * begin may change an attachment's layout from its initialLayout (a split's variant starts at the first part's finalLayout), and a
+ * pass without an external subpass dependency orders that change only through TOP_OF_PIPE, which only an ALL_COMMANDS destination
+ * (or TOP_OF_PIPE itself, the same wait) reaches: the exact set left it unordered after our copies (SYNC WRITE_AFTER_READ, host
+ * gate 12-08). Dynamic rendering changes no layout at its begin: the exact set there. */
+static const vkb_pv3d_fns *fns_rp(const pv3d *v, vkb_pv3d_fns *tmp)
+{
+    *tmp = v->fns;
+    tmp->dst = 0;
+    return tmp;
+}
 
 /* The imitation of CXTP's feedback loops acts where no fix covers them (the fix with its probe's feedback policy does) */
 static int mim_fb(const pv3d *v)
@@ -394,7 +409,7 @@ static int plain_view(const img_rec *im, const VkImageViewCreateInfo *ci)
 /* what the fix does for a view the app made (pol: what the probe proved) */
 static int view_action(const pv3d *v, const img_rec *im, const VkImageViewCreateInfo *ci, uint32_t n)
 {
-    if (!slices_view(im, ci) || !ci->subresourceRange.baseArrayLayer) return ACT_NONE;
+    if (!slices_view(im, ci) || (!ci->subresourceRange.baseArrayLayer && !v->pol.anybase)) return ACT_NONE;
     if (n == 1) {
         int arr = ci->viewType == VK_IMAGE_VIEW_TYPE_2D_ARRAY;
         int same = arr ? v->pol.array1 : v->pol.two_d, other = arr ? v->pol.two_d : v->pol.array1;
@@ -416,6 +431,15 @@ static int view_cond(const pv3d *v, const img_rec *im, const VkImageViewCreateIn
 static int imitate_view(pv3d *v, const img_rec *im, const VkImageViewCreateInfo *ci, VkImageViewCreateInfo *out)
 {
     if (v->imode == IM_FB) return 0; /* CXTP's form: the base layer is right (the loops are what is imitated) */
+    if (v->imode == IM_BASE0) { /* views of two or more slices FROM SLICE 0 land one slice up (base >= 1 right): a pattern no probe sub-case has */
+        if (!slices_view(im, ci) || ci->subresourceRange.baseArrayLayer || ci->viewType != VK_IMAGE_VIEW_TYPE_2D_ARRAY) return 0;
+        uint32_t n = slices_of(im, ci);
+        if (n < 2 || n >= im->extent.depth) return 0;
+        *out = *ci;
+        out->subresourceRange.baseArrayLayer = 1;
+        out->subresourceRange.layerCount = n;
+        return 1;
+    }
     if (!slices_view(im, ci) || !ci->subresourceRange.baseArrayLayer) return 0;
     if (ci->viewType == VK_IMAGE_VIEW_TYPE_2D && v->imode != IM_ALL) return 0;
     if (v->imode == IM_COUNT && slices_of(im, ci) < 2) return 0;
@@ -1111,15 +1135,16 @@ static void rp_prepare(pv3d *v, VkCommandBuffer cb, const VkRenderPassBeginInfo 
     }
     pthread_mutex_unlock(&v->lock);
     if (!pr) return;
+    vkb_pv3d_fns rpf; /* right before a render pass object's begin: ALL_COMMANDS (fns_rp) */
     for (int i = 0; i < pr->n; i++) {
-        vkb_pv3d_copy_begin(&v->fns, cb, &pr->it[i].p, pr->it[i].copy_in);
+        vkb_pv3d_copy_begin(fns_rp(v, &rpf), cb, &pr->it[i].p, pr->it[i].copy_in);
         if (pr->it[i].copy_in) ADD(v->copies_in, 1);
     }
     if (pr->feedback) {
         /* the 3D image in the layout the first subpass gives the attachment: what the app's reads of it name */
         for (int i = 0; i < pr->n; i++) {
             VkImageLayout from = now3(pr, i), to = sub_layout(pr, pr->it[i].att, 0, from);
-            vkb_pv3d_copy_layout_p(&v->fns, cb, &pr->it[i].p, from, to);
+            vkb_pv3d_copy_layout_p(fns_rp(v, &rpf), cb, &pr->it[i].p, from, to);
             pr->it[i].cur3 = to;
         }
         VkRenderPass s1 = bi->renderPass;
@@ -1194,16 +1219,23 @@ static void split(pv3d *v, VkCommandBuffer cb, pass_rec *pr, const char *where)
         for (int s = pr->subpass + 1; s < pr->nsub; s++) d->vkCmdNextSubpass(cb, VK_SUBPASS_CONTENTS_INLINE);
         d->vkCmdEndRenderPass(cb);
     }
+    /* the second part begins right after: a render pass object's begin wants ALL_COMMANDS (fns_rp), dynamic rendering the exact set */
+    vkb_pv3d_fns rpf;
+    const vkb_pv3d_fns *sf = pr->dyn ? &v->fns : fns_rp(v, &rpf);
     for (int i = 0; i < pr->n; i++) {
         pass_item *it = &pr->it[i];
         VkImageLayout from = now3(pr, i), to = pr->dyn ? from : sub_layout(pr, it->att, pr->subpass, from);
-        vkb_pv3d_copy_sync(&v->fns, cb, &it->p, it->p.ls_end, from, to);
+        vkb_pv3d_copy_sync(sf, cb, &it->p, it->p.ls_end, from, to);
         it->cur3 = to;
         ADD(v->copies_out, 1);
     }
-    if (!pr->n) { /* nothing to copy: what the first part wrote is made visible to the second's loads and reads */
+    if (!pr->n) { /* nothing to copy: what the first part wrote is made visible to the second's loads and reads (attachment
+                   * loads, depth tests, shader reads: the image stage set of server_bxdst.c under dynamic rendering; ALL_COMMANDS
+                   * before a render pass object's begin or with it off) */
         VkMemoryBarrier mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT};
-        v->fns.barrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+        VkPipelineStageFlags dst = sf->dst ? sf->dst : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+        v->fns.barrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, dst, 0, 1, &mb, 0, NULL, 0, NULL);
+        vkb_bx_ours(v->bx_t ? v->bx_t->id : 0, VKB_BX_S_FBLOOP, dst);
     }
     vkb_arena arena;
     memset(&arena, 0, sizeof(arena));
@@ -1604,6 +1636,12 @@ static VKAPI_ATTR void VKAPI_CALL p_CmdSetRenderingInputAttachmentIndices(VkComm
 /* ------------------------------------------------------------------ install, destroy */
 
 /* The wrappers, once per device: the fix and the imitation share them (each fix above its imitation inside) */
+static void pv3d_said(void *ctx, VkPipelineStageFlags dst)
+{
+    const vkb_srv_table *t = ctx;
+    vkb_bx_ours(t ? t->id : 0, VKB_BX_S_PV3D, dst);
+}
+
 static pv3d *setup(vkb_srv_table *t, vkb_errata_dev *e)
 {
     if (e->pv3d) return e->pv3d;
@@ -1611,13 +1649,16 @@ static pv3d *setup(vkb_srv_table *t, vkb_errata_dev *e)
     if (!v) return NULL;
     pthread_mutex_init(&v->lock, NULL);
     v->device = t->device;
+    v->bx_t = t;
     v->owner = e;
     v->below = t->real;
-    v->fns = (vkb_pv3d_fns){t->real.vkCmdPipelineBarrier, t->real.vkCmdCopyImage};
+    /* our barriers' exact destination (server_bxdst.c; set before the layers install) and the census's count */
+    v->fns = (vkb_pv3d_fns){t->real.vkCmdPipelineBarrier, t->real.vkCmdCopyImage, t->bx_dst, pv3d_said, t};
     if (t->real.vkGetPhysicalDeviceMemoryProperties) t->real.vkGetPhysicalDeviceMemoryProperties(t->physical, &v->mp);
     const char *im = vkb_srv_env("VKBRIDGE_PV3D_IMITATE");
     v->imode = im && !strcmp(im, "all") ? IM_ALL : im && !strcmp(im, "array") ? IM_ARRAY : IM_COUNT;
     if (im && !strcmp(im, "fb")) v->imode = IM_FB;
+    if (im && !strcmp(im, "base0")) v->imode = IM_BASE0;
     const char *ns = vkb_srv_env("VKBRIDGE_PV3D_NOSPLIT");
     v->nosplit = ns && *ns == '1';
     e->pv3d = v;
@@ -1679,6 +1720,17 @@ void vkb_errata_pv3d_install(vkb_srv_table *t, vkb_errata_dev *e)
     int fb_seen = vkb_probe_flag(VKB_PROBE_FLAG_PV_V3D_FB);
     v->pol.fb = fb_seen && vkb_probe_flag(VKB_PROBE_FLAG_PV_V3D_FBCOPY);
     v->pol.mv = e->pvr; /* multiview faults in PowerVR's driver: the copy form, whatever the probe says */
+    /* VKBRIDGE_PV3D_ANYBASE=1 (with the fix on): every 2D / 2D-array view of a 3D image's slices, from slice 0 too, goes through the copy
+     * form as an attachment. Arm's driver (Mali-G720 r44p1) faults in view3d_layers' render (SIGSEGV) every run, and Silent Hill 2's GPU
+     * faults come 0.1-2.5 s after it makes a new 27x15x96 fog grid rendered through a 2D-array view of all its slices (from slice 0). */
+    const char *ab = vkb_srv_env("VKBRIDGE_PV3D_ANYBASE");
+    v->pol.anybase = ab && *ab == '1';
+    if (v->pol.anybase) {
+        v->pol.copy = 1, v->pol.array1 = v->pol.two_d = 0;
+        vkb_errata_info_once("errata: pv_view3d_base: VKBRIDGE_PV3D_ANYBASE=1: every 2D or 2D-array view of a 3D image's slices, from slice 0 too, is "
+                             "rendered through a 2D-array image of its own, copied in before and out after each pass - PV-04");
+        return;
+    }
     if (v->pol.fb)
         vkb_errata_info_once("errata: pv_view3d_base: feedback loops (a colour attachment in ATTACHMENT_FEEDBACK_LOOP_OPTIMAL or RENDERING_LOCAL_READ layout) "
                              "into a 2D-array view of a 3D image read wrong here and right in a plain 2D-array image and through a copy (probe view3d_layers): "

@@ -10,7 +10,9 @@
  * framebuffer compression (AFBC, asked through VK_EXT_image_compression_control, which the profiler
  * turns on) or have STORAGE usage, and a census of images made with and without AFBC by format
  * follows each summary. Bottom-of-pipe stamps
- * serialize the passes a little, so the total runs slightly over the unprofiled frame time.
+ * serialize the passes: on a tiler with many passes a frame that is NOT a small cost - No Man's Sky's planet (~132 passes a
+ * frame, Mali-G720 at ~1300 MHz) ran 18.7 fps with this on and 31.3 fps with =counters-only, same place and clock. So these
+ * timestamps say WHICH pass costs most; fps arms use =counters-only (no timestamps, no command hooks).
  * The costliest passes' pipelines are logged with their stages' SPIR-V hashes (with dump-spirv on,
  * saved as dump-spirv/g-<hash>.spv). Subnautica (2026-10-12): GPU 98 % busy at 1300 MHz for 6 fps
  * on 1200 draws in 52 passes at 1280x720, and DXVK's HUD could not say which; this showed a
@@ -39,6 +41,11 @@
  * VKBRIDGE_GPU_PROF=counters adds Mali's hardware counters (server_hwcnt.c: why the GPU is busy -
  * which queue, which shader core unit, external memory), =counters-only reads those alone.
  * Off unless asked for.
+ * The summary lists its costliest shapes (14, 24 with =2, 8 in an auto or sampled arm; VKBRIDGE_GPU_PROF_TOP=<1..512> sets
+ * the count, read at device creation) and rolls every shape it does not list up in two tail lines: by kind (passes, those
+ * without draws, dispatches, uploads, copies, clears, idle/barriers; runs a second and the mean time a run) and by the first
+ * pipeline's shader (its fragment stage's hash, a compute pipeline's own). Silent Hill 2 on a Mali-G925 had ~245 shapes past
+ * the 24 listed, 17.8 ms a frame no line named.
  *
  * Self-arming ("auto", on by default, VKBRIDGE_GPU_PROF_AUTO=0 turns it off, as does
  * VKBRIDGE_GPU_PROF being set): a player's upload of a slow GPU-bound scene should say which pass costs the GPU without an
@@ -53,8 +60,18 @@
  * compares a fingerprint of the table). Device creation is unchanged (no VK_EXT_image_compression_control), so the AFBC
  * and STORAGE columns and the attachment formats (from views made before the arm, which no Vulkan call can tell) are left
  * out of the auto summary. AUTO_ARMS arms a process, AUTO_COOL_S apart. Query pools are made only while armed, at most
- * AUTO_MAX_POOLS a device; one is destroyed when its command buffer is freed while armed, else at device end (never at
+ * AUTO_ARM_POOLS new an arm (AUTO_MAX_POOLS a device); one is destroyed when its command buffer is freed while armed, else at device end (never at
  * disarm: a recorded command buffer can be submitted again without being recorded again, and would write a freed pool).
+ *
+ * Sampled (VKBRIDGE_GPU_PROF_SAMPLE=<every s>[:<armed s>], default 2 s armed; with VKBRIDGE_GPU_PROF unset or =counters-only):
+ * the same arm on a timer instead of the slow-GPU trigger - every process that presents is armed for <armed s> every <every s>
+ * whatever its verdict and fps, with no limit on the arms, and every arm logs its full summary (no 'same scene' shortening).
+ * The timestamps cost a pass-heavy game on a tiler a lot (No Man's Sky's planet, ~132 passes a frame: 18.7 fps with
+ * VKBRIDGE_GPU_PROF=1, 31.3 fps without), so only the armed seconds are distorted (2 of every 30 by default use: ~7 %), the
+ * perf windows around them are the game as it runs, and the pass costs come from inside the armed seconds. Meant for finding
+ * what is expensive in a view (a spot, a direction) without changing the fps of the rest of the run. An arm starts at the end
+ * of a perf window (server_perf.c: 10 s on a device), so the period rounds up to whole windows (30 s stays 30 s, 25 s is 30 s);
+ * the armed seconds end on the profiler's 100 ms timer. Every process that presents is armed (overlays excepted, as in auto).
  */
 #define _GNU_SOURCE
 #include "vkb_server.h"
@@ -85,7 +102,14 @@
 #define AUTO_S 10.0
 #define AUTO_ARMS 3
 #define AUTO_COOL_S 60.0
-#define AUTO_MAX_POOLS 64
+#define AUTO_ARM_POOLS 256 /* new stamp pools an arm may make (512 stamps, ~4 KB each) */
+#define AUTO_MAX_POOLS (4 * AUTO_ARM_POOLS) /* a device's ceiling: pools stay with their command buffers to device end */
+/* A pool is kept with its command buffer for the buffer's next runs, to device end: a buffer recorded while armed may be
+ * submitted again after the disarm, and the hooks that see a buffer freed are out while disarmed. A game that keeps more live
+ * buffers than a device-lifetime bound (vkd3d-proton: hundreds) had most of them untimed after the first arm, and the summary
+ * did not say so; the bound is now the new pools of one arm (the device's ceiling 4x that), and the summary counts the primaries
+ * begun without a pool. */
+static uint32_t arm_pools_max = AUTO_ARM_POOLS; /* VKBRIDGE_TEST_GPROF_AUTO_POOLS (host tests) */
 #define AUTO_DRAIN_S 1.5
 #define AUTO_TOP 8
 #define AUTO_DEVS 64
@@ -153,6 +177,8 @@ typedef struct gp_img {
 typedef struct gp_pipe {
     VkPipeline p;
     char desc[200]; /* stages with their SPIR-V hashes (dump-spirv/g-<hash>.spv), topology, discard */
+    uint64_t group; /* the tail's shader group: the fragment stage's hash (else the first stage's), a compute pipeline's own */
+    uint32_t group_stage;
     struct gp_pipe *next;
 } gp_pipe;
 
@@ -227,6 +253,10 @@ typedef struct vkb_gprof {
     PFN_vkCreateGraphicsPipelines gfx;
     PFN_vkCreateComputePipelines comp;
     PFN_vkCreateShaderModule create_mod;
+    /* where a layer beneath already hooked the dispatch table (its saved pointer skips the driver table's): the same on the table */
+    PFN_vkCreateShaderModule create_mod_dt;
+    PFN_vkCreateGraphicsPipelines gfx_dt;
+    PFN_vkCreateComputePipelines comp_dt;
     PFN_vkCreateImageView create_view;
     PFN_vkDestroyImageView destroy_view;
     PFN_vkCreateImage create_img;
@@ -235,7 +265,8 @@ typedef struct vkb_gprof {
     /* auto (self-arming) */
     int auto_mode, armed, drain, arm_no, pid;
     double armed_at, arm_s, drain_until, armed_len;
-    uint32_t auto_pools, hooks_in;
+    uint32_t auto_pools, arm_pools, hooks_in; /* pools alive; made in this arm */
+    uint32_t cbs_nopool; /* primaries begun in this arm without a stamp pool (the bound) */
     uint32_t scene[AUTO_ARMS]; /* the scene keys summarized (the set of pass shapes) */
     int nscene;
     char comm[32];
@@ -264,6 +295,7 @@ typedef struct vkb_gprof {
 static vkb_gprof *profs[4096];
 static void auto_register(vkb_srv_table *t);
 static int by_pipe; /* VKBRIDGE_GPU_PROF=2: passes are told apart by their first pipeline too */
+static uint32_t top_n; /* VKBRIDGE_GPU_PROF_TOP: shapes a summary lists; 0 = the usual count */
 static vkb_gprof *last;
 
 static double now_s(void)
@@ -325,6 +357,99 @@ static int by_ns(const void *a, const void *b)
     return x < y ? 1 : x > y ? -1 : 0;
 }
 
+/* VKBRIDGE_GPU_PROF_TOP, read at device creation: a whole number 1..KEYS, else the usual count (said once a device). */
+static void top_read(uint32_t dev)
+{
+    const char *v = vkb_srv_env("VKBRIDGE_GPU_PROF_TOP");
+    top_n = 0;
+    if (!v || !*v) return;
+    char *end = NULL;
+    long n = strtol(v, &end, 10);
+    if (end && !*end && n >= 1 && n <= KEYS) top_n = (uint32_t)n;
+    else VKB_INFO("device %u: VKBRIDGE_GPU_PROF_TOP=%s ignored (a whole number 1..%d), the summary lists its usual count", dev, v, KEYS);
+}
+
+/* Called with the lock held, the keys sorted: every shape from 'from' on (not listed) rolled up by kind and by shader. */
+static void tail_rollup(vkb_gprof *g, uint32_t from, double span)
+{
+    enum { KPASS = OP_COUNT, KN, GROUPS = 64, GSHOW = 8 };
+    uint64_t kept = 0, tns = 0, runs = 0, kns[KN] = {0}, nodraw_ns = 0, nopipe_ns = 0, unseen_ns = 0, other_ns = 0;
+    uint32_t tn = 0, kn[KN] = {0}, nodraw_n = 0, nopipe_n = 0, unseen_n = 0, other_n = 0, ng = 0;
+    struct { uint64_t h, ns; uint32_t stage, n; } gr[GROUPS];
+    for (uint32_t i = 0; i < g->nkeys; i++) {
+        const gp_key *k = &g->keys[i];
+        kept += k->ns;
+        if (i < from) continue;
+        tn++;
+        tns += k->ns;
+        runs += k->count;
+        int kd = k->k.kind == SEG_PASS ? KPASS : (k->k.sub < OP_COUNT ? k->k.sub : OP_NONE);
+        kn[kd]++;
+        kns[kd] += k->ns;
+        if (k->k.kind == SEG_PASS && !k->draws && !k->icalls) {
+            nodraw_n++;
+            nodraw_ns += k->ns;
+        }
+        VkPipeline p = k->worst.pipe[0];
+        if (!p) {
+            nopipe_n++;
+            nopipe_ns += k->ns;
+            continue;
+        }
+        gp_pipe *pp = g->pipes[hk((uint64_t)p, VIEW_BUCKETS)];
+        while (pp && pp->p != p) pp = pp->next;
+        if (!pp) {
+            unseen_n++;
+            unseen_ns += k->ns;
+            continue;
+        }
+        uint32_t j = 0;
+        while (j < ng && (gr[j].h != pp->group || gr[j].stage != pp->group_stage)) j++;
+        if (j == ng && ng < GROUPS) {
+            gr[ng].h = pp->group;
+            gr[ng].stage = pp->group_stage;
+            gr[ng].ns = 0;
+            gr[ng].n = 0;
+            ng++;
+        }
+        if (j < ng) {
+            gr[j].ns += k->ns;
+            gr[j].n++;
+        } else {
+            other_n++;
+            other_ns += k->ns;
+        }
+    }
+    double ms = 1e6 * span, total = g->total_ns ? (double)g->total_ns : 1.0;
+    uint64_t past = g->total_ns > kept ? g->total_ns - kept : 0;
+    VKB_INFO("  gpu prof tail: %u of %u shapes not listed (top %u): %.1f ms/s %.1f%% of GPU time, %.0f runs/s at %.1f us a run; by kind: "
+             "passes %u shapes %.1f ms/s (%u without draws %.1f ms/s), dispatches %u %.1f, uploads %u %.1f, copies %u %.1f, clears %u %.1f, "
+             "idle/barriers %u %.1f; %.1f ms/s in shapes past the %d kept",
+             tn, g->nkeys, from, tns / ms, 100.0 * tns / total, runs / span, runs ? tns / 1e3 / runs : 0.0, kn[KPASS], kns[KPASS] / ms,
+             nodraw_n, nodraw_ns / ms, kn[OP_DISPATCH], kns[OP_DISPATCH] / ms, kn[OP_UPLOAD], kns[OP_UPLOAD] / ms,
+             kn[OP_IMGCOPY] + kn[OP_BUFCOPY], (kns[OP_IMGCOPY] + kns[OP_BUFCOPY]) / ms, kn[OP_CLEAR], kns[OP_CLEAR] / ms, kn[OP_NONE],
+             kns[OP_NONE] / ms, past / ms, KEYS);
+    for (uint32_t a = 0; a < ng; a++) /* costliest first */
+        for (uint32_t b = a + 1; b < ng; b++)
+            if (gr[b].ns > gr[a].ns) {
+                __typeof__(gr[0]) x = gr[a];
+                gr[a] = gr[b];
+                gr[b] = x;
+            }
+    char line[900];
+    int len = 0;
+    for (uint32_t a = 0; a < ng && a < GSHOW; a++)
+        len += snprintf(line + len, sizeof(line) - (size_t)len, " 0x%x:%016llx %u shapes %.1f ms/s,", gr[a].stage, (unsigned long long)gr[a].h,
+                        gr[a].n, gr[a].ns / ms);
+    for (uint32_t a = GSHOW; a < ng; a++) {
+        other_n += gr[a].n;
+        other_ns += gr[a].ns;
+    }
+    VKB_INFO("  gpu prof tail by shader (fragment or compute hash of the first pipeline):%s other %u shapes %.1f ms/s, no pipeline %u shapes "
+             "%.1f ms/s, not seen created %u shapes %.1f ms/s",
+             line, other_n, other_ns / ms, nopipe_n, nopipe_ns / ms, unseen_n, unseen_ns / ms);
+}
+
 static void report(vkb_gprof *g, double now)
 {
     double span = now - g->since;
@@ -336,7 +461,8 @@ static void report(vkb_gprof *g, double now)
     VKB_INFO("  gpu prof device %u: %u primary begun, %u ended, %u freed, %u secondary begun, %u waiting to be read, %u calls without a device table",
              g->t->id, g->cbs_begun, g->cbs_ended, g->cbs_freed, g->cbs_secondary, g->cbs_pending_n,
              __atomic_exchange_n(&g->fallback, 0, __ATOMIC_RELAXED));
-    for (uint32_t i = 0; i < g->nkeys && i < (by_pipe ? 24u : 14u); i++) {
+    uint32_t top = top_n ? top_n : (by_pipe ? 24u : 14u);
+    for (uint32_t i = 0; i < g->nkeys && i < top; i++) {
         const gp_key *k = &g->keys[i];
         if (k->k.kind == SEG_BETWEEN)
             VKB_INFO("  %6.1f ms/s %5.1f%% between passes, %s x%u: %.0f us each, %u commands, %u dispatches, %u barriers",
@@ -360,6 +486,7 @@ static void report(vkb_gprof *g, double now)
                          k->worst.pdraws[j], (unsigned long long)k->worst.pprims[j], pp ? pp->desc : "not seen created");
             }
     }
+    tail_rollup(g, g->nkeys < top ? g->nkeys : top, span);
     if (g->made_new) {
         char line[600];
         int len = 0;
@@ -513,10 +640,11 @@ static gp_seg *next_seg(vkb_gprof *g, gp_cb *e, VkCommandBuffer cb)
     int room = e->n < MAX_Q && (e->n < e->segcap || e->segcap < MAX_Q);
     if (room && k >= e->npools_reset) { /* the next pool: made once per buffer, reset here (outside render passes) */
         VkQueryPoolCreateInfo qi = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, NULL, 0, VK_QUERY_TYPE_TIMESTAMP, POOL_Q, 0};
-        if (!e->pool[k] && g->auto_mode && g->auto_pools >= AUTO_MAX_POOLS) e->pool[k] = VK_NULL_HANDLE; /* auto: bounded */
+        if (!e->pool[k] && g->auto_mode && (g->arm_pools >= arm_pools_max || g->auto_pools >= 4 * arm_pools_max))
+            e->pool[k] = VK_NULL_HANDLE; /* auto: bounded per arm and per device */
         else if (!e->pool[k]) {
             if (g->create_pool(g->dev, &qi, NULL, &e->pool[k]) != VK_SUCCESS) e->pool[k] = VK_NULL_HANDLE;
-            else g->auto_pools++;
+            else g->auto_pools++, g->arm_pools++;
         }
         if (e->pool[k]) {
             g->reset(cb, e->pool[k], 0, POOL_Q);
@@ -592,7 +720,10 @@ static VKAPI_ATTR VkResult VKAPI_CALL gp_BeginCommandBuffer(VkCommandBuffer cb, 
         e->bound = VK_NULL_HANDLE;
         g->cbs_begun++;
         next_seg(g, e, cb);
-        if (!e->n) e->on = e->cut = 0; /* no pool: not profiled */
+        if (!e->n) { /* no pool: not profiled (counted in the auto summary) */
+            e->on = e->cut = 0;
+            if (g->auto_mode) g->cbs_nopool++;
+        }
     }
     pthread_mutex_unlock(&g->lock);
     return r;
@@ -1014,6 +1145,31 @@ static uint64_t spv_hash(const uint32_t *code, size_t size)
 }
 
 /* With dump-spirv on, each distinct module once under its hash. */
+/* Set by the dispatch-table wrappers for the call they make: the shared body calls the table's next pointer, not the driver
+ * table's, and clears it first (a layer beneath may come back through the driver table). */
+static __thread int via_dt;
+
+/* Called with the lock held: the newest entry of a pipeline (handles are reused once destroyed). */
+static gp_pipe *pipe_newest(vkb_gprof *g, VkPipeline p)
+{
+    for (gp_pipe *pp = g->pipes[hk((uint64_t)p, VIEW_BUCKETS)]; pp; pp = pp->next)
+        if (pp->p == p) return pp;
+    return NULL;
+}
+
+/* Called with the lock held: pp kept unless the newest entry of its handle says the same (both tables saw the create). */
+static void pipe_keep(vkb_gprof *g, gp_pipe *pp)
+{
+    gp_pipe *old = pipe_newest(g, pp->p);
+    if (old && !strcmp(old->desc, pp->desc)) {
+        free(pp);
+        return;
+    }
+    unsigned b = hk((uint64_t)pp->p, VIEW_BUCKETS);
+    pp->next = g->pipes[b];
+    g->pipes[b] = pp;
+}
+
 static uint64_t note_code(const uint32_t *code, size_t size)
 {
     uint64_t h = spv_hash(code, size);
@@ -1036,7 +1192,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL gp_CreateShaderModule(VkDevice d, const Vk
                                                             VkShaderModule *out)
 {
     vkb_gprof *g = cur();
-    VkResult r = g->create_mod(d, ci, a, out);
+    int dt = via_dt;
+    via_dt = 0;
+    VkResult r = (dt ? g->create_mod_dt : g->create_mod)(d, ci, a, out);
     if (r == VK_SUCCESS && ci && ci->pCode) {
         gp_mod *m = calloc(1, sizeof(*m));
         if (m) {
@@ -1044,12 +1202,24 @@ static VKAPI_ATTR VkResult VKAPI_CALL gp_CreateShaderModule(VkDevice d, const Vk
             m->hash = note_code(ci->pCode, ci->codeSize);
             pthread_mutex_lock(&g->lock);
             unsigned b = hk((uint64_t)*out, VIEW_BUCKETS);
-            m->next = g->mods[b];
-            g->mods[b] = m;
+            gp_mod *old = g->mods[b];
+            while (old && old->m != *out) old = old->next;
+            if (old && old->hash == m->hash) free(m);
+            else {
+                m->next = g->mods[b];
+                g->mods[b] = m;
+            }
             pthread_mutex_unlock(&g->lock);
         }
     }
     return r;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL gp_CreateShaderModuleDt(VkDevice d, const VkShaderModuleCreateInfo *ci, const VkAllocationCallbacks *a,
+                                                              VkShaderModule *out)
+{
+    via_dt = 1;
+    return gp_CreateShaderModule(d, ci, a, out);
 }
 
 static uint64_t stage_hash(vkb_gprof *g, const VkPipelineShaderStageCreateInfo *st)
@@ -1072,18 +1242,53 @@ static VKAPI_ATTR VkResult VKAPI_CALL gp_CreateGraphicsPipelines(VkDevice d, VkP
                                                                  const VkAllocationCallbacks *a, VkPipeline *out)
 {
     vkb_gprof *g = cur();
-    VkResult r = g->gfx(d, c, n, ci, a, out);
-    if (r < 0) return r;
+    int dt = via_dt;
+    via_dt = 0;
+    /* The stages' hashes are taken BEFORE the call: the layers beneath change the create info in place (a stage's chain or
+     * module swapped for one of their own, freed when the call returns), so after it a module-less stage's pNext can point at
+     * memory that is gone (SH2 on the Ultra: a chain pointer 0x7 read here, a contained crash, the game's device lost). */
+    size_t total = 0;
+    for (uint32_t i = 0; i < n; i++) total += ci[i].pStages ? ci[i].stageCount : 0;
+    uint64_t pre1[32], *pre = total <= 32 ? pre1 : malloc(total * sizeof(*pre));
+    if (pre) {
+        pthread_mutex_lock(&g->lock);
+        size_t k = 0;
+        for (uint32_t i = 0; i < n; i++)
+            for (uint32_t j = 0; ci[i].pStages && j < ci[i].stageCount; j++) pre[k++] = stage_hash(g, &ci[i].pStages[j]);
+        pthread_mutex_unlock(&g->lock);
+    }
+    VkShaderStageFlagBits stg1[32], *stg = total <= 32 ? stg1 : malloc(total * sizeof(*stg));
+    if (stg) {
+        size_t k = 0;
+        for (uint32_t i = 0; i < n; i++)
+            for (uint32_t j = 0; ci[i].pStages && j < ci[i].stageCount; j++) stg[k++] = ci[i].pStages[j].stage;
+    }
+    uint32_t cnt1[8], *cnt = n <= 8 ? cnt1 : malloc((n ? n : 1) * sizeof(*cnt));
+    if (cnt)
+        for (uint32_t i = 0; i < n; i++) cnt[i] = ci[i].pStages ? ci[i].stageCount : 0;
+    VkResult r = (dt ? g->gfx_dt : g->gfx)(d, c, n, ci, a, out);
+    if (r < 0 || !cnt) {
+        if (pre && pre != pre1) free(pre);
+        if (stg && stg != stg1) free(stg);
+        if (cnt && cnt != cnt1) free(cnt);
+        return r;
+    }
     pthread_mutex_lock(&g->lock);
-    for (uint32_t i = 0; i < n; i++) {
+    size_t off = 0;
+    for (uint32_t i = 0; i < n; off += cnt[i], i++) {
         if (!out[i]) continue;
         gp_pipe *pp = calloc(1, sizeof(*pp));
         if (!pp) break;
         pp->p = out[i];
         int len = 0;
-        for (uint32_t j = 0; j < ci[i].stageCount && len < (int)sizeof(pp->desc) - 40; j++)
-            len += snprintf(pp->desc + len, sizeof(pp->desc) - (size_t)len, "%s0x%x:%016llx", j ? " " : "", ci[i].pStages[j].stage,
-                            (unsigned long long)stage_hash(g, &ci[i].pStages[j]));
+        for (uint32_t j = 0; j < cnt[i] && len < (int)sizeof(pp->desc) - 40; j++)
+            len += snprintf(pp->desc + len, sizeof(pp->desc) - (size_t)len, "%s0x%x:%016llx", j ? " " : "", stg ? stg[off + j] : 0,
+                            (unsigned long long)(pre ? pre[off + j] : 0));
+        for (uint32_t j = 0; stg && j < cnt[i]; j++)
+            if (!j || stg[off + j] == VK_SHADER_STAGE_FRAGMENT_BIT) {
+                pp->group = pre ? pre[off + j] : 0;
+                pp->group_stage = stg[off + j];
+            }
         const VkPipelineInputAssemblyStateCreateInfo *ia = ci[i].pInputAssemblyState;
         const VkPipelineRasterizationStateCreateInfo *rs = ci[i].pRasterizationState;
         const VkPipelineVertexInputStateCreateInfo *vi = ci[i].pVertexInputState;
@@ -1091,11 +1296,12 @@ static VKAPI_ATTR VkResult VKAPI_CALL gp_CreateGraphicsPipelines(VkDevice d, VkP
             snprintf(pp->desc + len, sizeof(pp->desc) - (size_t)len, " | topo %d discard %d vb %u va %u flags 0x%x", ia ? (int)ia->topology : -1,
                      rs ? (int)rs->rasterizerDiscardEnable : -1, vi ? vi->vertexBindingDescriptionCount : 0,
                      vi ? vi->vertexAttributeDescriptionCount : 0, ci[i].flags);
-        unsigned b = hk((uint64_t)out[i], VIEW_BUCKETS);
-        pp->next = g->pipes[b];
-        g->pipes[b] = pp;
+        pipe_keep(g, pp);
     }
     pthread_mutex_unlock(&g->lock);
+    if (pre && pre != pre1) free(pre);
+    if (stg && stg != stg1) free(stg);
+    if (cnt != cnt1) free(cnt);
     return r;
 }
 
@@ -1103,21 +1309,48 @@ static VKAPI_ATTR VkResult VKAPI_CALL gp_CreateComputePipelines(VkDevice d, VkPi
                                                                 const VkAllocationCallbacks *a, VkPipeline *out)
 {
     vkb_gprof *g = cur();
-    VkResult r = g->comp(d, c, n, ci, a, out);
-    if (r < 0) return r;
+    int dt = via_dt;
+    via_dt = 0;
+    /* hashed before the call, as the graphics ones (the layers beneath change the create info in place) */
+    uint64_t pre1[8], *pre = n <= 8 ? pre1 : malloc((n ? n : 1) * sizeof(*pre));
+    if (pre) {
+        pthread_mutex_lock(&g->lock);
+        for (uint32_t i = 0; i < n; i++) pre[i] = stage_hash(g, &ci[i].stage);
+        pthread_mutex_unlock(&g->lock);
+    }
+    VkResult r = (dt ? g->comp_dt : g->comp)(d, c, n, ci, a, out);
+    if (r < 0) {
+        if (pre && pre != pre1) free(pre);
+        return r;
+    }
     pthread_mutex_lock(&g->lock);
     for (uint32_t i = 0; i < n; i++) {
         if (!out[i]) continue;
         gp_pipe *pp = calloc(1, sizeof(*pp));
         if (!pp) break;
         pp->p = out[i];
-        snprintf(pp->desc, sizeof(pp->desc), "0x20:%016llx | compute", (unsigned long long)stage_hash(g, &ci[i].stage));
-        unsigned b = hk((uint64_t)out[i], VIEW_BUCKETS);
-        pp->next = g->pipes[b];
-        g->pipes[b] = pp;
+        pp->group = pre ? pre[i] : 0;
+        pp->group_stage = VK_SHADER_STAGE_COMPUTE_BIT;
+        snprintf(pp->desc, sizeof(pp->desc), "0x20:%016llx | compute", (unsigned long long)pp->group);
+        pipe_keep(g, pp);
     }
     pthread_mutex_unlock(&g->lock);
+    if (pre && pre != pre1) free(pre);
     return r;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL gp_CreateGraphicsPipelinesDt(VkDevice d, VkPipelineCache c, uint32_t n, const VkGraphicsPipelineCreateInfo *ci,
+                                                                   const VkAllocationCallbacks *a, VkPipeline *out)
+{
+    via_dt = 1;
+    return gp_CreateGraphicsPipelines(d, c, n, ci, a, out);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL gp_CreateComputePipelinesDt(VkDevice d, VkPipelineCache c, uint32_t n, const VkComputePipelineCreateInfo *ci,
+                                                                  const VkAllocationCallbacks *a, VkPipeline *out)
+{
+    via_dt = 1;
+    return gp_CreateComputePipelines(d, c, n, ci, a, out);
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL gp_CreateImageView(VkDevice d, const VkImageViewCreateInfo *ci, const VkAllocationCallbacks *a, VkImageView *out)
@@ -1303,6 +1536,7 @@ static vkb_gprof *gp_make(vkb_srv_table *t, char *why, size_t cap, uint32_t *bit
 
 void vkb_gprof_device_init(vkb_srv_table *t)
 {
+    top_read(t->id);
     if (!vkb_gprof_wanted()) {
         auto_register(t);
         return;
@@ -1317,6 +1551,7 @@ void vkb_gprof_device_init(vkb_srv_table *t)
         vkb_hwcnt_start();
         if (!strcmp(mode, "counters-only")) {
             VKB_INFO("device %u: GPU profiler off (VKBRIDGE_GPU_PROF=counters-only reads the hardware counters alone)", t->id);
+            auto_register(t); /* VKBRIDGE_GPU_PROF_SAMPLE: armed on a timer beside the counters */
             return;
         }
     }
@@ -1356,16 +1591,28 @@ void vkb_gprof_device_init(vkb_srv_table *t)
     g->create_mod = t->real.vkCreateShaderModule;
     if (g->create_mod) {
         if (t->dt.vkCreateShaderModule == g->create_mod) t->dt.vkCreateShaderModule = gp_CreateShaderModule;
+        else if (t->dt.vkCreateShaderModule) {
+            g->create_mod_dt = t->dt.vkCreateShaderModule;
+            t->dt.vkCreateShaderModule = gp_CreateShaderModuleDt;
+        }
         t->real.vkCreateShaderModule = gp_CreateShaderModule;
     }
     g->gfx = t->real.vkCreateGraphicsPipelines;
     if (g->gfx) {
         if (t->dt.vkCreateGraphicsPipelines == g->gfx) t->dt.vkCreateGraphicsPipelines = gp_CreateGraphicsPipelines;
+        else if (t->dt.vkCreateGraphicsPipelines) {
+            g->gfx_dt = t->dt.vkCreateGraphicsPipelines;
+            t->dt.vkCreateGraphicsPipelines = gp_CreateGraphicsPipelinesDt;
+        }
         t->real.vkCreateGraphicsPipelines = gp_CreateGraphicsPipelines;
     }
     g->comp = t->real.vkCreateComputePipelines;
     if (g->comp) {
         if (t->dt.vkCreateComputePipelines == g->comp) t->dt.vkCreateComputePipelines = gp_CreateComputePipelines;
+        else if (t->dt.vkCreateComputePipelines) {
+            g->comp_dt = t->dt.vkCreateComputePipelines;
+            t->dt.vkCreateComputePipelines = gp_CreateComputePipelinesDt;
+        }
         t->real.vkCreateComputePipelines = gp_CreateComputePipelines;
     }
     if (by_pipe) { /* the costliest pipelines' SPIR-V, saved by hash */
@@ -1436,14 +1683,17 @@ void vkb_gprof_device_destroy(vkb_srv_table *t)
     UNHOOK(vkCreateImageView, gp_CreateImageView, create_view);
     if (g->create_mod) {
         if (t->dt.vkCreateShaderModule == gp_CreateShaderModule) t->dt.vkCreateShaderModule = g->create_mod;
+        if (t->dt.vkCreateShaderModule == gp_CreateShaderModuleDt) t->dt.vkCreateShaderModule = g->create_mod_dt;
         if (t->real.vkCreateShaderModule == gp_CreateShaderModule) t->real.vkCreateShaderModule = g->create_mod;
     }
     if (g->gfx) {
         if (t->dt.vkCreateGraphicsPipelines == gp_CreateGraphicsPipelines) t->dt.vkCreateGraphicsPipelines = g->gfx;
+        if (t->dt.vkCreateGraphicsPipelines == gp_CreateGraphicsPipelinesDt) t->dt.vkCreateGraphicsPipelines = g->gfx_dt;
         if (t->real.vkCreateGraphicsPipelines == gp_CreateGraphicsPipelines) t->real.vkCreateGraphicsPipelines = g->gfx;
     }
     if (g->comp) {
         if (t->dt.vkCreateComputePipelines == gp_CreateComputePipelines) t->dt.vkCreateComputePipelines = g->comp;
+        if (t->dt.vkCreateComputePipelines == gp_CreateComputePipelinesDt) t->dt.vkCreateComputePipelines = g->comp_dt;
         if (t->real.vkCreateComputePipelines == gp_CreateComputePipelines) t->real.vkCreateComputePipelines = g->comp;
     }
     UNHOOK(vkDestroyImageView, gp_DestroyImageView, destroy_view);
@@ -1549,12 +1799,33 @@ static struct {
 } apid[AUTO_PIDS];
 static int auto_state = -1; /* -1 not read, 0 off, 1 on */
 static double auto_s = AUTO_S, auto_cool_s = AUTO_COOL_S, auto_fps = AUTO_FPS;
+static double sample_every; /* VKBRIDGE_GPU_PROF_SAMPLE: > 0 = armed on a timer (every sample_every s for auto_s s) */
 
 static int auto_on(void)
 {
     if (auto_state >= 0) return auto_state;
     const char *v = vkb_srv_env("VKBRIDGE_GPU_PROF_AUTO");
     auto_state = !(v && !strcmp(v, "0")) && !vkb_gprof_wanted();
+    const char *sm = vkb_srv_env("VKBRIDGE_GPU_PROF_SAMPLE"), *gm = vkb_srv_env("VKBRIDGE_GPU_PROF");
+    if (sm && *sm && strcmp(sm, "0")) {
+        double every = atof(sm), armed = 2.0;
+        const char *colon = strchr(sm, ':');
+        if (colon && atof(colon + 1) > 0) armed = atof(colon + 1);
+        int full = gm && *gm && strcmp(gm, "0") && strcmp(gm, "counters-only"); /* the whole-run profiler wins */
+        if (every > 0 && armed > 0 && armed < every && !full) {
+            sample_every = every, auto_s = armed, auto_state = 1;
+            VKB_INFO("gpu prof sample: every %.0f s for %.1f s (VKBRIDGE_GPU_PROF_SAMPLE): only the armed seconds carry timestamps "
+                     "(their fps is lower), each arm logs its pass costs", every, armed);
+        } else {
+            VKB_INFO("gpu prof sample: '%s' not used (%s)", sm, full ? "VKBRIDGE_GPU_PROF profiles the whole run" : "<every s>[:<armed s>], armed < every");
+        }
+    }
+    const char *tp = vkb_srv_env("VKBRIDGE_TEST_GPROF_AUTO_POOLS"); /* host tests */
+    if (tp && atoi(tp) > 0) {
+        arm_pools_max = (uint32_t)atoi(tp);
+        VKB_INFO("gpu prof auto: stamp pools: at most %u new an arm, %u a device (VKBRIDGE_TEST_GPROF_AUTO_POOLS)", arm_pools_max,
+                 4 * arm_pools_max);
+    }
     const char *a = vkb_srv_env("VKBRIDGE_TEST_GPROF_AUTO_S"), *c = vkb_srv_env("VKBRIDGE_TEST_GPROF_AUTO_COOL_S"); /* host tests */
     if (a && atof(a) > 0) auto_s = atof(a);
     if (c && atof(c) >= 0) auto_cool_s = atof(c);
@@ -1682,15 +1953,19 @@ static void auto_summary(vkb_gprof *g, double now)
         npass++;
     }
     int same = -1;
-    for (int i = 0; i < g->nscene; i++)
+    for (int i = 0; i < g->nscene && sample_every <= 0; i++) /* sampled: every arm in full (the point is comparing views) */
         if (g->scene[i] == scene) same = i;
     if (g->nscene < AUTO_ARMS) g->scene[g->nscene++] = scene;
     double span = g->armed_len > 0 ? g->armed_len : 1;
+    const uint32_t primaries = g->cbs_begun, timed = primaries > g->cbs_nopool ? primaries - g->cbs_nopool : 0;
     VKB_INFO("gpu prof auto #%d: summary device %u pid %d comm %s: %.1f s armed, %.1f ms GPU/s in %u command buffers (%u unread%s), %u pass shapes, "
-             "scene %08x%s; formats and AFBC not tracked (made before the arm)",
+             "scene %08x%s; timed %u of %u primary command buffers begun (%u without a stamp pool: the bound, %u new pools this arm, "
+             "%u alive); formats and AFBC not tracked (made before the arm)",
              g->arm_no, g->t->id, g->pid, g->comm, span, g->total_ns / 1e6 / span, g->cbs_read, g->cbs_dropped,
-             g->cbs_cut ? ", some cut short" : "", npass, scene, same >= 0 ? " (the same scene as an earlier arm: shapes not repeated)" : "");
-    for (uint32_t i = 0; same < 0 && i < g->nkeys && i < AUTO_TOP; i++) {
+             g->cbs_cut ? ", some cut short" : "", npass, scene, same >= 0 ? " (the same scene as an earlier arm: shapes not repeated)" : "",
+             timed, primaries, g->cbs_nopool, g->arm_pools, g->auto_pools);
+    uint32_t top = top_n ? top_n : AUTO_TOP;
+    for (uint32_t i = 0; same < 0 && i < g->nkeys && i < top; i++) {
         const gp_key *k = &g->keys[i];
         double share = 100.0 * k->ns / (g->total_ns ? g->total_ns : 1);
         if (k->k.kind == SEG_BETWEEN)
@@ -1701,6 +1976,7 @@ static void auto_summary(vkb_gprof *g, double now)
                      k->ns / 1e6 / span, share, k->k.w, k->k.h, k->k.ncolor, k->k.dfmt ? "+depth" : "", k->k.load, k->count,
                      k->ns / 1e3 / k->count, k->worst_ns / 1e3, k->draws, (unsigned long long)k->prims, k->icalls);
     }
+    if (same < 0) tail_rollup(g, g->nkeys < top ? g->nkeys : top, span);
     g->drain = 0;
 }
 
@@ -1730,6 +2006,7 @@ static void auto_arm(vkb_srv_table *t, int arm_no, const char *why)
     g->total_ns = 0;
     g->cbs_read = g->cbs_dropped = g->cbs_cut = g->most_stamps = 0;
     g->cbs_begun = g->cbs_ended = g->cbs_freed = g->cbs_secondary = 0;
+    g->cbs_nopool = g->arm_pools = 0;
     g->arm_no = arm_no;
     g->pid = t->proc ? t->proc->pid : 0;
     snprintf(g->comm, sizeof(g->comm), "%s", t->proc ? t->proc->comm : "?");
@@ -1797,7 +2074,10 @@ void vkb_gprof_auto_window(int pid, const char *comm, const char *verdict, int b
     int slow = verdict && fps > 0 && fps < auto_fps && (gpu || gpulat);
     apid[k].streak = slow ? apid[k].streak + 1 : 0;
     double now = now_s();
-    if (apid[k].streak >= AUTO_STREAK && apid[k].arms < AUTO_ARMS && now - apid[k].last_end >= auto_cool_s) {
+    if (sample_every > 0 && apid[k].last_end < -1e8) apid[k].last_end = now; /* sampled: the first arm one period in */
+    int due = sample_every > 0 ? now - apid[k].last_end >= sample_every - auto_s
+                               : apid[k].streak >= AUTO_STREAK && apid[k].arms < AUTO_ARMS && now - apid[k].last_end >= auto_cool_s;
+    if (due) {
         int busy_dev = 0, ndev = 0;
         for (int i = 0; i < AUTO_DEVS; i++)
             if (adev[i].t && adev[i].pid == pid) {
@@ -1809,13 +2089,16 @@ void vkb_gprof_auto_window(int pid, const char *comm, const char *verdict, int b
             char why[160], gb[12];
             if (busy >= 0) snprintf(gb, sizeof(gb), "%d", busy);
             else snprintf(gb, sizeof(gb), "?");
-            snprintf(why, sizeof(why), "verdict=%s gpu_busy=%s fps=%.1f for %d windows in a row", verdict, gb, fps, apid[k].streak);
+            if (sample_every > 0)
+                snprintf(why, sizeof(why), "sampled every %.0f s; verdict=%s gpu_busy=%s fps=%.1f", sample_every, verdict ? verdict : "?", gb, fps);
+            else
+                snprintf(why, sizeof(why), "verdict=%s gpu_busy=%s fps=%.1f for %d windows in a row", verdict, gb, fps, apid[k].streak);
             int no = ++apid[k].arms;
             for (int i = 0; i < AUTO_DEVS; i++)
                 if (adev[i].t && adev[i].pid == pid) auto_arm(adev[i].t, no, why);
             apid[k].last_end = now + auto_s;
             apid[k].streak = 0;
-            if (no == AUTO_ARMS) VKB_INFO("gpu prof auto: pid %d comm %s has used its %d arms", pid, comm ? comm : "?", AUTO_ARMS);
+            if (no == AUTO_ARMS && sample_every <= 0) VKB_INFO("gpu prof auto: pid %d comm %s has used its %d arms", pid, comm ? comm : "?", AUTO_ARMS);
         }
     }
     pthread_mutex_unlock(&amu);

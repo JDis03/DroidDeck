@@ -8,7 +8,7 @@
  *         over=0 repeats=3 gpu_busy=93 gpu_mhz=848 gpu_mhz_max=1100 present_ms=12.1 driver_ms=11.4
  *         queue_ms=0.1 ipc_ms=0.6 local_ms=0.0 app_wait_ms=1.0 top_cpu=62 game_cpu=245 compile_ms=0
  *         upload_ms=0 rpasses=610 b2i_copies=12 buf_creates=4 submits=600 hitches=none thermal=1 cap=100
- *         mem_avail_mb=2100 swap_used_mb=900
+ *         mem_avail_mb=2100 swap_used_mb=900 ... bc_mtex=0.0 desc_writes_s=41200 (vkUpdateDescriptorSets writes a second)
  *   perf-threads: pid=4242 comm=GTA5.exe s=10.0 cpu=245 top=GTA5.exe:92@p4:70/p7:30,dxvk-submit:41@p7,...
  *         others=steamwebhelper:12@p0,gamescope-wl:8@p4,Xwayland:3@p0,server:15@p4
  *
@@ -41,6 +41,13 @@
  *     which in the app is the app's process) the same way;
  *   - the verdict, the first of (thresholds below): COMPILE (compiles >= 15 % of the window, or half its
  *     hitches), UPLOAD (BC conversions + allocations, the same), MEMORY (MemAvailable < 500 MB), THERMAL
+ *     CAP ( 12-12: two windows in a row at a whole multiple k >= 2 of the display's refresh period - fps within
+ *     5 % of refresh/k, the median frame within 5 % of k periods, p90 <= 1.35 x the median - with GPU busy readable and
+ *     < 60 %: a frame limit or half-rate VSync in the game. GTA V Legacy's VSync Half on 120 Hz measured 30-31 fps, p50
+ *     32.1-32.6 ms, p90 38-43 ms, its main thread at 88-93 % in some windows (the limiter spins), so a busy thread does not
+ *     stop CAP; one uncapped 61 fps window matched once, hence two in a row), CPU before THERMAL (a game thread
+ *     >= 85 % of a core while GPU busy is readable and < 60 %: the thread is the limit, hot or not; thermal= and cap= stay
+ *     on the line), THERMAL
  *     (thermal status >= 3, or a cluster capped below 70 %), GPU (busy >= 85 %), GPU-or-latency (busy unreadable
  *     and the driver's fence wait >= 60 % of the window: the GPU's work or a serialised CPU+GPU round trip, not
  *     measured), CPU (a game thread >= 85 % of a core), PRESENT (our part of the present wait, queue + IPC,
@@ -56,6 +63,10 @@
  *   - "perf-collapse:" (P5), a window's fps under half the run's median window (after 3 windows, median >= 20 fps):
  *     state=start, then state=end once back over three quarters; vkbridge-perf-state.txt in the session folder says the
  *     same for the app (perf_state_write).
+ *   - the display's refresh (refresh_hz= on the line, ? unknown): VKBRIDGE_DISPLAY_HZ, else 'display-hz' ('hz=<n>', written by
+ *     the app at the session start) next to the socket, read once a window. While a process's windows say CAP the server keeps
+ *     'perf-cap' next to the socket ('pid=<n> comm=<name> fps_cap=<n> refresh_hz=<n> t=<CLOCK_MONOTONIC s>', tmp + rename) for
+ *     the app's overlay ("capped at N fps by the game"); the next other verdict of that process, or its end, removes it.
  * Nothing is read while no process presents. Needs the client's window messages (hitch attribution, on by default;
  * VKBRIDGE_HITCH_MS=0 turns those and so these off too).
  * Lines: PF_LINES of each kind per process, then every PF_THIN-th window. The report's Performance
@@ -66,6 +77,7 @@
 #define _GNU_SOURCE
 #include "vkb_server.h"
 #include "server_cpuprof.h"
+#include "server_mainfaults.h"
 
 #include <dirent.h>
 #include <fcntl.h>
@@ -105,11 +117,14 @@
 #define T_OURS_MS 2.0
 #define T_OURS_SHARE 0.15
 #define T_REPEAT_SHARE 0.10
+#define T_CAP_TOL 0.05      /* CAP: fps and the median frame within 5 % of refresh/k and k refresh periods */
+#define T_CAP_SPREAD 1.35   /* CAP: p90 at most 1.35 x the median */
+#define T_GPU_IDLE 60       /* CAP, and CPU before THERMAL: GPU busy readable and under this */
 
-enum { V_CPU, V_GPU, V_PRESENT, V_COMPILE, V_UPLOAD, V_THERMAL, V_MEMORY, V_GPULAT, V_NONE, V_COUNT };
+enum { V_CPU, V_GPU, V_PRESENT, V_COMPILE, V_UPLOAD, V_THERMAL, V_MEMORY, V_GPULAT, V_NONE, V_CAP, V_COUNT };
 /* GPU-or-latency: GPU busy unreadable and the driver's fence wait >= T_GPU_WAIT_SHARE of the window - the wait is the
  * GPU's work or a serialised CPU+GPU round trip, not told apart (the report adds "unmeasured") */
-static const char *const vname[V_COUNT] = {"CPU", "GPU", "PRESENT", "COMPILE", "UPLOAD", "THERMAL", "MEMORY", "GPU-or-latency", "NONE"};
+static const char *const vname[V_COUNT] = {"CPU", "GPU", "PRESENT", "COMPILE", "UPLOAD", "THERMAL", "MEMORY", "GPU-or-latency", "NONE", "CAP"};
 static const char *const cause_names[VKB_PERF_CAUSES] = {"compile", "bc", "alloc", "pcache", "wait", "other"};
 
 typedef struct pf_thread {
@@ -126,11 +141,12 @@ typedef struct pf_proc {
     uint64_t last_msg_ns;
     /* the window being filled */
     uint64_t t0, t1, susp_ns, frames, over, repeats, worst_ns, hitches[VKB_PERF_CAUSES];
+    int cap_prev_k; /* CAP: the last window's refresh multiple (0 none): two in a row make CAP */
     uint64_t bcg_prev, bct_prev; /* vkb_emu_bcn_totals at the last window: the line shows the difference (bc_gpu_ms, bc_mtex) */
     double app_ms, present_ms, prt_ms, compile_ms, upload_ms, driver_ms, queue_ms;
     uint32_t nsec, sec_p50[PF_SECS], sec_p90[PF_SECS], sec_n[PF_SECS];
     uint64_t pw_order, pw_srv, pw_n; /* the server's present-wait sums at the last message */
-    uint64_t wk_last[4], wk[4];      /* the process's work counts (vkb_srv_proc wk_*) at the last message, and this window's */
+    uint64_t wk_last[5], wk[5];      /* the process's work counts (vkb_srv_proc wk_*) at the last message, and this window's */
     int pw_init;
     double gpu_busy_sum, gpu_mhz_sum;
     int gpu_busy_n, gpu_mhz_n;
@@ -167,6 +183,9 @@ typedef struct pf_proc {
     /* the finished window for the self-arming GPU profile (server_gpuprof.c), handed over after lk */
     int ap_win, ap_v, ap_busy;
     double ap_fps;
+    uint64_t ap_frames, ap_rp;
+    double ap_secs;
+    mf_acc mf; /* VKBRIDGE_PERF_FAULTS: the main thread (tid = pid) this window, "main-faults:" line */
 } pf_proc;
 
 typedef struct pf_bg {
@@ -228,6 +247,15 @@ static uint64_t now_ns(void)
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
+/* VKBRIDGE_PERF_FAULTS=1 (default off): the "main-faults:" line. Looked up at every sample (a table lookup), so <cache dir>/env
+ * written before the game starts counts from the game's first vkCreateDevice (the file is re-read there), not only from the
+ * server's start. */
+static int faults_on(void)
+{
+    const char *v = vkb_srv_env_global("VKBRIDGE_PERF_FAULTS");
+    return v && !strcmp(v, "1");
 }
 
 int vkb_perf_on(void)
@@ -522,7 +550,7 @@ static int clocks_text(char *out, size_t cap, int force)
 }
 
 /* One task's stat: its name, utime + stime and the CPU it last ran on. */
-static int task_stat(const char *path, char *name, uint64_t *ticks, int *cpu)
+static int task_stat(const char *path, char *name, uint64_t *ticks, int *cpu, char *state)
 {
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return 0;
@@ -542,6 +570,7 @@ static int task_stat(const char *path, char *name, uint64_t *ticks, int *cpu)
     /* after ")": state(3) ... utime(14) stime(15) ... processor(39) */
     char *p = r + 2;
     unsigned long long ut = 0, st = 0;
+    if (state) *state = *p;
     int c = -1;
     for (int field = 3; *p && field <= 39; field++) {
         if (field == 14) ut = strtoull(p, NULL, 10);
@@ -598,6 +627,7 @@ static void win_reset(pf_proc *p)
     p->cap_min = 0;
     p->cpu_s = 0;
     p->xcost_ns = p->xsamples = 0;
+    mf_acc_reset(&p->mf);
     for (int i = 0; i < p->nth; i++) {
         cpuprof_acc_reset(&p->th[i].cp);
         p->th[i].win = 0;
@@ -629,11 +659,13 @@ static void start_thread(void)
 void vkb_perf_window(vkb_srv_proc *sp, const vkb_perf_win *w)
 {
     if (!sp || !w || !vkb_perf_on()) return;
+    vkb_ssbo_shown(sp->pid, w->frames);
     pthread_once(&once, start_thread);
     uint64_t po = __atomic_load_n(&sp->pw_order_ns, __ATOMIC_RELAXED), ps = __atomic_load_n(&sp->pw_srv_ns, __ATOMIC_RELAXED),
              pn = __atomic_load_n(&sp->pw_n, __ATOMIC_RELAXED);
-    uint64_t wk[4] = {__atomic_load_n(&sp->wk_rpass, __ATOMIC_RELAXED), __atomic_load_n(&sp->wk_b2i, __ATOMIC_RELAXED),
-                      __atomic_load_n(&sp->wk_bufs, __ATOMIC_RELAXED), __atomic_load_n(&sp->wk_submits, __ATOMIC_RELAXED)};
+    uint64_t wk[5] = {__atomic_load_n(&sp->wk_rpass, __ATOMIC_RELAXED), __atomic_load_n(&sp->wk_b2i, __ATOMIC_RELAXED),
+                      __atomic_load_n(&sp->wk_bufs, __ATOMIC_RELAXED), __atomic_load_n(&sp->wk_submits, __ATOMIC_RELAXED),
+                      __atomic_load_n(&sp->wk_dwrites, __ATOMIC_RELAXED)};
     pthread_mutex_lock(&lk);
     pf_proc *p = find(sp->pid, 1);
     if (p) {
@@ -659,7 +691,7 @@ void vkb_perf_window(vkb_srv_proc *sp, const vkb_perf_win *w)
         }
         p->pw_order = po, p->pw_srv = ps, p->pw_n = pn, p->pw_init = 1;
         /* the work since the last message (the first message counts from the process's start: its loading) */
-        for (int i = 0; i < 4; i++) p->wk[i] += wk[i] - p->wk_last[i], p->wk_last[i] = wk[i];
+        for (int i = 0; i < 5; i++) p->wk[i] += wk[i] - p->wk_last[i], p->wk_last[i] = wk[i];
     }
     pthread_mutex_unlock(&lk);
 }
@@ -669,6 +701,7 @@ void vkb_perf_window(vkb_srv_proc *sp, const vkb_perf_win *w)
 /* The tasks of pid into p's table (deltas since the last sample). Reads outside the lock into `got`. */
 typedef struct task_read {
     int tid, cpu;
+    char st; /* the state letter at the read */
     uint64_t ticks;
     char name[16];
 } task_read;
@@ -685,7 +718,7 @@ static int read_tasks(int pid, task_read *out, int max)
         if (e->d_name[0] < '0' || e->d_name[0] > '9') continue;
         char p[128];
         snprintf(p, sizeof(p), "/proc/%d/task/%.20s/stat", pid, e->d_name);
-        if (task_stat(p, out[n].name, &out[n].ticks, &out[n].cpu)) out[n].tid = atoi(e->d_name), n++;
+        if (task_stat(p, out[n].name, &out[n].ticks, &out[n].cpu, &out[n].st)) out[n].tid = atoi(e->d_name), n++;
     }
     closedir(dir);
     return n;
@@ -1128,13 +1161,69 @@ static double medianf(const float *v, uint32_t n)
     return n % 2 ? t[n / 2] : (t[n / 2 - 1] + t[n / 2]) / 2;
 }
 
+/* The display's refresh in Hz, 0 unknown: VKBRIDGE_DISPLAY_HZ (a tester's line, read once), else 'display-hz' next to the socket. */
+static int display_hz(void)
+{
+    static int env_hz = -1;
+    if (env_hz < 0) {
+        const char *v = vkb_srv_env_global("VKBRIDGE_DISPLAY_HZ");
+        env_hz = v ? atoi(v) : 0;
+        if (env_hz < 20 || env_hz > 480) env_hz = 0;
+    }
+    if (env_hz) return env_hz;
+    const char *dir = vkb_mem_live_dir_get();
+    if (!dir || !dir[0]) return 0;
+    char path[320];
+    snprintf(path, sizeof(path), "%s/display-hz", dir);
+    int ok = 0;
+    long hz = read_first_num(path, &ok);
+    return ok && hz >= 20 && hz <= 480 ? (int)hz : 0;
+}
+
+/* CAP's frame pattern: k (>= 2) when fps and the median frame are within T_CAP_TOL of refresh/k and k refresh periods and
+ * p90 <= T_CAP_SPREAD x the median, else 0 */
+static int cap_multiple(double fps, double p50, double p90, int hz)
+{
+    if (hz <= 0 || p50 <= 0 || fps <= 0) return 0;
+    double period = 1000.0 / hz;
+    int k = (int)(p50 / period + 0.5);
+    if (k < 2 || p90 > T_CAP_SPREAD * p50) return 0;
+    double d = p50 - k * period, f = fps - (double)hz / k;
+    return (d < 0 ? -d : d) <= T_CAP_TOL * k * period && (f < 0 ? -f : f) <= T_CAP_TOL * hz / k ? k : 0;
+}
+
+/* 'perf-cap' next to the socket while a process's windows say CAP (under lk) */
+static int capfile_pid;
+static void capfile_set(const pf_proc *p, int fps_cap, int hz)
+{
+    const char *dir = vkb_mem_live_dir_get();
+    if (!dir || !dir[0]) return;
+    char path[320], tmp[330], text[200];
+    snprintf(path, sizeof(path), "%s/perf-cap", dir);
+    if (fps_cap <= 0) {
+        if (capfile_pid == p->pid) unlink(path), capfile_pid = 0;
+        return;
+    }
+    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    int n = snprintf(text, sizeof(text), "pid=%d comm=%s fps_cap=%d refresh_hz=%d t=%lld\n", p->pid, p->comm, fps_cap, hz, (long long)ts.tv_sec);
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    int ok = fd >= 0 && n > 0 && write(fd, text, (size_t)n) == n;
+    if (fd >= 0) close(fd);
+    if (ok && rename(tmp, path) == 0) capfile_pid = p->pid;
+    else unlink(tmp);
+}
+
 /* The window's lines (under lk), then it starts again. */
-static int finish(pf_proc *p, char *l1, size_t c1, char *l2, size_t c2, char *l3, size_t c3)
+static int finish(pf_proc *p, char *l1, size_t c1, char *l2, size_t c2, char *l3, size_t c3, char *l4, size_t c4)
 {
     l3[0] = 0;
+    l4[0] = 0;
     double secs = (double)(p->t1 - p->t0 - (p->susp_ns < p->t1 - p->t0 ? p->susp_ns : 0)) / 1e9;
     int out = 0;
     p->ap_win = 1, p->ap_v = -1, p->ap_busy = -1, p->ap_fps = 0;
+    p->ap_frames = p->frames, p->ap_rp = p->wk[0], p->ap_secs = secs; /* the recipe's phase-2 stop */
     if (p->frames && secs > 0) {
         double n = (double)p->frames, fps = n / secs;
         double p50 = wq(p->sec_p50, p->sec_n, p->nsec, 0.5), p90 = wq(p->sec_p90, p->sec_n, p->nsec, 0.9);
@@ -1151,10 +1240,14 @@ static int finish(pf_proc *p, char *l1, size_t c1, char *l2, size_t c2, char *l3
         for (int i = 0; i < VKB_PERF_CAUSES; i++) hit += p->hitches[i];
         double wall_ms = secs * 1000;
         long avail_mb = p->avail_min_kb >= 0 ? p->avail_min_kb / 1024 : -1, swap_mb = p->swap_used_kb >= 0 ? p->swap_used_kb / 1024 : -1;
-        int v;
+        int v, hz = display_hz(), gpu_idle = busy >= 0 && busy < T_GPU_IDLE;
+        int capk = gpu_idle ? cap_multiple(fps, p50, p90, hz) : 0, cap_run = capk && capk == p->cap_prev_k;
+        p->cap_prev_k = capk;
         if (p->compile_ms >= T_WORK_SHARE * wall_ms || (hit >= 2 && compile_h * 2 >= hit)) v = V_COMPILE;
         else if (p->upload_ms >= T_WORK_SHARE * wall_ms || (hit >= 2 && upload_h * 2 >= hit)) v = V_UPLOAD;
         else if (avail_mb >= 0 && avail_mb < T_MEM_MB) v = V_MEMORY;
+        else if (cap_run) v = V_CAP;
+        else if (gpu_idle && top_cpu >= T_CPU_THREAD) v = V_CPU;
         else if (p->thermal_max >= T_THERMAL || (p->cap_min && p->cap_min < T_CAP_PCT)) v = V_THERMAL;
         else if (busy >= T_GPU_BUSY) v = V_GPU;
         else if (busy < 0 && p->driver_ms >= T_GPU_WAIT_SHARE * wall_ms) v = V_GPULAT;
@@ -1167,7 +1260,10 @@ static int finish(pf_proc *p, char *l1, size_t c1, char *l2, size_t c2, char *l3
         for (int i = 0; i < VKB_PERF_CAUSES; i++)
             if (p->hitches[i]) o += (size_t)snprintf(hc + o, sizeof(hc) - o, "%s%s:%llu", o ? "," : "", cause_names[i], (unsigned long long)p->hitches[i]);
         if (!o) snprintf(hc, sizeof(hc), "none");
-        char gb[16], gm[16], th[16], cp[16];
+        capfile_set(p, v == V_CAP ? (int)(hz / capk) : 0, hz);
+        char gb[16], gm[16], th[16], cp[16], rh[16];
+        if (hz > 0) snprintf(rh, sizeof(rh), "%d", hz);
+        else snprintf(rh, sizeof(rh), "?");
         if (busy >= 0) snprintf(gb, sizeof(gb), "%d", busy);
         else snprintf(gb, sizeof(gb), "?");
         if (mhz > 0) snprintf(gm, sizeof(gm), "%.0f", mhz);
@@ -1191,19 +1287,22 @@ static int finish(pf_proc *p, char *l1, size_t c1, char *l2, size_t c2, char *l3
                      "perf: pid=%d comm=%s s=%.1f verdict=%s n=%llu fps=%.1f ft_p50=%.1f ft_p90=%.1f worst_ms=%.0f over=%llu repeats=%llu "
                      "gpu_busy=%s gpu_mhz=%s gpu_mhz_max=%.0f present_ms=%.2f driver_ms=%.2f queue_ms=%.2f ipc_ms=%.2f local_ms=%.2f "
                      "app_wait_ms=%.2f top_cpu=%u game_cpu=%u compile_ms=%.0f upload_ms=%.0f rpasses=%llu b2i_copies=%llu buf_creates=%llu "
-                     "submits=%llu hitches=%s thermal=%s cap=%s mem_avail_mb=%ld "
-                     "swap_used_mb=%ld game_rss_mb=%ld game_swap_mb=%ld bc_gpu_ms=%.0f bc_mtex=%.1f",
+                     "submits=%llu hitches=%s thermal=%s cap=%s refresh_hz=%s mem_avail_mb=%ld "
+                     "swap_used_mb=%ld game_rss_mb=%ld game_swap_mb=%ld bc_gpu_ms=%.0f bc_mtex=%.1f desc_writes_s=%.0f",
                      p->pid, p->comm, secs, vname[v], (unsigned long long)p->frames, fps, p50, p90, p->worst_ns / 1e6,
                      (unsigned long long)p->over, (unsigned long long)p->repeats, gb, gm, gpu_mhz_max_seen, present, driver, queue, ipc, local,
                      p->app_ms / n, top_cpu, game_cpu, p->compile_ms, p->upload_ms, (unsigned long long)p->wk[0],
-                     (unsigned long long)p->wk[1], (unsigned long long)p->wk[2], (unsigned long long)p->wk[3], hc, th, cp, avail_mb, swap_mb,
-                     grss >= 0 ? grss / 1024 : -1, gswap >= 0 ? gswap / 1024 : -1, bc_gpu_ms, bc_mtex);
+                     (unsigned long long)p->wk[1], (unsigned long long)p->wk[2], (unsigned long long)p->wk[3], hc, th, cp, rh, avail_mb, swap_mb,
+                     grss >= 0 ? grss / 1024 : -1, gswap >= 0 ? gswap / 1024 : -1, bc_gpu_ms, bc_mtex,
+                     secs > 0 ? (double)p->wk[4] / secs : 0.0);
             char others[600], sv[400];
             bg_text(0, others, sizeof(others));
             srv_text(0, sv, sizeof(sv));
             snprintf(l2, c2, "perf-threads: pid=%d comm=%s s=%.1f cpu=%u top=%s others=%s server=%s", p->pid, p->comm, p->cpu_s, game_cpu, top,
                      others, sv);
             cpu_threads_text(p, p->cpu_s, l3, c3);
+            if (faults_on() && p->mf.samples)
+                mf_acc_text(&p->mf, p->pid, p->comm, p->cpu_s, sysconf(_SC_CLK_TCK), l4, c4);
             out = 1;
         }
         /* the run's sums */
@@ -1348,6 +1447,18 @@ static void *perf_main(void *arg)
         for (int k = 0; k < np; k++) {
             int n = read_tasks(pids[k], tr, PF_THREADS);
             uint64_t now = now_ns();
+            mf_stat mfs;
+            int mf_ok = 0;
+            if (faults_on()) { /* the main thread's full stat line (faults, user/system ticks), outside the lock */
+                char path[64], b[1024];
+                snprintf(path, sizeof(path), "/proc/%d/task/%d/stat", pids[k], pids[k]);
+                int fd = open(path, O_RDONLY | O_CLOEXEC);
+                if (fd >= 0) {
+                    ssize_t rn = read(fd, b, sizeof(b) - 1);
+                    close(fd);
+                    if (rn > 0) b[rn] = 0, mf_ok = mf_parse_stat(b, &mfs);
+                }
+            }
             pthread_mutex_lock(&lk);
             pf_proc *p = find(pids[k], 0);
             if (p && n >= 0) {
@@ -1360,6 +1471,14 @@ static void *perf_main(void *arg)
                     merge_tasks(p, tr, n, dt);
                 }
                 p->sample_ns = now;
+                if (mf_ok) {
+                    /* while the main thread is in R: the other game threads in R on its CPU (it may be waiting for one of them) */
+                    const char *co[MF_CO];
+                    int nco = 0;
+                    for (int t = 0; mfs.st == 'R' && t < n && nco < MF_CO; t++)
+                        if (tr[t].tid != pids[k] && tr[t].st == 'R' && tr[t].cpu == mfs.cpu) co[nco++] = tr[t].name;
+                    mf_acc_sample(&p->mf, &mfs, co, nco);
+                }
             }
             pthread_mutex_unlock(&lk);
             cpu_extras(pids[k]);
@@ -1377,28 +1496,34 @@ static void *perf_main(void *arg)
             last_bg = t;
         }
         if (!due) continue;
-        char l1[1400], l2[1600], l3[1800], ev[256];
+        char l1[1400], l2[1600], l3[1800], l4[600], ev[256];
         for (int i = 0; i < PF_PROCS; i++) {
             int w = 0, ap = 0, ap_pid = 0, ap_v = -1, ap_busy = -1;
-            double ap_fps = 0;
+            double ap_fps = 0, ap_secs = 0;
+            uint64_t ap_frames = 0, ap_rp = 0;
             char ap_comm[32];
             ev[0] = 0;
             pthread_mutex_lock(&lk);
             pf_proc *p = &procs[i];
             if (p->used && !p->gone && p->t0 && p->t1 - p->t0 >= (uint64_t)(window_s * 1e9)) {
-                w = finish(p, l1, sizeof(l1), l2, sizeof(l2), l3, sizeof(l3));
+                w = finish(p, l1, sizeof(l1), l2, sizeof(l2), l3, sizeof(l3), l4, sizeof(l4));
                 snprintf(ev, sizeof(ev), "%s", p->ev);
                 p->ev[0] = 0;
                 ap = p->ap_win, ap_pid = p->pid, ap_v = p->ap_v, ap_busy = p->ap_busy, ap_fps = p->ap_fps;
+                ap_frames = p->ap_frames, ap_rp = p->ap_rp, ap_secs = p->ap_secs;
                 snprintf(ap_comm, sizeof(ap_comm), "%s", p->comm);
                 p->ap_win = 0;
             }
             pthread_mutex_unlock(&lk);
+            if (ap) vkb_recipe_perf_window(ap_pid, ap_frames, ap_rp, ap_secs); /* phase 2 stops when the game plays */
             if (ap) vkb_gprof_auto_window(ap_pid, ap_comm, ap_v >= 0 ? vname[ap_v] : NULL, ap_busy, ap_fps);
+            if (ap) vkb_ssbo_window(ap_pid, ap_v >= 0 ? vname[ap_v] : NULL, ap_busy); /* the Performance Plus offer's GPU-bound windows */
+            if (ap && ap_fps > 0) vkb_wlsauto_frames(ap_pid), vkb_ssbo_frames(ap_pid); /* a guarded / learned start showed frames */
             if (w) {
                 VKB_INFO("%s", l1);
                 VKB_INFO("%s", l2);
                 if (l3[0]) VKB_INFO("%s", l3);
+        if (l4[0]) VKB_INFO("%s", l4);
             }
             if (ev[0]) VKB_INFO("%s", ev);
         }
@@ -1425,16 +1550,17 @@ static void *perf_main(void *arg)
 void vkb_perf_proc_gone(vkb_srv_proc *sp)
 {
     if (!sp || state != 1) return;
-    char l1[1400], l2[1600], l3[1800], ev[256] = "";
+    char l1[1400], l2[1600], l3[1800], l4[600], ev[256] = "";
     int w = 0;
     pthread_mutex_lock(&lk);
     pf_proc *p = find(sp->pid, 0);
     if (p) {
         /* the last part of a window, when it is at least a fifth of one */
-        if (p->t0 && p->t1 - p->t0 >= (uint64_t)(window_s * 0.2e9)) w = finish(p, l1, sizeof(l1), l2, sizeof(l2), l3, sizeof(l3));
+        if (p->t0 && p->t1 - p->t0 >= (uint64_t)(window_s * 0.2e9)) w = finish(p, l1, sizeof(l1), l2, sizeof(l2), l3, sizeof(l3), l4, sizeof(l4));
         snprintf(ev, sizeof(ev), "%s", p->ev);
         p->ev[0] = 0;
         p->gone = 1;
+        capfile_set(p, 0, 0);
         xs_close_all(p);
     }
     pthread_mutex_unlock(&lk);
@@ -1442,6 +1568,7 @@ void vkb_perf_proc_gone(vkb_srv_proc *sp)
         VKB_INFO("%s", l1);
         VKB_INFO("%s", l2);
         if (l3[0]) VKB_INFO("%s", l3);
+        if (l4[0]) VKB_INFO("%s", l4);
     }
     if (ev[0]) VKB_INFO("%s", ev);
 }

@@ -46,7 +46,7 @@
  * Lines: 'limit pacing: engaged ...' and 'let go ...' once each time; every 10 s while frames were held:
  * 'limit pacing: fired N frames held, mean hold X ms, target T ms (L fps), app interval before Y ms, ...'; at the
  * swapchain's end, when the limit was on at any point: a summary with 'fired N' (0 when the app never ran ahead). All at
- * any log level (vkb_log_info_always), so a player's game log has them. VKBRIDGE_LIMIT_PACE=0: off (said once).
+ * any log level (vkb_log_info_always), so a player's game log has them. Off by default (said once); VKBRIDGE_LIMIT_PACE=1: on.
  * Cost while (a) is off: one atomic load per present (+ a pread a second with the file). While on: a clock read, a
  * wp_presentation feedback object per frame, a sort of <= 256 numbers a second.
  */
@@ -110,8 +110,12 @@ static int wanted(void)
     int w = __atomic_load_n(&lp_wanted, __ATOMIC_RELAXED);
     if (w >= 0) return w;
     const char *e = getenv("VKBRIDGE_LIMIT_PACE");
-    w = !(e && !strcmp(e, "0"));
-    if (!w) vkb_log_info_always("limit pacing: off (VKBRIDGE_LIMIT_PACE=0)");
+    /* Off unless asked for (12-03): on a real gamescope a Steam-limited app is already held in its acquire, so holding its
+     * presents only moved the wait after rendering (Portal, G925, limit 30, A B B A: no work saved, frames on screen equal
+     * or less even). VKBRIDGE_LIMIT_PACE=1 turns it on. */
+    w = e && !strcmp(e, "1");
+    if (!w && e) vkb_log_info_always("limit pacing: off (VKBRIDGE_LIMIT_PACE=%s)", e);
+    else if (!w) vkb_log_info_always("limit pacing: off (default; VKBRIDGE_LIMIT_PACE=1 turns it on)");
     __atomic_store_n(&lp_wanted, w, __ATOMIC_RELAXED);
     return w;
 }

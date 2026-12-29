@@ -10,7 +10,12 @@
  * game already holds most of RAM, and a player reported the whole phone going down during such a
  * screen (Xiaomi 17T Pro, an Unreal game, 2026-10-28). The gate lets VKBRIDGE_COMPILE_THREADS
  * compiles in at a time (default: half the cores, at least 2, at most 4); while MemAvailable is
- * under an eighth of RAM (the server's low-memory line, server_memory.c) only one. The others wait
+ * under an eighth of RAM (the server's low-memory line, server_memory.c) two, and only one under a
+ * hard line (VKBRIDGE_COMPILE_LOW_MB, 900 MB) or with swap nearly used up (SwapFree under 5 %, as
+ * server_memory.c's budget rule). Lead 5235: a 12 GB phone (X826B) sat at 1.3-1.7 GB free with 3-4 GB
+ * of swap free through a whole LoP shader screen, under its eighth (1402 MB) and never over its sixth:
+ * one slot for 13.3 min (4.5 on the Ultra), while its memory did not move with the slot count (server
+ * anon 230-370 MB at four, 380-470 at one). The others wait
  * before reaching the driver, holding nothing, and the compile watchdog (server_guard.c) times only
  * the compile itself. A create that only asks the driver's cache
  * (VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT) is not held back.
@@ -44,7 +49,8 @@ static pthread_cond_t gate_cond = PTHREAD_COND_INITIALIZER;
 static pthread_cond_t gate_bg_cond = PTHREAD_COND_INITIALIZER; /* background waiters (vkb_compile_gate_enter_bg) */
 static int gate_limit = -1; /* -1: not read yet; 0: off */
 static int gate_inside, gate_peak;
-static int gate_tight;      /* low memory: one at a time */
+static int gate_tight;      /* low memory: 2 = narrowed to two, 1 = one at a time, 0 = the full limit */
+static uint64_t gate_low_mb = 900; /* VKBRIDGE_COMPILE_LOW_MB: under it (or swap nearly used up), one at a time */
 static double gate_sampled; /* last MemAvailable sample (monotonic s) */
 static uint64_t gate_waits, gate_tight_waits;
 static double gate_wait_s, gate_wait_max_s;
@@ -84,27 +90,49 @@ static void gate_env(void)
         if (end != e && v >= 0) n = v > GATE_MAX ? GATE_MAX : (int)v;
     }
     gate_limit = n;
-    if (n) VKB_INFO("compile gate: at most %d pipeline compiles in the driver at once (1 while memory is low; VKBRIDGE_COMPILE_THREADS)", n);
+    const char *lm = vkb_srv_env("VKBRIDGE_COMPILE_LOW_MB");
+    if (lm && *lm) gate_low_mb = strtoull(lm, NULL, 10);
+    if (n) VKB_INFO("compile gate: at most %d pipeline compiles in the driver at once (2 while memory is under an eighth of RAM, 1 under "
+                    "%llu MB or with swap nearly used up; VKBRIDGE_COMPILE_THREADS, VKBRIDGE_COMPILE_LOW_MB)", n, (unsigned long long)gate_low_mb);
 }
 
-/* Under the lock: is memory low now? MemAvailable is read at most every MEM_SAMPLE_S. */
-static int tight_now(double t)
+/* Under the lock: how many compiles memory allows now (gate_limit, 2 or 1). MemAvailable is read at most every MEM_SAMPLE_S.
+ * Levels: 0 = the full limit; 2 = under an eighth of RAM (leave over a sixth); 1 = under min(gate_low_mb, an eighth), or under an eighth
+ * with SwapFree under 5 % of SwapTotal (leave: over min(that + 256 MB, a sixth) and swap over 10 %). Never fewer slots than the old rule
+ * (one under an eighth until a sixth) on any phone. */
+static int cap_now(double t)
 {
-    if (t - gate_sampled < MEM_SAMPLE_S) return gate_tight;
-    gate_sampled = t;
-    uint64_t avail = vkb_memavail_kb(), total = vkb_memtotal_mb() << 10;
-    int tight = gate_tight;
-    if (avail && total) {
-        if (!tight && avail < total / 8) tight = 1;
-        else if (tight && avail > total / 6) tight = 0;
-    } else {
-        tight = vkb_mem_low();
+    if (t - gate_sampled >= MEM_SAMPLE_S) {
+        gate_sampled = t;
+        uint64_t avail = vkb_memavail_kb(), total = vkb_memtotal_mb() << 10;
+        int level = gate_tight;
+        if (avail && total) {
+            uint64_t amb = avail >> 10, st = vkb_swaptotal_mb(), sf = st ? vkb_swapfree_mb() : 0;
+            /* never under today's rule anywhere: the hard line at most an eighth (6 GB phones: ~700 MB, as before), left at most
+             * at a sixth */
+            uint64_t low = gate_low_mb < (total >> 10) / 8 ? gate_low_mb : (total >> 10) / 8;
+            uint64_t back = low + 256 < (total >> 10) / 6 ? low + 256 : (total >> 10) / 6;
+            int under8 = avail < total / 8;
+            int swap_short = st && under8 && sf < st / 20;
+            int swap_back = !st || sf > st / 10;
+            if (amb < low || swap_short) level = 1;
+            else if (level == 1 && (amb <= back || (under8 && !swap_back))) level = 1;
+            else if (under8) level = 2;
+            else if (level && avail <= total / 6) level = 2;
+            else level = 0;
+        } else {
+            level = vkb_mem_low() ? 1 : 0;
+        }
+        if (level && !gate_tight)
+            VKB_ONCE(VKB_LOG_WARN, "compile gate: memory is low (%llu MB free of %llu MB): %d pipeline compile(s) at a time until it recovers "
+                     "(logged once)", (unsigned long long)(avail >> 10), (unsigned long long)(total >> 10), level);
+        if (level == 1 && gate_tight != 1)
+            VKB_ONCE(VKB_LOG_WARN, "compile gate: memory is very low (%llu MB free, under %llu MB or swap nearly used up): one pipeline compile "
+                     "at a time (logged once)", (unsigned long long)(avail >> 10), (unsigned long long)gate_low_mb);
+        gate_tight = level;
     }
-    if (tight && !gate_tight)
-        VKB_ONCE(VKB_LOG_WARN, "compile gate: memory is low (%llu MB free of %llu MB): one pipeline compile at a time until it recovers (logged once)",
-                 (unsigned long long)(avail >> 10), (unsigned long long)(total >> 10));
-    gate_tight = tight;
-    return tight;
+    if (!gate_tight) return gate_limit;
+    return gate_tight < gate_limit ? gate_tight : gate_limit;
 }
 
 int vkb_compile_gate_enter(VkPipelineCreateFlags flags)
@@ -120,7 +148,7 @@ int vkb_compile_gate_enter(VkPipelineCreateFlags flags)
     double t0 = now_s(), t = t0;
     int waited = 0;
     for (;;) {
-        int limit = tight_now(t) ? 1 : gate_limit;
+        int limit = cap_now(t);
         if (gate_inside < limit) break;
         if (!waited) {
             waited = 1;
@@ -152,6 +180,10 @@ int vkb_compile_gate_enter(VkPipelineCreateFlags flags)
         if (w > gate_wait_max_s) gate_wait_max_s = w;
     }
     pthread_mutex_unlock(&gate_lock);
+    if (__builtin_expect(vkb_pcache_lazy_making, 0)) { /* host tests ( LAZYGATE): a lazy make that took a slot imitates a compile in it */
+        const char *h = getenv("VKBRIDGE_TEST_GATE_HOLD_MS");
+        if (h && *h) usleep((useconds_t)atoi(h) * 1000);
+    }
     return 1;
 }
 
@@ -169,7 +201,7 @@ int vkb_compile_gate_try_bg(void)
     }
     int need = gate_limit >= 2 ? 2 : 1;
     double t = now_s();
-    if (tight_now(t) || gate_limit - gate_inside < need || gate_fg_waiting || (gate_limit == 1 && t - gate_fg_left < BG_GRACE_S)) {
+    if (cap_now(t) < gate_limit || gate_limit - gate_inside < need || gate_fg_waiting || (gate_limit == 1 && t - gate_fg_left < BG_GRACE_S)) {
         pthread_mutex_unlock(&gate_lock);
         return -1;
     }
@@ -200,7 +232,7 @@ int vkb_compile_gate_enter_bg(VkPipelineCreateFlags flags)
     double t0 = now_s(), t = t0;
     int waited = 0;
     for (;;) {
-        int limit = tight_now(t) ? 1 : gate_limit;
+        int limit = cap_now(t);
         int need = limit >= 2 ? 2 : 1;
         double grace = limit == 1 ? BG_GRACE_S - (t - gate_fg_left) : 0;
         if (!gate_fg_waiting && limit - gate_inside >= need && grace <= 0) break;
@@ -278,6 +310,17 @@ int vkb_compile_gate_drop(void)
     gate_give_back();
     return 1;
 }
+
+/* LAZYGATE (): a LAZYPIPE first-bind make of a key the pipeline cache holds (server_lazypipe.c make) is a find, not a
+ * compile: it passes the gate (on: 1 before the make, 0 after), as a nested create does, instead of queueing behind real compiles
+ * (Lies of P, X826B at low memory, gate at one slot: 8 such finds waited 100-700 ms behind 13 new compiles, p85 L1 08:01:00). */
+static uint64_t gate_passed;
+void vkb_compile_gate_pass(int on)
+{
+    if (on) tls_depth++, __atomic_add_fetch(&gate_passed, 1, __ATOMIC_RELAXED);
+    else tls_depth--;
+}
+uint64_t vkb_compile_gate_passed(void) { return __atomic_load_n(&gate_passed, __ATOMIC_RELAXED); }
 
 int vkb_compile_gate_inside(void)
 {

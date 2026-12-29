@@ -19,9 +19,16 @@
  * driver is re-entered after a fault:
  *   - a device's first two contained crashes fail just that call: games survive a missing
  *     pipeline, while a dead device (or process) ends them;
- *   - the third poisons the device: pipeline creation on it returns VK_ERROR_DEVICE_LOST without
- *     reaching the driver (a shader corpus that keeps crashing it would otherwise loop); everything
- *     else still works so the app can tear down. Shader module creation is never refused for it
+ *   - the device's first counted crash makes it compile one pipeline at a time from then on (as
+ *     VKBRIDGE_COMPILE_SERIAL=1), and a crash of a compile that was in flight with the last counted
+ *     one (outside that turn-taking, within BURST_S) is the same moment of the driver: not counted
+ *     again; the crashing pipeline fails and its stages are condemned (bad-stages), every other
+ *     pipeline is still made (the no-poison fix: 99 sessions of 49 player uploads had a device poisoned at its
+ *     third crash, every later pipeline then refused, and Forza Horizon 4 died in 40 of 40);
+ *   - no crash count poisons the device any more (was the POISON_AT-th, 16th: Elden Ring on a
+ *     G720 tablet at 1-in-50 test faults was poisoned 5 s into its load and presented a black screen): crash_list
+ *     gives a crashed pipeline its stand-in at once, so a shader corpus cannot loop on the driver; the
+ *     process limit (PROCESS_MAX) ends the one program that keeps crashing (cap_reached), with a notice. Shader module creation is never refused for it
  *     (t114): the risk is the compile, not the module, and Forza Horizon 4 on a Mali-G925 r49p1 (a
  *     player log) died 10 s after ten of its vkCreateShaderModule got DEVICE_LOST;
  *   - a crash of a program's own pipeline compile (one pipeline per call, not a fallback's, not a
@@ -91,13 +98,17 @@
  * reads these lines as it reads its own.
  */
 #define _GNU_SOURCE
+#include "spirv_inline.h"
 #include "vkb_server.h"
 #include "server_emu.h"
 #include "spirv_gsfold.h"
+#include "spirv_gspass.h"
 #include "spirv_caps.h"
 #include "spirv_icbdyn.h"
 #include "spirv_edit.h"
 #include "spirv_tesslevel.h"
+#include "spirv_loopopaque.h"
+#include "spirv_robustssbo.h"
 #include "vkb_wire.h"
 #include "server_cores.h"
 
@@ -121,7 +132,12 @@
 #include <time.h>
 #include <unistd.h>
 
-#define POISON_AT 3
+/* the no-poison fix: 16 counted crashes (was 3: 99 sessions of 49 player uploads lost a device that way, every later pipeline refused, and
+ * Forza Horizon 4 died in 40 of 40; the most counted on one device in any upload was 9) */
+#define POISON_AT 16
+/* a crash of a compile in flight with the last counted one (not under the device's turn-taking) within this many seconds of it:
+ * the same event, not counted again (25 of 39 Forza devices: three crashes 13-360 ms apart, several compiles in flight) */
+#define BURST_S 0.5
 /* 8 was hit by one game: ULTRAKILL (Unity, Vulkan) had 7 contained in a second over its devices
  * and the 8th took the session down; the server lives in the app, so dying is the worst outcome. */
 #define PROCESS_MAX 64
@@ -143,11 +159,20 @@ typedef struct vkb_guard {
     int retried;        /* retries after a contained crash asked on this device (crash_retry_*) */
     volatile int solo;  /* such a retry runs: the device's other pipeline compiles wait before the driver (solo_gate) */
     int tss; /* VKBRIDGE_TESS_STANDIN (default on, =0 off; read at the device's creation): tess_standin from the first contained tess crash */
+    volatile int serial; /* VKBRIDGE_COMPILE_SERIAL=1 (a per-game key, read at the device's creation), or the device's first counted
+                          * contained crash (serial_auto): one pipeline compile at a time on it */
+    int serial_auto;     /* set by strike_add: the first counted crash turned it on */
+    uint64_t strike_us;  /* mono time (us) of the last counted crash (BURST_S) */
+    pthread_mutex_t serial_mu; /* held around each top-level pipeline create of the device while serial (serial_enter) */
+    uint64_t serial_waits; /* creates that found another of the device's in the driver and waited */
+    double serial_wait_s;
     int vss; /* VKBRIDGE_VS_STANDIN=1 (a per-game key, read at the device's creation): the vertex stand-in's crash path; 0 (the default): 0a9c1f16's */
     volatile int dying; /* its vkDestroyDevice began (vkb_guard_device_settle): compiles of it fail at once, late ones are let go */
     double limit; /* this device's interrupt (s; < 0: none), chosen at its creation: its game's preset counts */
     int feedback;  /* pipeline creation feedback asked of the driver (cache_feedback) */
+    int pvr;       /* Imagination's PowerVR driver (driverID, else vendor 0x1010; VKBRIDGE_TEST_PVR=1 imitates it on the host) */
     uint64_t built, hits; /* pipelines the driver built with feedback; of those, found in the pipeline cache */
+    uint64_t hit_ns, miss_ns, hit_max_ns, miss_max_ns; /* the feedback's duration of each (driver time), summed + longest */
     /* memory calls (a player log): the driver's, and the faults contained in them */
     PFN_vkAllocateMemory alloc;
     PFN_vkBindImageMemory bind_img;
@@ -189,6 +214,13 @@ typedef struct vkb_guard {
     VkShaderModule sp_module;
     VkPipeline sp_pipe[16];
     uint64_t sp_made, sp_given, sp_inline;
+    /* refusals (rf_*, under rf_lock): the driver's VK_ERROR_UNKNOWN answers, each kept RF_KEEP_S with its create's exact key */
+    struct {
+        uint64_t key;
+        double t;
+    } rf[16];
+    unsigned rf_next;
+    uint64_t rf_refused, rf_unkeyed, rf_again, rf_saved;
 } vkb_guard;
 static int sp_settle(vkb_guard *g, double bound); /* the compute stand-in pool (below) */
 
@@ -228,6 +260,108 @@ static int charge(uint32_t id)
 }
 static int guard_off = -1;
 static int test_crash = -1;
+/* VKBRIDGE_DRIVER_CRASH_ALONE (default on, =0 off): a pipeline that was the ONLY compile in flight when the driver crashed on a
+ * thread of its own is the culprit: its stand-in for good (no try in a later run) and its fragment shader condemned at once.
+ * A player log (Street Fighter 6, Mali-G925 r49p1): the run after such a crash gave the pipeline its stand-in, the run after
+ * that asked the driver again ('try 2 of 3'), the driver's compiler thread faulted on it again and, when a later compile needed
+ * that thread, the server died with every program. A fault there cannot be contained: a wrong try costs the whole session.
+ * VKBRIDGE_PARK_END (default on, =0 off): after the driver's compiler thread was stopped (vkb_guard_compiler_park), a program whose
+ * own compile then faults in the call (the same log: every later compile of the game faulted at 0x0 / 0x8 within 3 s) is ended
+ * with the notice (cap_end_thread) at once instead of running on with broken compiles. A stop with no later fault (Forza Horizon
+ * 4: the game plays on with the stand-in) is left alone. */
+static int alone_on = 1, park_end_on = 1;
+static uint64_t cpark_at_ns; /* (tentative: defined with the compiler park below) */
+
+/* no poisoning: at PROCESS_MAX contained faults of running programs, the running program with the most of them is
+ * ENDED (vkb_srv_end_proc: its devices answer as lost, its connections close; killed 5 s later if still there) with a plain-words
+ * line in vkbridge-notice.txt, as server_vmawatch.c ends the program that fills the mappings, and containment stays ON for the others
+ * (before: containment went off and the next fault killed the server and every client with it). The end runs on a thread of its own
+ * (never the crashed call's). The session's own programs (cap_infra) are never ended: for them containment goes off as before. */
+static int cap_off;    /* no program to end: containment off past PROCESS_MAX, as before */
+static int cap_ending; /* an end in progress (one at a time) */
+static int cap_infra(const char *comm)
+{
+    static const char *const names[] = {"gamescope", "Xwayland", "steam", "kwin", "plasmashell", "mangoapp", "xdg-desktop", "droiddeck"};
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++)
+        if (!strncmp(comm, names[i], strlen(names[i]))) return 1;
+    return 0;
+}
+typedef struct cap_end { int pid, faults; char comm[32], appid[24], why[120]; } cap_end;
+static void *cap_end_thread(void *arg)
+{
+    cap_end *e = arg;
+    int devs = vkb_srv_end_proc(e->pid, "driver crashes");
+    VKB_ERR("driver crashes: ended pid %d (%s, steam%s: %d contained driver faults, %s; %d device(s) stopped: they "
+            "answer as lost, the other programs go on); containment stays on",
+            e->pid, e->comm, e->appid[0] ? e->appid : "-", e->faults, e->why, devs);
+    char dir[600], path[700];
+    if (vkb_report_dir(dir, sizeof(dir)) && dir[0]) {
+        snprintf(path, sizeof(path), "%s/vkbridge-notice.txt", dir);
+        FILE *f = fopen(path, "ae");
+        if (f) {
+            /* t= as every notice line (server_vmawatch.c): the app's reader keys and shows a line by it */
+            struct timespec ts;
+            clock_gettime(CLOCK_MONOTONIC, &ts);
+            fprintf(f, "pid=%d comm=%s appid=%s t=%.1f kind=ended-driver-crashes text=The game was stopped because the graphics driver kept "
+                       "crashing on its shaders.\n", e->pid, e->comm, e->appid[0] ? e->appid : "-", ts.tv_sec + ts.tv_nsec / 1e9);
+            fclose(f);
+        }
+    }
+    sleep(5);
+    if (kill(e->pid, 0) == 0) {
+        VKB_WARN("driver crashes: pid %d still there 5 s after it was ended: killed", e->pid);
+        kill(e->pid, SIGKILL);
+    }
+    free(e);
+    __atomic_store_n(&cap_ending, 0, __ATOMIC_RELEASE);
+    return NULL;
+}
+/* Start the end of program pid (proc: its record) on a thread of its own; cap_ending held by the caller (cleared by the thread). 1: started */
+static int cap_end_start(const vkb_srv_proc *bp, int pid, int faults, const char *why)
+{
+    cap_end *e = calloc(1, sizeof *e);
+    if (!e) return 0;
+    e->pid = pid, e->faults = faults;
+    snprintf(e->comm, sizeof e->comm, "%s", bp->comm);
+    snprintf(e->why, sizeof e->why, "%s", why);
+    if (!vkb_preset_appid(bp, e->appid, sizeof e->appid)) e->appid[0] = 0;
+    pthread_t th;
+    pthread_attr_t at;
+    pthread_attr_init(&at);
+    pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
+    int ok = pthread_create(&th, &at, cap_end_thread, e) == 0;
+    pthread_attr_destroy(&at);
+    if (!ok) free(e);
+    return ok;
+}
+/* The log's word on the process limit for a contained fault that made the total 'total'; past PROCESS_MAX the first such fault starts
+ * the end of the program with the most faults (cap_end_thread). */
+static const char *cap_reached(int total)
+{
+    static const char *off = "; containment now off, the next fault kills the process";
+    if (total < PROCESS_MAX) return "";
+    if (__atomic_load_n(&cap_off, __ATOMIC_RELAXED)) return off;
+    if (__atomic_exchange_n(&cap_ending, 1, __ATOMIC_ACQ_REL)) return "; at the limit: a program is being ended (driver crashes)";
+    int pids[64], sums[64], n = 0, best = -1;
+    vkb_srv_proc *bp = NULL;
+    for (int i = 0; i < MAX_TABLES; i++) {
+        int c = __atomic_load_n(&charged[i], __ATOMIC_RELAXED);
+        vkb_guard *g = c > 0 ? __atomic_load_n(&guards[i], __ATOMIC_ACQUIRE) : NULL;
+        if (!g || !g->t || !g->t->proc || g->t->proc->pid <= 0) continue;
+        int j = 0;
+        while (j < n && pids[j] != g->t->proc->pid) j++;
+        if (j == n) { if (n == 64) continue; pids[n] = g->t->proc->pid, sums[n] = 0, n++; }
+        sums[j] += c;
+        if (best < 0 || sums[j] > sums[best]) best = j, bp = g->t->proc;
+    }
+    char why[120];
+    snprintf(why, sizeof why, "the most of any program, at the limit of %d contained faults", PROCESS_MAX);
+    if (best >= 0 && bp && !cap_infra(bp->comm) && cap_end_start(bp, pids[best], sums[best], why))
+        return "; at the limit: the program with the most faults is ended (driver crashes), containment stays on";
+    __atomic_store_n(&cap_off, 1, __ATOMIC_RELAXED);
+    __atomic_store_n(&cap_ending, 0, __ATOMIC_RELEASE);
+    return off;
+}
 
 static void guard_env(void)
 {
@@ -269,9 +403,26 @@ static void guard_env(void)
          * =vshash: every graphics pipeline whose vertex stage's code hash is in VKBRIDGE_TEST_CRASH_VS (hex, comma-separated) faults at
          * 0x40 after VKBRIDGE_TEST_CRASH_VS_MS (30) ms, whatever its other stages, the guard's stand-ins included, as Forza Horizon 4's two
          * vertex shaders did on the Mali-G925 r49p1 (player logs: the constant-colour stand-in crashed too);
-         * a marked pipeline takes 300 ms (a neighbour in flight); host/vsstandin_test.sh */
+         * a marked pipeline takes 300 ms (a neighbour in flight); host/vsstandin_test.sh
+         * =racebreak: =race, and after its first fault the driver stays broken: every later compile of any pipeline (the guard's
+         * stand-ins and retries included) faults at 0x40, as in Forza Horizon 4's 0.5.7 player logs on the Mali-G925 r49p1 (the
+         * constant-colour stand-in with a stand-in vertex shader crashed alone, ms after the first fault; host/fh4serial_test.sh)
+         * =burst: =race, and the marked compile in flight when its neighbour faulted faults too at the end of its 300 ms: one moment
+         * of the driver that takes every compile then inside it (25 of 39 Forza Horizon 4 devices in 0.5.5/0.5.7 player logs on the
+         * Mali-G925 r49p1: three crashes 13-360 ms apart, several compiles in flight; host/nopoison_test.sh)
+         * =fbstage: every create (not only marked ones) with a VkPipelineCreationFeedbackCreateInfo chained writes a feedback for
+         * each of its stages (1 for compute, stageCount for graphics) through pPipelineStageCreationFeedbacks, whatever
+         * pipelineStageCreationFeedbackCount says: the Mali-G720 r44p1 (X820, NMS, 12-05) SIGSEGV at address 0 in
+         * vkCreateComputePipelines with VKBRIDGE_CACHE_FEEDBACK=1, whose structure had count 0 and a NULL array;
+         * host/fbstages_test.sh;
+         * =spinloop: a marked compute pipeline spins while its code still has a loop-exit test with a literal bound >= 17 (PowerVR's
+         * compiler on a 32-step probe loop; the guard's FB_OPAQUE_LOOP makes those bounds opaque). With VKBRIDGE_TEST_PVR=1 the
+         * device counts as PowerVR's driver (the retry's rewrite is for that driver only)
+         * =spinguard: every pipeline with a stage whose code holds a read guard of robust_ssbo's (its OpModuleProcessed mark and a
+         * select it added) spins: the Mali-G925 r49p1's compiler on four compute shaders of Resident Evil 4, which build without the
+         * guard (host/guardfallback_test.sh) */
         s = getenv("VKBRIDGE_TEST_CRASH_PIPELINE");
-        test_crash = s && *s && *s != '0' ? (!strcmp(s, "spin") ? 2 : !strcmp(s, "spinfc2") ? 3 : !strcmp(s, "slow") ? 4 : !strcmp(s, "gs") ? 5 : !strcmp(s, "clip") ? 6 : !strcmp(s, "worker") ? 7 : !strcmp(s, "workerself") ? 8 : !strcmp(s, "stackjob") ? 9 : !strcmp(s, "workerq") ? 10 : !strcmp(s, "opt") ? 11 : !strcmp(s, "spinicb") ? 12 : !strcmp(s, "grow") ? 13 : !strcmp(s, "abort") ? 14 : !strcmp(s, "tesslevel") ? 15 : !strcmp(s, "race") ? 16 : !strcmp(s, "vshash") ? 17 : 1) : 0;
+        test_crash = s && *s && *s != '0' ? (!strcmp(s, "spin") ? 2 : !strcmp(s, "spinfc2") ? 3 : !strcmp(s, "slow") ? 4 : !strcmp(s, "gs") ? 5 : !strcmp(s, "clip") ? 6 : !strcmp(s, "worker") ? 7 : !strcmp(s, "workerself") ? 8 : !strcmp(s, "stackjob") ? 9 : !strcmp(s, "workerq") ? 10 : !strcmp(s, "opt") ? 11 : !strcmp(s, "spinicb") ? 12 : !strcmp(s, "grow") ? 13 : !strcmp(s, "abort") ? 14 : !strcmp(s, "tesslevel") ? 15 : !strcmp(s, "race") ? 16 : !strcmp(s, "vshash") ? 17 : !strcmp(s, "abortcall") ? 18 : !strcmp(s, "abortworker") ? 19 : !strcmp(s, "abortlibc") ? 20 : !strcmp(s, "abortassert") ? 21 : !strcmp(s, "racebreak") ? 22 : !strcmp(s, "fbstage") ? 23 : !strcmp(s, "spinloop") ? 24 : !strcmp(s, "spincall") ? 25 : !strcmp(s, "burst") ? 26 : !strcmp(s, "workerbreak") ? 27 : !strcmp(s, "spinguard") ? 28 : 1) : 0;
         if (guard_off) VKB_INFO("driver crash containment off (VKBRIDGE_NO_CRASH_GUARD)");
         if (test_crash) VKB_WARN("VKBRIDGE_TEST_CRASH_PIPELINE: marked pipelines fault on purpose");
     }
@@ -321,7 +472,8 @@ void vkb_guard_fault(int sig, void *addr, int code, uintptr_t pc, void *uc)
     guard_arm *a = tls_arm;
     if (!a) return;
     /* the base arm stops containing past the process limit, as the specific ones do (armable) */
-    if (a->base && (guard_off || __atomic_load_n(&process_crashes, __ATOMIC_RELAXED) >= PROCESS_MAX)) return;
+    if (a->base && (guard_off || (__atomic_load_n(&cap_off, __ATOMIC_RELAXED) &&
+                                  __atomic_load_n(&process_crashes, __ATOMIC_RELAXED) >= PROCESS_MAX))) return;
     tls_arm = a->prev;
     a->sig = sig;
     a->addr = addr;
@@ -418,7 +570,7 @@ static vkb_guard *find(VkDevice device)
 
 static int armable(void)
 {
-    return !guard_off && __atomic_load_n(&process_crashes, __ATOMIC_RELAXED) < PROCESS_MAX;
+    return !guard_off && (!__atomic_load_n(&cap_off, __ATOMIC_RELAXED) || __atomic_load_n(&process_crashes, __ATOMIC_RELAXED) < PROCESS_MAX);
 }
 
 /* After the jump: count, poison, say loudly what died. defer: the pipeline is asked again alone (crash_retry_may), and this
@@ -436,19 +588,36 @@ static __thread int tls_struck;
  * until its stand-in is known: built, it never counts (the game gets a pipeline); not built, it counts then. */
 static __thread int tls_tess_hold, tls_tess_held;
 
-/* One crash toward POISON_AT, unless this thread's create already had one counted (*dup = 1). The strikes after it. */
-static int strike_add(vkb_guard *g, int *dup)
+static double mono_s(void);
+static __thread int tls_serial; /* this thread holds its device's turn (serial_enter) */
+/* One crash toward POISON_AT, unless this thread's create already had one counted (*dup = 1) or the compile was in flight with the
+ * last counted one, outside the device's turn-taking, within BURST_S of it (*dup = 2: the same moment of the driver). The strikes
+ * after it (alone: a crash of a compile that ran alone, never part of a burst). The first counted crash makes the device compile one pipeline at a time from then on (g->serial; *serial_now = 1). */
+static int strike_add(vkb_guard *g, int *dup, int *serial_now, int alone)
 {
+    *serial_now = 0;
     *dup = g->vss && tls_strike_id && tls_struck; /* switch off: every crash counts, as before */
     if (tls_strike_id) tls_struck = 1;
+    uint64_t now = (uint64_t)(mono_s() * 1e6), last = __atomic_load_n(&g->strike_us, __ATOMIC_ACQUIRE);
+    if (!*dup && !alone && !tls_serial && last && now - last < (uint64_t)(BURST_S * 1e6)) *dup = 2;
     int s = *dup ? __atomic_load_n(&g->strikes, __ATOMIC_RELAXED) : __atomic_add_fetch(&g->strikes, 1, __ATOMIC_RELAXED);
-    if (s >= POISON_AT) g->poisoned = 1;
+    if (!*dup) __atomic_store_n(&g->strike_us, now ? now : 1, __ATOMIC_RELEASE);
+    if (s >= 1 && !__atomic_load_n(&g->serial, __ATOMIC_ACQUIRE) && !__atomic_exchange_n(&g->serial_auto, 1, __ATOMIC_ACQ_REL)) {
+        __atomic_store_n(&g->serial, 1, __ATOMIC_RELEASE);
+        *serial_now = 1;
+    }
+    /* no poisoning (POISON_AT): a device never stops asking the driver; crash_list makes each pipeline crash at most
+     * once a run, and the process cap (PROCESS_MAX) ends the one program that keeps crashing (cap_reached) */
     return s;
 }
 
+static void mem_watch_start(void);
+static const char *mem_fault_call; /* the last contained memory fault (or driver abort), for the stall watchdog's lines */
+static uint32_t mem_fault_dev;
 static __thread unsigned tls_contained; /* contained crashes on this thread (a call's own: compared before and after it) */
 static __thread const uint64_t *tls_gkey; /* that pipeline's stuck-list key (gfx_guarded's, n == 1), tls_gnkey stages */
 static __thread uint32_t tls_gnkey;
+static void park_end_check(vkb_guard *g, int mine);
 static void contained(vkb_guard *g, const char *call, const guard_arm *a, int defer)
 {
     tls_contained++;
@@ -456,19 +625,41 @@ static void contained(vkb_guard *g, const char *call, const guard_arm *a, int de
     int total = charge(g->t->id);
     /* a recipe replay's compile: its crash never counts toward poisoning the game's device; the replay stops on it */
     if (vkb_bg_compile) vkb_bg_crashed = 1;
-    int dup = 0;
+    int dup = 0, sernow = 0;
     int hold = !defer && tls_tess_hold && !vkb_bg_compile;
     if (hold) tls_tess_held = 1;
-    int strikes = defer || hold || vkb_bg_compile ? __atomic_load_n(&g->strikes, __ATOMIC_RELAXED) : strike_add(g, &dup);
-    VKB_ERR("CONTAINED driver crash: signal %d (address %p) in %s on device %u - %s, the session lives "
-            "(%d on this device, %d in the process; %d of %d toward poisoning the device%s%s%s%s)",
-            a->sig, a->addr, call, g->t->id, defer ? "asked again alone" : "the call fails", mine, total, strikes, POISON_AT,
+    int strikes = defer || hold || vkb_bg_compile ? __atomic_load_n(&g->strikes, __ATOMIC_RELAXED) : strike_add(g, &dup, &sernow, 0);
+    char pk[40] = "";
+    if (tls_strike_id) snprintf(pk, sizeof(pk), ", pipeline h-%016llx", (unsigned long long)tls_strike_id);
+    VKB_ERR("CONTAINED driver crash: signal %d (address %p) in %s on device %u%s - %s, the session lives "
+            "(%d on this device, %d in the process; %d counted on the device%s%s%s%s)",
+            a->sig, a->addr, call, g->t->id, pk, defer ? "asked again alone" : "the call fails", mine, total, strikes,
             defer ? ", this one not counted unless its retry fails" : hold ? ", this one not counted unless its tessellation stand-in fails" : "",
-            dup ? ", the same pipeline as a crash already counted: not counted again" : "",
-            g->poisoned ? "; device poisoned: no more pipelines on it" : "",
-            total >= PROCESS_MAX ? "; containment now off, the next fault kills the process" : "");
+            dup == 2 ? ", a compile in flight with the last counted one: not counted again"
+                     : dup ? ", the same pipeline as a crash already counted: not counted again" : "",
+            g->poisoned ? "; device poisoned: no more pipelines from the driver on it (they fail, -3)" : "",
+            cap_reached(total));
+    if (sernow)
+        VKB_WARN("device %u: a contained compile crash: one pipeline compile at a time on this device from now on (the others wait before "
+                 "the driver; a crash of one in flight with it counts once)", g->t->id);
     fault_detail(call, a);
     VKB_ERR("  driver locks held at the fault stay held: a hang in a later driver call would be this crash's doing");
+    park_end_check(g, mine);
+    if (a->sig == SIGABRT) {
+        /* the driver's own abort (vkb_guard_driver_abort): its words, then the stall rule for the locks it held */
+        char m[700];
+        int k = vkb_crashctx_abort_message(m, sizeof(m));
+        if (k > 0 && k < (int)sizeof(m)) {
+            m[k] = 0;
+            char *t = strstr(m, "abort message");
+            char *nl = t ? strchr(t, '\n') : NULL;
+            if (nl) *nl = 0;
+            if (t && !strstr(t, "abort message: none")) VKB_ERR("  %s", t);
+        }
+        mem_fault_call = call;
+        mem_fault_dev = g->t->id;
+        mem_watch_start();
+    }
     /* after the account: the lines right below CONTAINED stay its detail (tests and readers take them so) */
     vkb_exit_times_at_fault(a->t_mono, a->t_wall, g->t->id, g->t->proc ? g->t->proc->pid : 0, g->t->proc ? g->t->proc->comm : NULL);
 }
@@ -552,6 +743,34 @@ static void *worker_fault_main(void *self)
     if (sl) sl((const char *)(uintptr_t)0x8); /* in libc: outside the server, as in the driver */
     return NULL;
 }
+
+/* =abortcall/=abortworker/=abortlibc/=abortassert: the stand-in driver library VKBRIDGE_TEST_FAKE_DRIVER names (tests/fakemali_drv.c)
+ * makes the call, so abort()'s caller is a real module; without it the hook's own code calls abort() */
+static void test_fake_drv(const char *fn)
+{
+    const char *path = getenv("VKBRIDGE_TEST_FAKE_DRIVER");
+    void *h = path && *path ? dlopen(path, RTLD_NOW | RTLD_LOCAL) : NULL;
+    void (*f)(int) = h ? (void (*)(int))dlsym(h, fn) : NULL;
+    if (!f) {
+        VKB_WARN("test: no stand-in driver (%s): aborting from the hook itself", path && *path ? dlerror() : "VKBRIDGE_TEST_FAKE_DRIVER unset");
+        abort();
+    }
+    f(0);
+}
+
+/* =abortworker: a thread named as Arm's compiler worker calls the stand-in driver's assertion */
+static void *worker_abort_main(void *arg)
+{
+    (void)arg;
+    pthread_setname_np(pthread_self(), "mali-compiler");
+    test_fake_drv("fm_assert");
+    return NULL;
+}
+
+/* =abortcall with VKBRIDGE_TEST_ABORT_LOCK=1: a driver lock taken before the abort stays held after it (the jump never unlocks it);
+ * vkDestroyDevice (vkb_guard_device_destroy) takes it then, as a later driver call would */
+static pthread_mutex_t test_abort_lock = PTHREAD_MUTEX_INITIALIZER;
+static int test_abort_locked;
 
 /* =stackjob: the job record a compile leaves on its own stack for the driver's compiler thread */
 #define SJ_WORDS 512
@@ -748,8 +967,46 @@ static void test_grow(void)
 }
 static uint32_t *stage_code(const VkPipelineShaderStageCreateInfo *st, uint64_t h, size_t *size, int *owned);
 
+/* =fbstage (above): n create infos of isize bytes each; inside the guarded region, as the driver's own write */
+static void test_fbstage(const void *infos, uint32_t n, size_t isize, int compute)
+{
+    if (test_crash != 23 || !infos) return;
+    for (uint32_t i = 0; i < n; i++) {
+        const VkBaseInStructure *ci = (const VkBaseInStructure *)((const char *)infos + (size_t)i * isize);
+        for (const VkBaseInStructure *b = ci->pNext; b; b = b->pNext) {
+            if (b->sType != VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO) continue;
+            const VkPipelineCreationFeedbackCreateInfo *f = (const VkPipelineCreationFeedbackCreateInfo *)b;
+            uint32_t nst = compute ? 1 : ((const VkGraphicsPipelineCreateInfo *)ci)->stageCount;
+            for (uint32_t k = 0; k < nst; k++) ((volatile VkPipelineCreationFeedback *)f->pPipelineStageCreationFeedbacks)[k].flags = 0;
+            break;
+        }
+    }
+}
+
+/* VKBRIDGE_TEST_FAULT_EVERY=N (the cache dir's env file, read at a device's creation; off unless set; the no-poison fix's device check of the
+ * no-poison rule on a game that never crashes the driver): a program's own graphics pipeline whose stages' code hashes, xored, are 0
+ * modulo N faults at 0x40 in the guarded call, every time it reaches the driver (its retry alone too, as a shader the compiler
+ * cannot take); the guard's stand-ins (fallback compiles) never do. About 1 in N distinct pipelines. */
+static int test_every;
+/* Faults this switch makes are not the driver's: none goes into the cache's bad-stages file (a test row on an X826B left six
+ * Elden Ring fragment shaders on file, drawn with the constant-colour stand-in in every later run: white hair). In the run
+ * itself the guard acts as before. */
+static int bst_keep_on_file(void)
+{
+    return __atomic_load_n(&test_every, __ATOMIC_RELAXED) <= 0;
+}
 static void test_fault(const VkPipelineShaderStageCreateInfo *stages, uint32_t n, size_t stride)
 {
+    int te = __atomic_load_n(&test_every, __ATOMIC_RELAXED);
+    if (te > 0 && n >= 2 && stride == sizeof(VkPipelineShaderStageCreateInfo) && !tls_variant && !vkb_bg_compile) {
+        uint64_t x = 0;
+        for (uint32_t i = 0; i < n; i++) x ^= code_hash(&stages[i]);
+        if (x % (uint64_t)te == 0) {
+            VKB_WARN("test: VKBRIDGE_TEST_FAULT_EVERY=%d picked this pipeline (h-%016llx): faulting at 0x40 on purpose in a %s call", te,
+                     (unsigned long long)x, tls_arm ? "guarded" : "UNGUARDED");
+            *(volatile int *)(uintptr_t)0x40 = 1;
+        }
+    }
     if (!test_crash) return;
     if (test_crash == 13 || test_crash == 14) {
         for (uint32_t i = 0; i < n; i++)
@@ -759,6 +1016,32 @@ static void test_fault(const VkPipelineShaderStageCreateInfo *stages, uint32_t n
                     abort();
                 }
                 test_grow();
+                break;
+            }
+        return;
+    }
+    if (test_crash >= 18 && test_crash <= 21) { /* =abortcall / =abortworker / =abortlibc / =abortassert */
+        for (uint32_t i = 0; i < n; i++)
+            if (marked((const VkPipelineShaderStageCreateInfo *)((const char *)stages + i * stride))) {
+                if (test_crash == 19) {
+                    pthread_t th;
+                    VKB_WARN("test: the driver's compiler thread aborts on purpose (imitated driver assertion) during a %s call", tls_arm ? "guarded" : "UNGUARDED");
+                    if (pthread_create(&th, NULL, worker_abort_main, NULL) == 0) pthread_join(th, NULL);
+                } else if (test_crash == 20) {
+                    VKB_WARN("test: the driver frees a block twice on purpose (libc's heap check aborts) in a %s call", tls_arm ? "guarded" : "UNGUARDED");
+                    test_fake_drv("fm_double_free");
+                } else if (test_crash == 21) {
+                    VKB_WARN("test: the driver's assert() through libc fails on purpose in a %s call", tls_arm ? "guarded" : "UNGUARDED");
+                    test_fake_drv("fm_libc_assert");
+                } else {
+                    const char *lk = getenv("VKBRIDGE_TEST_ABORT_LOCK");
+                    if (lk && *lk == '1' && !__atomic_exchange_n(&test_abort_locked, 1, __ATOMIC_ACQ_REL)) {
+                        pthread_mutex_lock(&test_abort_lock);
+                        VKB_WARN("test: a driver lock taken before the abort (held after it)");
+                    }
+                    VKB_WARN("test: aborting on purpose (imitated driver assertion) in a %s call", tls_arm ? "guarded" : "UNGUARDED");
+                    test_fake_drv("fm_assert");
+                }
                 break;
             }
         return;
@@ -785,20 +1068,31 @@ static void test_fault(const VkPipelineShaderStageCreateInfo *stages, uint32_t n
         }
         return;
     }
-    if (test_crash == 16) { /* =race */
-        static int race_in;
+    if (test_crash == 16 || test_crash == 22 || test_crash == 26) { /* =race, =racebreak, =burst */
+        static int race_in, race_broken, race_faults;
+        if (test_crash == 22 && __atomic_load_n(&race_broken, __ATOMIC_ACQUIRE)) {
+            VKB_WARN("test: the driver is broken by an earlier fault: faulting on purpose in a %s call", tls_arm ? "guarded" : "UNGUARDED");
+            *(volatile int *)(uintptr_t)0x40 = 1;
+        }
         int mk = 0;
         for (uint32_t i = 0; i < n && !tls_variant; i++) mk |= marked((const VkPipelineShaderStageCreateInfo *)((const char *)stages + i * stride));
         if (!mk) return;
         if (__atomic_add_fetch(&race_in, 1, __ATOMIC_ACQ_REL) >= 2) {
             __atomic_sub_fetch(&race_in, 1, __ATOMIC_ACQ_REL);
+            if (test_crash == 22) __atomic_store_n(&race_broken, 1, __ATOMIC_RELEASE);
+            __atomic_add_fetch(&race_faults, 1, __ATOMIC_ACQ_REL);
             VKB_WARN("test: a marked compile began while another was in flight: faulting on purpose in a %s call", tls_arm ? "guarded" : "UNGUARDED");
             *(volatile int *)(uintptr_t)0x40 = 1;
         }
+        int f0 = __atomic_load_n(&race_faults, __ATOMIC_ACQUIRE);
         struct timespec ts = {0, 300 * 1000000L};
         while (nanosleep(&ts, &ts) && errno == EINTR) {
         }
         __atomic_sub_fetch(&race_in, 1, __ATOMIC_ACQ_REL);
+        if (test_crash == 26 && __atomic_load_n(&race_faults, __ATOMIC_ACQUIRE) != f0) {
+            VKB_WARN("test: a marked compile was in flight when its neighbour faulted: faulting on purpose too in a %s call", tls_arm ? "guarded" : "UNGUARDED");
+            *(volatile int *)(uintptr_t)0x40 = 1;
+        }
         return;
     }
     if (test_crash == 15) { /* =tesslevel */
@@ -837,7 +1131,13 @@ static void test_fault(const VkPipelineShaderStageCreateInfo *stages, uint32_t n
             }
         return;
     }
-    if (test_crash == 7 || test_crash == 8) {
+    if (test_crash == 27 && __atomic_load_n(&cpark_at_ns, __ATOMIC_ACQUIRE) && !tls_variant) {
+        /* =workerbreak: after a stopped compiler thread every later compile of the programs faults in the call at 0x8 (a player
+         * log: Street Fighter 6 on a Mali-G925 r49p1, three in 3 s after the stop) */
+        VKB_WARN("test: a compile after the stopped compiler thread faults on purpose at 0x8 in a %s call", tls_arm ? "guarded" : "UNGUARDED");
+        *(volatile int *)(uintptr_t)0x8 = 1;
+    }
+    if (test_crash == 7 || test_crash == 8 || test_crash == 27) {
         for (uint32_t i = 0; i < n; i++)
             if (marked((const VkPipelineShaderStageCreateInfo *)((const char *)stages + i * stride))) {
                 pthread_t th;
@@ -862,6 +1162,61 @@ static void test_fault(const VkPipelineShaderStageCreateInfo *stages, uint32_t n
             *(volatile int *)(uintptr_t)0x40 = 1;
         }
     if (test_crash == 5) return;
+    if (test_crash == 25) { /* =spincall (host/inlinefb_test.sh): a marked stage spins while its code holds an OpFunctionCall (the Mali-G925's
+                             * compiler on The Witcher 3's water fragment shader; inlined it builds) */
+        for (uint32_t i = 0; i < n; i++) {
+            const VkPipelineShaderStageCreateInfo *st = (const VkPipelineShaderStageCreateInfo *)((const char *)stages + i * stride);
+            if (!marked(st)) continue;
+            size_t size = tls_fb_code ? tls_fb_size : 0;
+            int own = 0;
+            const uint32_t *code = tls_fb_code ? tls_fb_code : test_stage_code(st, &size, &own);
+            unsigned calls = 0;
+            for (size_t w = 5; code && w < size / 4;) {
+                uint32_t wc = code[w] >> 16;
+                if ((code[w] & 0xffff) == 57 /* OpFunctionCall */) calls++;
+                if (!wc) break;
+                w += wc;
+            }
+            if (own) free((void *)code);
+            if (!calls) continue;
+            VKB_WARN("test: spinning on purpose in a %s call (%u function calls)", tls_arm ? "guarded" : "UNGUARDED", calls);
+            for (;;) {
+            }
+        }
+        return;
+    }
+    if (test_crash == 28) {
+        for (uint32_t i = 0; i < n; i++) {
+            const VkPipelineShaderStageCreateInfo *st = (const VkPipelineShaderStageCreateInfo *)((const char *)stages + i * stride);
+            size_t size = 0;
+            int own = 0, sel = 0;
+            const uint32_t *code = test_stage_code(st, &size, &own);
+            if (code && memmem(code, size, "mb-robust-ssbo", 14))
+                for (size_t w = 5; w < size / 4 && code[w] >> 16; w += code[w] >> 16) sel += (code[w] & 0xffff) == 169 /* OpSelect */;
+            if (own) free((void *)code);
+            if (!sel) continue;
+            VKB_WARN("test: spinning on purpose in a %s call (stage 0x%x holds the read guard)", tls_arm ? "guarded" : "UNGUARDED", st->stage);
+            for (;;) {
+            }
+        }
+        return;
+    }
+    if (test_crash == 24) {
+        for (uint32_t i = 0; i < n; i++) {
+            const VkPipelineShaderStageCreateInfo *st = (const VkPipelineShaderStageCreateInfo *)((const char *)stages + i * stride);
+            if (!marked(st)) continue;
+            size_t size = tls_fb_code ? tls_fb_size : 0;
+            int own = 0;
+            const uint32_t *code = tls_fb_code ? tls_fb_code : test_stage_code(st, &size, &own);
+            int lit = code ? vkb_spv_loopopaque_count(code, size) : 0;
+            if (own) free((void *)code);
+            if (lit <= 0) continue;
+            VKB_WARN("test: spinning on purpose in a %s call (%d loop bounds >= 17 are literals)", tls_arm ? "guarded" : "UNGUARDED", lit);
+            for (;;) {
+            }
+        }
+        return;
+    }
     if (test_crash == 12) {
         for (uint32_t i = 0; i < n; i++) {
             const VkPipelineShaderStageCreateInfo *st = (const VkPipelineShaderStageCreateInfo *)((const char *)stages + i * stride);
@@ -1236,6 +1591,8 @@ static int watch_started, timeout_sig;
  * plain atomics. cpark_on: VKBRIDGE_COMPILER_PARK (on unless 0), -1 until the compile watchdog read it (then off). */
 #define CPARK_MAX 2
 static int cpark_on = -1, cpark_n, cpark_seen, cpark_release;
+/* A driver abort() handled as that driver's fault (vkb_guard_driver_abort): VKBRIDGE_DRIVER_ABORT (on unless 0), -1 until read */
+static int dabort_on = -1;
 static uint64_t cpark_at_ns; /* CLOCK_MONOTONIC of the last stop, 0 none */
 static double cpark_stall_s = 15, cpark_idle_s = 2;
 static void cpark_watch_start(void);
@@ -1252,6 +1609,11 @@ static unsigned char stuck_crash[STUCK_MAX];
 /* i=1 in the file: a listed compute pipeline (m=0) whose uniform-array loads by a float-made index were turned into selects
  * (FB_ICB, spirv_icbdyn.c) and asked of the driver once, without success: not tried that way again */
 static unsigned char stuck_icb[STUCK_MAX];
+/* f= in the file (FB_INLINE,  12-10): f=1 = built with every function inlined (spirv_inline.c vkb_spv_inline_all) where the driver never
+ * finished the original (The Witcher 3's water fragment shader on a Mali-G925 r49p1: > 80 s, inlined 0.15 s); written as m=2 (the constant-colour
+ * stand-in) so an older build, which reads past f=, gives it the stand-in, never 'fails at once' (load_stuck_file: an unknown m is FB_FAIL);
+ * this build reads m=2 f=1 back as FB_INLINE. f=2 = the inlined pipeline was asked once and did not build either: not asked that way again. */
+static unsigned char stuck_inl[STUCK_MAX];
 /* d-<hex> in the file: the driver build (vendor, device, driverVersion, name: vkb_guard.dkey) a crash suspect's line was written
  * on. A suspect whose tries ran out gets one more try on another driver build (an update may fix the crash); a line without
  * one (an older build's) is stamped with the driver it meets, not asked. 0: none known. */
@@ -1265,13 +1627,16 @@ static uint64_t stuck_crash_layout[STUCK_MAX];
 static __thread uint64_t tls_dkey; /* the calling device's driver build, for the lines this thread writes */
 static char crash_path[700]; /* <cache dir>/stuck-pipelines.2 for the crash handler, set when the list is loaded */
 
-enum { FB_FAIL = 0, FB_RELAXED = 1, FB_STANDIN = 2, FB_NOGS = 3, FB_LUT = 4, FB_SLOW = 5, FB_NOOPT = 6, FB_ICB = 7, FB_VSSTANDIN = 8, FB_COUNT };
+enum { FB_FAIL = 0, FB_RELAXED = 1, FB_STANDIN = 2, FB_NOGS = 3, FB_LUT = 4, FB_SLOW = 5, FB_NOOPT = 6, FB_ICB = 7, FB_VSSTANDIN = 8, FB_OPAQUE_LOOP = 9, FB_INLINE = 10, FB_UNGUARD = 11, FB_COUNT };
 static const char *const fb_names[] = {"fails", "float_controls2 stripped", "constant-colour stand-in fragment shader",
                                        "pass-through geometry stage folded into the vertex shader",
                                        "neutral colour-grading LUT stand-in (UE4 CombineLUTs)", "built with a longer limit",
                                        "built without optimisation (the driver crashed on it optimised)",
                                        "uniform-array loads by a float-made index turned into selects (spirv_icbdyn.c)",
-                                       "constant-colour stand-in with a stand-in vertex shader (nothing drawn)"};
+                                       "constant-colour stand-in with a stand-in vertex shader (nothing drawn)",
+                                       "literal loop bounds >= 17 made opaque (spirv_loopopaque.c; PowerVR)",
+                                       "every function inlined (spirv_inline.c: the same code, no calls)",
+                                       "read guard taken out (spirv_robustssbo.c: the shader as the game made it)"};
 /* A compute pipeline no fallback built is tried again in later runs (once per run), each time with
  * twice the limit (10 s in safe mode: 20, then 40), before it fails at once for good: a slow compile
  * is not a spinning one, and Unreal games draw black without it (Little Nightmares III on the
@@ -1322,6 +1687,21 @@ static double late_lim(double l)
  * lut_cut: a LUT pipeline ran out of time in this run; other LUT pipelines of this run get the
  * stand-in at once too (each is retried once in a later run until lut_spins is known). */
 static int lut_spins, lut_spins_blocked, lut_cut;
+/* lut_inl_cut: an inlined LUT pipeline ran out of time too in this run: no more inlined LUT tries before the neutral stand-in ( 12-10) */
+static int lut_inl_cut;
+/* lut_inl: a LUT pipeline ran out of time here and its inlined form built (in this run, or a line m=4 f=1 of the list): every other LUT
+ * pipeline is asked inlined first, on any device, without a wait of its own. lut_cut alone missed this: it is set when the neutral
+ * stand-in was used, so after an inlined build the next variant waited the whole limit again (Stray on a Mali-G925, 12-19: 4 x 20 s in
+ * a first run, one of them in play). One with nothing to inline still goes to the driver. Off while lut_spins_blocked or
+ * lut_inl_blocked (the list: a pipeline sharing a stage with an inlined LUT built with a longer limit, so slow, not spinning). */
+static int lut_inl, lut_inl_blocked;
+static int inline_on(void);
+static int lut_inl_may(void)
+{
+    return inline_on() && !__atomic_load_n(&lut_spins_blocked, __ATOMIC_RELAXED) && !__atomic_load_n(&lut_inl_blocked, __ATOMIC_RELAXED);
+}
+/* FB_INLINE noted for a UE4 LUT pipeline (stuck_inl 3): its line is written m=4 f=1, so a build before FB_INLINE gives the neutral LUT */
+static __thread int tls_inl_lut;
 /* stuck-pipelines lines carry the version of the fallback list that chose them: a line from an
  * older list is tried again (2117ebc's constant colour whited out Stray's picture). */
 #define STUCK_VERSION 3
@@ -1647,19 +2027,58 @@ static uint64_t stage_hash(const VkPipelineShaderStageCreateInfo *st, uint64_t *
  * code calls into the guard under its own lock), as failed-spv/stuck-h-<hash>.spv once per session folder: <cache dir>/stuck-spirv/
  * is internal storage, so Send logs never carried an interrupted compile's shader (a player's whole-server crash on the driver's
  * compiler thread came 0.3 s after one). */
-static void save_spirv_session(const char *sdir, uint64_t h, const uint32_t *code, size_t size)
+static int save_spirv_session_as(const char *sdir, const char *kind, uint64_t h, const uint32_t *code, size_t size)
 {
-    if (!sdir || !*sdir || !code || !size) return;
+    if (!sdir || !*sdir || !code || !size) return 0;
     char path[800];
     snprintf(path, sizeof(path), "%s/failed-spv", sdir);
     mkdir(path, 0700);
-    snprintf(path, sizeof(path), "%s/failed-spv/stuck-h-%016llx.spv", sdir, (unsigned long long)h);
-    if (access(path, F_OK) == 0) return;
+    snprintf(path, sizeof(path), "%s/failed-spv/%s-h-%016llx.spv", sdir, kind, (unsigned long long)h);
+    if (access(path, F_OK) == 0) return 0;
     FILE *f = fopen(path, "wb");
-    if (!f) return;
+    if (!f) return 0;
     int ok = fwrite(code, 1, size, f) == size;
     if (fclose(f) != 0) ok = 0;
     if (!ok) unlink(path); /* a short one would be taken for the whole module */
+    return ok;
+}
+
+static void save_spirv_session(const char *sdir, uint64_t h, const uint32_t *code, size_t size)
+{
+    save_spirv_session_as(sdir, "stuck", h, code, size);
+}
+
+/* A compute stage given the stand-in (below), into the session folder as failed-spv/standin-h-<hash>.spv, once per stage and
+ * STANDIN_SAVE_MAX per server. The stand-in answers VK_SUCCESS, so the SPIR-V layer's save of a failed create (server_spvfix.c,
+ * r < 0 only) never runs for it: a player log (GTA V Enhanced, Mali-G925 r49p1) had one compute stage crash the compiler at every
+ * try, the effect went missing, and no upload carried the shader to find what in it the compiler cannot take. Called without
+ * watch_lock (code_get_module takes it; the report directory is read first, as save_spirv_session's callers do). */
+#define STANDIN_SAVE_MAX 16
+static unsigned standin_saved;
+
+static void save_standin_spirv(const VkPipelineShaderStageCreateInfo *st, uint64_t h)
+{
+    if (!h || __atomic_load_n(&standin_saved, __ATOMIC_RELAXED) >= STANDIN_SAVE_MAX) return;
+    char sdir[620];
+    if (!vkb_report_dir(sdir, sizeof(sdir)) || !*sdir) return;
+    const uint32_t *code = NULL;
+    size_t size = 0;
+    uint32_t *copy = NULL;
+    for (const VkBaseInStructure *b = st->pNext; b; b = b->pNext)
+        if (b->sType == VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO) {
+            const VkShaderModuleCreateInfo *mi = (const VkShaderModuleCreateInfo *)b;
+            code = mi->pCode;
+            size = mi->codeSize;
+            break;
+        }
+    if (!code) code = copy = code_get_module(st->module, h, &size);
+    if (code && save_spirv_session_as(sdir, "standin", h, code, size)) {
+        __atomic_add_fetch(&standin_saved, 1, __ATOMIC_RELAXED);
+        /* not 'compute stand-in:' at its start: tests and readers count stand-ins by that prefix (host/familye_test.sh) */
+        VKB_INFO("stand-in stage saved: h-%016llx to failed-spv/standin-h-%016llx.spv (%zu bytes)", (unsigned long long)h,
+                 (unsigned long long)h, size);
+    }
+    free(copy);
 }
 
 /* Called with watch_lock held; code: the call's inline SPIR-V for this stage, if any; m: its module; sdir: see save_spirv_session. */
@@ -1948,6 +2367,11 @@ static void bst_contained(vkb_guard *g, const uint64_t *h, const uint32_t *stg, 
             "the stand-in at once, in this run and later ones (bad-stages%s)", (unsigned long long)fs, g->t->id,
             known ? "; already on file" : "");
     if (!bst_path[0] || known) return;
+    if (!bst_keep_on_file()) {
+        VKB_WARN("  test switch: not kept in bad-stages (VKBRIDGE_TEST_FAULT_EVERY made this fault; later runs compile h-%016llx for real)",
+                 (unsigned long long)fs);
+        return;
+    }
     FILE *f = fopen(bst_path, "a");
     if (!f) {
         vkb_cache_write_failed("bad-stages", errno);
@@ -1959,16 +2383,17 @@ static void bst_contained(vkb_guard *g, const uint64_t *h, const uint32_t *stg, 
 }
 
 /* In this run, for a stopped compiler thread (cpark_after): the fragment shaders in flight at its fault, one event */
-static void bst_suspect(uint64_t fs, uint64_t part, uint64_t dkey, uint64_t ev)
+static void bst_suspect(uint64_t fs, uint64_t part, uint64_t dkey, uint64_t ev, int certain)
 {
     if (__atomic_load_n(&bst_on, __ATOMIC_ACQUIRE) != 1 || !fs) return;
     pthread_mutex_lock(&bst_lock);
-    bstage *b = bst_add_locked(fs, part, dkey, 0, ev);
+    bstage *b = bst_add_locked(fs, part, dkey, certain, ev);
     int now_on = b && bst_active(b);
     pthread_mutex_unlock(&bst_lock);
     if (now_on)
-        VKB_ERR("  fragment shader h-%016llx was in flight at a second crash of the driver's compiler thread: a pipeline pairing it "
-                "with other stages gets the stand-in at once (bad-stages)", (unsigned long long)fs);
+        VKB_ERR("  fragment shader h-%016llx was in flight at %s of the driver's compiler thread: a pipeline pairing it "
+                "with other stages gets the stand-in at once (bad-stages)", (unsigned long long)fs,
+                certain ? "a crash, the only compile in flight," : "a second crash");
 }
 
 /* 1: a condemned fragment shader with other stages than any it crashed with (*fs: the shader) */
@@ -2005,7 +2430,7 @@ static void vsb_condemn(vkb_guard *g, uint64_t vs)
     int known = vsb_known_locked(vs, g->dkey);
     if (!known && nvsb < BST_MAX) vsb_hash[nvsb] = vs, vsb_dkey[nvsb] = g->dkey, __atomic_store_n(&nvsb, nvsb + 1, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&bst_lock);
-    if (known || __atomic_load_n(&bst_on, __ATOMIC_ACQUIRE) != 1 || !bst_path[0]) return;
+    if (known || __atomic_load_n(&bst_on, __ATOMIC_ACQUIRE) != 1 || !bst_path[0] || !bst_keep_on_file()) return;
     FILE *f = fopen(bst_path, "a");
     if (!f) {
         vkb_cache_write_failed("bad-stages", errno);
@@ -2069,6 +2494,59 @@ static void icb_mark(const uint64_t *key, uint32_t n, const char *note)
     if (k < (int)nstuck) stuck_icb[k] = 1, mode = stuck_mode[k], tries = stuck_tries[k], crash = stuck_crash[k];
     pthread_mutex_unlock(&watch_lock);
     if (note && k < (int)nstuck) add_stuck_x(key, n, mode, tries, crash, note);
+}
+
+/* t= in the file. An FB_INLINE line is written as m=2 (the stand-in) with its tries SPENT (RETRY_MAX): a build before FB_INLINE reads it as a
+ * stand-in it must not ask again, so a player who goes back to it gets the stand-in at once instead of the full compile timeout at every
+ * launch ( 12-10: s8h3 on the G925 tablet read 'm=2 t=1 f=1' as a stand-in to retry, W3's water 40 s per launch,  05:07).
+ * This build reads m=2 f=1 back as FB_INLINE and does not count its tries. */
+static int file_tries(int mode, int tries) { return mode == FB_INLINE && tries < RETRY_MAX ? RETRY_MAX : tries; }
+
+/* m= in the file: FB_INLINE is written as what an older build should give it, the neutral LUT (m=4) for a UE4 LUT pipeline, else the
+ * constant-colour stand-in (m=2); this build reads either back with f=1 as FB_INLINE */
+static int file_mode(int mode, int lut) { return mode == FB_INLINE ? (lut ? FB_LUT : FB_STANDIN) : mode; }
+
+/* FB_INLINE asked once and not built (f=2): not asked that way again; with a note the line is written now */
+static void inl_mark(const uint64_t *key, uint32_t n, const char *note)
+{
+    int k, mode = FB_STANDIN, tries = 1, crash = 0;
+    pthread_mutex_lock(&watch_lock);
+    for (k = 0; k < (int)nstuck; k++) {
+        if (stuck_n[k] != n) continue;
+        uint32_t same = 0;
+        for (uint32_t i = 0; i < n; i++) same += stuck[k][i] == key[i];
+        if (same == n) break;
+    }
+    int lut = 0;
+    if (k < (int)nstuck) lut = stuck_inl[k] == 3, stuck_inl[k] = 2, mode = stuck_mode[k], tries = stuck_tries[k], crash = stuck_crash[k];
+    pthread_mutex_unlock(&watch_lock);
+    if (note && k < (int)nstuck) add_stuck_x(key, n, file_mode(mode, lut), tries, crash, note);
+}
+
+static int inl_failed(const uint64_t *key, uint32_t n)
+{
+    int r = 0;
+    pthread_mutex_lock(&watch_lock);
+    for (uint32_t k = 0; k < nstuck && !r; k++) {
+        if (stuck_n[k] != n) continue;
+        uint32_t same = 0;
+        for (uint32_t i = 0; i < n; i++) same += stuck[k][i] == key[i];
+        r = same == n && stuck_inl[k] == 2;
+    }
+    pthread_mutex_unlock(&watch_lock);
+    return r;
+}
+
+/* VKBRIDGE_COMPILE_INLINE (default 1; 0: off): a graphics pipeline the driver never finishes is asked once more with every function of
+ * its modules inlined (FB_INLINE) before the constant-colour stand-in; a listed stand-in one (m=2) gets that one try too */
+static int inline_on(void)
+{
+    static int v = -1;
+    if (v < 0) {
+        const char *e = vkb_srv_env("VKBRIDGE_COMPILE_INLINE");
+        v = !(e && *e && !strcmp(e, "0"));
+    }
+    return v;
 }
 
 static int icb_tried(const uint64_t *key, uint32_t n)
@@ -2190,6 +2668,21 @@ static void crash_given(const uint64_t *key, uint32_t n, int mode, const uint64_
     add_stuck_x(key, n, mode, 1, 2, note);
 }
 
+/* the no-poison fix: a graphics pipeline whose own compile crashed the driver (counted, not to be asked again alone): a crash suspect (x=1), so a
+ * game that asks for it again (Forza Horizon 4: the same failed pipeline 2-8 times in a second) gets its constant-colour stand-in at
+ * once instead of another crash of the driver, in this run and the next (stuck-pipelines), then one try in a later run (crash_given).
+ * Without it each ask was one more crash toward POISON_AT. Once per pipeline. */
+static void crash_list(vkb_guard *g, const uint64_t *key, uint32_t nh, const uint64_t *h, const uint32_t *stg)
+{
+    if (!key || !nh || tls_variant || vkb_bg_compile || !g) return;
+    if (crash_of(key, nh)) return;
+    char st[400], note[480];
+    stages_text(h, stg, nh, st, sizeof(st));
+    snprintf(note, sizeof(note), "vkCreateGraphicsPipelines, stages %s, its own compile crashed the driver (device %u)", st, g->t->id);
+    add_stuck_x(key, nh, FB_STANDIN, 1, 1, note);
+    VKB_ERR("  pipeline (stages %s): asked again, its stand-in at once, not the driver (this run and the next; stuck-pipelines)", st);
+}
+
 static void add_stuck_x(const uint64_t *key, uint32_t n, int mode, int tries, int crash, const char *note)
 {
     if (!n) return;
@@ -2218,11 +2711,18 @@ static void add_stuck_x(const uint64_t *key, uint32_t n, int mode, int tries, in
     /* a crash suspect whose compile was cut off in the run that stopped the driver's compiler thread (its caller went on with
      * the fallback): still a crash suspect, the x= state kept (a built one, m=5, leaves it as before) */
     if (k < (int)nstuck && note && !crash && mode != FB_SLOW && stuck_crash[k]) crash = stuck_crash[k];
+    /* a crash suspect kept for good (x=3, tries spent: VKBRIDGE_DRIVER_CRASH_ALONE or asked again and in flight) stays for good when the
+     * compile watchdog then cuts its call off in the same run (that line says tries 1; before, the run asked the driver again at once) */
+    if (k < (int)nstuck && note && mode != FB_SLOW && stuck_crash[k] == 3 && crash == 3 && stuck_tries[k] >= RETRY_MAX && tries < RETRY_MAX)
+        tries = stuck_tries[k];
     if (k < (int)nstuck) stuck_mode[k] = mode, stuck_tries[k] = tries, stuck_crash[k] = (unsigned char)crash; /* the last word wins (a later line in the file too) */
+    if (k < (int)nstuck && mode == FB_INLINE && (tls_inl_lut || stuck_inl[k] == 3)) stuck_inl[k] = 3; /* inlined, a LUT pipeline */
+    else if (k < (int)nstuck && mode == FB_INLINE && stuck_inl[k] != 2) stuck_inl[k] = 0;
     if (k < (int)nstuck && note && crash && tls_dkey) stuck_dkey[k] = tls_dkey; /* written on this driver build */
     pthread_mutex_unlock(&watch_lock);
     const char *dir = vkb_pcache_dir();
     if (!note || !dir) return;
+    if (crash && !bst_keep_on_file()) return; /* a crash VKBRIDGE_TEST_FAULT_EVERY made: in this run only, never on file */
     char path[700];
     snprintf(path, sizeof(path), "%s/" STUCK_FILE, dir);
     int gone = access(path, F_OK) != 0;
@@ -2239,18 +2739,22 @@ static void add_stuck_x(const uint64_t *key, uint32_t n, int mode, int tries, in
         for (int j = 0; j < (int)nstuck; j++) {
             if (j == k) continue;
             for (uint32_t i = 0; i < stuck_n[j]; i++) fprintf(f, "%sk-%016llx", i ? "," : "", (unsigned long long)stuck[j][i]);
-            fprintf(f, " m=%d v=%d t=%d", stuck_mode[j], STUCK_VERSION, stuck_tries[j]);
+            fprintf(f, " m=%d v=%d t=%d", file_mode(stuck_mode[j], stuck_inl[j] == 3), STUCK_VERSION, file_tries(stuck_mode[j], stuck_tries[j]));
             if (stuck_crash[j]) fprintf(f, " x=%d", stuck_crash[j]);
             if (stuck_icb[j]) fprintf(f, " i=1");
+            if (stuck_mode[j] == FB_INLINE) fprintf(f, " f=1");
+            else if (stuck_inl[j] == 2) fprintf(f, " f=2");
             if (stuck_crash[j] && stuck_dkey[j]) fprintf(f, " d-%016llx", (unsigned long long)stuck_dkey[j]);
             fprintf(f, " # %s: known before the file was removed\n", fb_names[stuck_mode[j]]);
         }
         pthread_mutex_unlock(&watch_lock);
     }
     for (uint32_t i = 0; i < n; i++) fprintf(f, "%sk-%016llx", i ? "," : "", (unsigned long long)key[i]);
-    fprintf(f, " m=%d v=%d t=%d", mode, STUCK_VERSION, tries);
+    fprintf(f, " m=%d v=%d t=%d", file_mode(mode, k < (int)nstuck && stuck_inl[k] == 3), STUCK_VERSION, file_tries(mode, tries));
     if (crash) fprintf(f, " x=%d", crash);
     if (k < (int)nstuck && stuck_icb[k] && mode == FB_FAIL) fprintf(f, " i=1");
+    if (mode == FB_INLINE) fprintf(f, " f=1");
+    else if (k < (int)nstuck && stuck_inl[k] == 2) fprintf(f, " f=2");
     if (crash && k < (int)nstuck && stuck_dkey[k]) fprintf(f, " d-%016llx", (unsigned long long)stuck_dkey[k]);
     fprintf(f, " # %s: %s\n", fb_names[mode], note);
     int ok = fflush(f) == 0 && !ferror(f);
@@ -2273,6 +2777,8 @@ static int load_stuck_file(const char *path)
         char *hash = strchr(line, '#');
         if (hash) *hash = 0;
         char *m = strstr(line, "m="), *ver = strstr(line, "v="), *t = strstr(line, "t="), *x = strstr(line, " x="), *ic = strstr(line, " i=");
+        char *fi = strstr(line, " f=");
+        int fval = fi ? atoi(fi + 3) : 0;
         char *dk = strstr(line, " d-");
         uint64_t ldkey = dk ? strtoull(dk + 3, NULL, 16) : 0;
         if (!m || !ver || atoi(ver + 2) < STUCK_VERSION) continue; /* an older fallback list chose it: tried again */
@@ -2280,6 +2786,8 @@ static int load_stuck_file(const char *path)
         if (crash < 0 || crash > 3) crash = 0;
         *m = 0;
         if (mode < FB_FAIL || mode >= FB_COUNT) mode = FB_FAIL;
+        int lut_inl = mode == FB_LUT && fval == 1;
+        if ((mode == FB_STANDIN || mode == FB_LUT) && fval == 1) mode = FB_INLINE; /* written as m=2 f=1 (m=4 f=1 for a UE4 LUT pipeline) */
         uint64_t h[STAGES_MAX];
         uint32_t n = 0;
         for (char *p = line; *p && n < STAGES_MAX;) {
@@ -2290,8 +2798,11 @@ static int load_stuck_file(const char *path)
             h[n++] = v;
             p = end;
         }
+        tls_inl_lut = lut_inl;
         add_stuck_x(h, n, mode, tries, crash, NULL);
+        tls_inl_lut = 0;
         if (ic && atoi(ic + 3) == 1) icb_mark(h, n, NULL);
+        if (fval == 2) inl_mark(h, n, NULL);
         if (ldkey) dkey_set(h, n, ldkey);
     }
     fclose(f);
@@ -2317,12 +2828,38 @@ static void stuck_report(const char *path)
     for (uint32_t k = 0; k < nstuck; k++) {
         unbuilt += stuck_mode[k] != FB_SLOW; /* m=5: built, by their longer limit or the ordinary one */
         if (stuck_n[k] > 1 && stuck_mode[k] == FB_LUT && stuck_tries[k] >= 2) lut_spun++;
-        if (stuck_n[k] > 1 && stuck_mode[k] == FB_SLOW && stuck_tries[k] >= 2) lut_spins_blocked = 1; /* a stand-in's retry built: slow, not spinning */
+    }
+    /* A LUT stand-in's retry that built (m=5, twice tried) means the shape is slow here, not spinning: the guard stays off. Only an
+     * entry of the LUT shape counts - one sharing a stage with a LUT entry; any other slow-built pipeline says nothing about it. */
+    for (uint32_t k = 0; k < nstuck && !lut_spins_blocked; k++) {
+        if (!(stuck_n[k] > 1 && stuck_mode[k] == FB_SLOW && stuck_tries[k] >= 2)) continue;
+        for (uint32_t j = 0; j < nstuck && !lut_spins_blocked; j++) {
+            if (stuck_mode[j] != FB_LUT) continue;
+            for (uint32_t a = 0; a < stuck_n[k] && !lut_spins_blocked; a++)
+                for (uint32_t b = 0; b < stuck_n[j]; b++)
+                    if (stuck[k][a] == stuck[j][b]) {
+                        lut_spins_blocked = 1;
+                        break;
+                    }
+        }
     }
     if (lut_spun && !lut_spins_blocked) {
         lut_spins = 1;
         VKB_WARN("UE4 colour-grading LUT pipelines get their neutral stand-in at once: this driver's compiler did not finish %u of "
                  "them with twice the limit either, none built (delete %s to compile them again)", lut_spun, path);
+    }
+    uint32_t inl = 0;
+    for (uint32_t j = 0; j < nstuck; j++) {
+        if (stuck_mode[j] != FB_INLINE || stuck_inl[j] != 3) continue;
+        inl++;
+        for (uint32_t k = 0; k < nstuck && !lut_inl_blocked; k++)
+            for (uint32_t a = 0; stuck_n[k] > 1 && stuck_mode[k] == FB_SLOW && stuck_tries[k] >= 2 && a < stuck_n[k]; a++)
+                for (uint32_t b = 0; b < stuck_n[j]; b++) lut_inl_blocked |= stuck[k][a] == stuck[j][b];
+    }
+    if (inl && lut_inl_may()) {
+        lut_inl = 1;
+        VKB_WARN("UE4 colour-grading LUT pipelines are built with every function inlined at once: %u of them ran out of time here and built "
+                 "that way (delete %s to compile them as they are)", inl, path);
     }
     stuck_applied = (int)unbuilt;
     if (unbuilt) VKB_WARN("%u pipeline(s) the driver never finished compiling get their fallback at once (%s, and stuck-pipelines of v0.5.6; delete both to retry them)", unbuilt, path);
@@ -2453,8 +2990,8 @@ typedef struct fb_build {
     VkPipelineShaderStageCreateInfo st[STAGES_MAX];
     VkShaderModule tmp[STAGES_MAX];
     uint32_t ntmp;
-    unsigned icb_loads; /* FB_ICB: loads rewritten */
-    uint32_t *icb_code; /* FB_ICB under =spinicb: the code the driver got */
+    unsigned icb_loads; /* FB_ICB: loads rewritten; FB_OPAQUE_LOOP: loop bounds made opaque */
+    uint32_t *icb_code; /* FB_ICB / FB_OPAQUE_LOOP under =spinicb / =spinloop: the code the driver got */
     size_t icb_size;
 } fb_build;
 
@@ -2598,6 +3135,78 @@ static int fb_stages(vkb_guard *g, VkDevice device, const VkPipelineShaderStageC
                 }
             }
             free(icb);
+            continue;
+        }
+        if (mode == FB_INLINE) {
+            size_t size = 0, rs = 0;
+            int own = 0;
+            unsigned calls = 0, funcs = 0;
+            const char *why = NULL;
+            uint32_t *code = stage_code(&st[i], h[i], &size, &own), *il = NULL;
+            int r = code ? vkb_spv_inline_all(code, size, &il, &rs, &calls, &funcs, &why) : 0;
+            if (own) free(code);
+            if (r < 0) VKB_INFO("compile fallback (inline) for stage h-%016llx: not possible (%s)", (unsigned long long)h[i], why ? why : "?");
+            if (r == 1) {
+                VkShaderModule m = fb_module(g, device, b, il, rs);
+                if (m) {
+                    b->st[i].module = m;
+                    b->st[i].pNext = NULL;
+                    changed = 1;
+                    VKB_INFO("compile fallback (inline) for stage h-%016llx: %u calls inlined, %u functions dropped", (unsigned long long)h[i], calls,
+                             funcs);
+                    if (test_crash == 25) { /* the host test looks at the code the driver gets */
+                        free(b->icb_code);
+                        b->icb_code = il, b->icb_size = rs, il = NULL;
+                    }
+                }
+            }
+            free(il);
+            continue;
+        }
+        if (mode == FB_UNGUARD) {
+            size_t size = 0, rs = 0;
+            int own = 0;
+            unsigned guards = 0;
+            const char *why = NULL;
+            uint32_t *code = stage_code(&st[i], h[i], &size, &own), *ug = NULL;
+            int r = code ? vkb_spv_robust_ssbo_undo(code, size, &ug, &rs, &guards, &why) : 0;
+            if (own) free(code);
+            if (r < 0) VKB_INFO("compile fallback (read guard) for stage h-%016llx: not possible (%s)", (unsigned long long)h[i], why ? why : "?");
+            if (r == 1) {
+                VkShaderModule m = fb_module(g, device, b, ug, rs);
+                if (m) {
+                    b->st[i].module = m;
+                    b->st[i].pNext = NULL;
+                    changed = 1;
+                    b->icb_loads += guards;
+                }
+            }
+            free(ug);
+            continue;
+        }
+        if (mode == FB_OPAQUE_LOOP) {
+            size_t size = 0, rs = 0;
+            int own = 0;
+            unsigned bounds = 0;
+            const char *why = NULL;
+            uint32_t *code = stage_code(&st[i], h[i], &size, &own), *lo = NULL;
+            int r = code ? vkb_spv_loopopaque(code, size, &lo, &rs, &bounds, &why) : 0;
+            if (own) free(code);
+            if (r < 0) VKB_INFO("compile fallback (opaque loop) for stage h-%016llx: not possible (%s)", (unsigned long long)h[i], why ? why : "?");
+            if (r == 1) {
+                VkShaderModule m = fb_module(g, device, b, lo, rs);
+                if (m) {
+                    b->st[i].module = m;
+                    b->st[i].pNext = NULL;
+                    changed = 1;
+                    b->icb_loads += bounds;
+                    if (test_crash == 24) { /* the host test looks at the code the driver gets */
+                        free(b->icb_code);
+                        b->icb_code = lo, b->icb_size = rs, lo = NULL;
+                    }
+                }
+            }
+            free(lo);
             continue;
         }
         if (mode != FB_RELAXED) continue;
@@ -2812,7 +3421,13 @@ static void watch_env(void)
         const char *iv = vkb_srv_env_global("VKBRIDGE_COMPILER_PARK_IDLE_S");
         if (iv && *iv && atof(iv) > 0) cpark_idle_s = atof(iv);
         __atomic_store_n(&cpark_on, !(pv && *pv == '0'), __ATOMIC_RELEASE);
+        const char *alv = vkb_srv_env_global("VKBRIDGE_DRIVER_CRASH_ALONE"), *pev = vkb_srv_env_global("VKBRIDGE_PARK_END");
+        alone_on = !(alv && *alv == '0');
+        park_end_on = !(pev && *pev == '0');
         if (pv && *pv == '0') VKB_INFO("driver compiler thread stop: off (VKBRIDGE_COMPILER_PARK=0): a fault on it ends the server, as before");
+        const char *av = vkb_srv_env_global("VKBRIDGE_DRIVER_ABORT");
+        __atomic_store_n(&dabort_on, !(av && *av == '0'), __ATOMIC_RELEASE);
+        if (av && *av == '0') VKB_INFO("driver abort in a compile: not contained (VKBRIDGE_DRIVER_ABORT=0): it ends the server, as before");
     }
     /* A real-time signal nobody else handles (ART and bionic keep the first few). */
     for (int s = SIGRTMIN + 4; s <= SIGRTMAX && !timeout_sig; s++) {
@@ -2910,10 +3525,10 @@ static watch_slot *watch_begin(guard_arm *arm, cjob *job, const char *call, uint
  * next runs clear (one stand-in run, one try). Nothing is written by a run that does not crash, and a kill
  * (SIGKILL: low memory, force stop) runs no handler: those leave no suspect.
  */
-void vkb_guard_crash_suspects(int sig, const char *lib, int in_call)
+void vkb_guard_crash_suspects(int sig, const char *lib, int in_call, int drv_abort)
 {
     if (sig != SIGSEGV && sig != SIGBUS && sig != SIGILL && sig != SIGFPE && sig != SIGABRT) return;
-    if (!crash_path[0] || guard_off > 0) return;
+    if (!crash_path[0] || guard_off > 0 || !bst_keep_on_file()) return;
     if (lib && strstr(lib, "vkbridge")) return;
     if (__atomic_load_n(&cpark_release, __ATOMIC_ACQUIRE)) return; /* a stopped compiler thread let go: written at its stop */
     pthread_t self = pthread_self();
@@ -2922,8 +3537,21 @@ void vkb_guard_crash_suspects(int sig, const char *lib, int in_call)
         if (slots[i].used && __atomic_load_n(&slots[i].pipe, __ATOMIC_ACQUIRE) && pthread_equal(slots[i].thread, self)) own = i;
     if (own < 0 && in_call) return;
     /* an abort (a player log: Scudo's 'internal map failure' inside a G925 pre-cache compile, on its runner) counts only on the
-     * thread that is inside the compile itself: the pc is libc's, the driver called it; an abort anywhere else is not a compile's */
-    if (sig == SIGABRT && own < 0) return;
+     * thread that is inside the compile itself: the pc is libc's, the driver called it; an abort anywhere else is not a compile's,
+     * unless the driver called it on a thread of its own (drv_abort: vkb_guard_driver_abort; then, as a fault there, every compile in
+     * flight is a suspect) */
+    if (sig == SIGABRT && own < 0 && !drv_abort) return;
+    /* on a thread of the driver's own: ONE compile in flight is the culprit (alone_on): for good, its fragment shader condemned */
+    int inflight = 0;
+    for (int i = 0; own < 0 && i < WATCH_SLOTS; i++) {
+        watch_slot *w = &slots[i];
+        if (!w->used || !__atomic_load_n(&w->pipe, __ATOMIC_ACQUIRE)) continue;
+        uint32_t n = w->nstages < STAGES_MAX ? w->nstages : STAGES_MAX;
+        int zero = !n;
+        for (uint32_t k = 0; k < n; k++) zero |= !w->key[k];
+        inflight += !zero;
+    }
+    int alone = own < 0 && inflight == 1 && alone_on;
     int fd = -1, marked = 0, again = 0, bfd = -1;
     uint64_t bev = 0;
     char said[400];
@@ -2938,7 +3566,7 @@ void vkb_guard_crash_suspects(int sig, const char *lib, int in_call)
         int zero = !n;
         for (uint32_t k = 0; k < n; k++) zero |= !w->key[k];
         if (zero) continue; /* a stage whose SPIR-V is not known: the list cannot match it */
-        int confirmed = w->trying;
+        int confirmed = w->trying || alone;
         int mode = pipe == 1 ? FB_STANDIN : FB_FAIL;
         char line[900];
         int o = 0;
@@ -2947,15 +3575,15 @@ void vkb_guard_crash_suspects(int sig, const char *lib, int in_call)
         stages_text(w->hash, w->stage, n, st, sizeof(st));
         if (o > 0 && o < (int)sizeof(line))
             o += snprintf(line + o, sizeof(line) - (size_t)o, " m=%d v=%d t=%d x=%d # %s: %s when the driver %s (signal %d, pc in %s), %s, stages %s\n", mode,
-                          STUCK_VERSION, confirmed ? RETRY_MAX : 1, confirmed ? 3 : 1, fb_names[mode], confirmed ? "asked again and in flight" : "in flight",
-                          sig == SIGABRT ? "aborted (an allocator's abort: Scudo ...)" : "crashed", sig, lib ? lib : "?", pipe == 1 ? "vkCreateGraphicsPipelines" : "vkCreateComputePipelines", st);
+                          STUCK_VERSION, confirmed ? RETRY_MAX : 1, confirmed ? 3 : 1, fb_names[mode], alone ? "the only compile in flight" : confirmed ? "asked again and in flight" : "in flight",
+                          sig == SIGABRT ? (drv_abort ? "aborted (its own abort)" : "aborted (an allocator's abort: Scudo ...)") : "crashed", sig, lib ? lib : "?", pipe == 1 ? "vkCreateGraphicsPipelines" : "vkCreateComputePipelines", st);
         if (o <= 0 || o >= (int)sizeof(line)) continue;
         if (fd < 0) fd = open(crash_path, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0644);
         if (fd < 0) break;
         if (write(fd, line, (size_t)o) != o) break;
         marked++;
         /* its fragment shader: one suspect event in bad-stages (condemned at a second, bst_*) */
-        if (pipe == 1 && bst_path[0] && __atomic_load_n(&bst_on, __ATOMIC_ACQUIRE) == 1) {
+        if (pipe == 1 && bst_path[0] && __atomic_load_n(&bst_on, __ATOMIC_ACQUIRE) == 1 && bst_keep_on_file()) {
             uint64_t part = 0, fs = bst_tess(w->stage, n) ? 0 : bst_split(w->hash, w->stage, n, &part);
             vkb_guard *gg = w->device < MAX_TABLES ? __atomic_load_n(&guards[w->device], __ATOMIC_ACQUIRE) : NULL;
             if (fs && gg) {
@@ -2965,13 +3593,14 @@ void vkb_guard_crash_suspects(int sig, const char *lib, int in_call)
                     bev = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
                 }
                 char bl[200];
-                int bo = snprintf(bl, sizeof(bl), "h-%016llx p-%016llx d-%016llx o=s e-%016llx # in flight at a crash on a driver thread\n",
-                                  (unsigned long long)fs, (unsigned long long)part, (unsigned long long)gg->dkey, (unsigned long long)bev);
+                int bo = snprintf(bl, sizeof(bl), "h-%016llx p-%016llx d-%016llx o=%c e-%016llx # %s at a crash on a driver thread\n",
+                                  (unsigned long long)fs, (unsigned long long)part, (unsigned long long)gg->dkey, alone ? 'c' : 's',
+                                  (unsigned long long)bev, alone ? "the only compile in flight" : "in flight");
                 if (bfd < 0) bfd = open(bst_path, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0644);
                 if (bfd >= 0 && bo > 0 && bo < (int)sizeof(bl) && write(bfd, bl, (size_t)bo) != bo) {}
             }
         }
-        again += confirmed;
+        again += confirmed && !alone;
         if (so < (int)sizeof(said) - 40) so += snprintf(said + so, sizeof(said) - (size_t)so, "%s%s", so ? "; " : "", st);
     }
     if (fd >= 0) close(fd);
@@ -2981,7 +3610,8 @@ void vkb_guard_crash_suspects(int sig, const char *lib, int in_call)
     int k = snprintf(msg, sizeof(msg),
                      "vkbridge-server E   %d pipeline compile(s) in flight at this crash marked as suspects in stuck-pipelines: the next start "
                      "gives them the stand-in at once%s (stages %s)\n",
-                     marked, again ? "; one asked again after an earlier crash keeps it for good" : "", said);
+                     marked, alone ? "; the only compile in flight: it keeps it for good and its fragment shader is condemned"
+                                   : again ? "; one asked again after an earlier crash keeps it for good" : "", said);
     vkb_crash_log_raw(msg, k > 0 && k < (int)sizeof(msg) ? (size_t)k : sizeof(msg) - 1);
 }
 
@@ -3007,9 +3637,9 @@ void vkb_guard_crash_suspects(int sig, const char *lib, int in_call)
  * ours), not inside a Vulkan call of the server, the pc in Arm's driver (host tests: outside the server). At most CPARK_MAX
  * threads; past that, as before. VKBRIDGE_COMPILER_PARK=0 or VKBRIDGE_NO_CRASH_GUARD=1: as before.
  */
-void vkb_guard_compiler_park(int sig, const void *addr, uintptr_t pc, const char *lib, const char *lib_name, uintptr_t lib_off)
+void vkb_guard_compiler_park(int sig, const void *addr, uintptr_t pc, const char *lib, const char *lib_name, uintptr_t lib_off, int drv_abort)
 {
-    if (sig != SIGSEGV && sig != SIGBUS) return;
+    if (sig != SIGSEGV && sig != SIGBUS && !(sig == SIGABRT && drv_abort)) return;
     if (__atomic_load_n(&cpark_on, __ATOMIC_ACQUIRE) != 1 || guard_off > 0) return;
     if (__atomic_load_n(&cpark_release, __ATOMIC_ACQUIRE)) return; /* let go: it dies as before */
     if (vkb_srv_current_cmd) return;                               /* a thread serving a request: not the driver's */
@@ -3017,8 +3647,8 @@ void vkb_guard_compiler_park(int sig, const void *addr, uintptr_t pc, const char
     prctl(PR_GET_NAME, name, 0, 0, 0);
     name[16] = 0;
     if (strcmp(name, "mali-compiler") != 0) return;
-    int driver = lib && strstr(lib, "mali") && !strstr(lib, "vkbridge");
-    if (!driver && (test_crash == 7 || test_crash == 10)) driver = lib && !strstr(lib, "vkbridge"); /* host tests: libc */
+    int driver = drv_abort || (lib && strstr(lib, "mali") && !strstr(lib, "vkbridge")); /* an abort: its caller was (drv_abort) */
+    if (!driver && (test_crash == 7 || test_crash == 10 || test_crash == 27)) driver = lib && !strstr(lib, "vkbridge"); /* host tests: libc */
     if (!driver) return;
     if (__atomic_add_fetch(&cpark_n, 1, __ATOMIC_ACQ_REL) > CPARK_MAX) return;
     struct timespec ts;
@@ -3026,12 +3656,17 @@ void vkb_guard_compiler_park(int sig, const void *addr, uintptr_t pc, const char
     __atomic_store_n(&cpark_at_ns, (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec, __ATOMIC_RELEASE);
     char line[600];
     int k = snprintf(line, sizeof(line),
-                     "vkbridge-server E driver compiler thread %ld \"%s\" faulted (signal %d, address %p, pc %p %s+0x%lx): stopped where "
+                     "vkbridge-server E driver compiler thread %ld \"%s\" faulted (signal %d%s, address %p, pc %p %s+0x%lx): stopped where "
                      "it is, the server goes on; the compiles in flight get their fallback (if the driver needs this thread, a compile "
                      "begun after it that sleeps %.0f s in the driver lets it die of its fault as before)\n",
-                     (long)syscall(SYS_gettid), name, sig, addr, (void *)pc, lib_name ? lib_name : "?", (unsigned long)lib_off,
-                     cpark_idle_s);
+                     (long)syscall(SYS_gettid), name, sig, drv_abort ? ": the driver's own abort" : "", addr, (void *)pc, lib_name ? lib_name : "?",
+                     (unsigned long)lib_off, cpark_idle_s);
     vkb_crash_log_raw(line, k > 0 && k < (int)sizeof(line) ? (size_t)k : sizeof(line) - 1);
+    if (drv_abort) { /* the driver's own words, if it left any (bionic's "abort message") */
+        char m[700];
+        int mk = vkb_crashctx_abort_message(m, sizeof(m));
+        if (mk > 0 && mk < (int)sizeof(m)) vkb_crash_log_raw(m, (size_t)mk);
+    }
     sigset_t all;
     sigfillset(&all);
     pthread_sigmask(SIG_BLOCK, &all, NULL);
@@ -3043,6 +3678,61 @@ void vkb_guard_compiler_park(int sig, const void *addr, uintptr_t pc, const char
     pthread_sigmask(SIG_SETMASK, &all, NULL); /* dies of its own signal next */
 }
 
+/*
+ * A driver that calls abort() inside a compile (player logs, Mali-G2-Ultra r56p0: crash-frame #00 libc.so (abort),
+ * #01 libGLES_mali.so, the same driver offset in every run, memory free; Steam's shader pre-cache reached it within 12 s of every
+ * start, games reached it too, and each ended every program): its own assertion, handled as a fault of the driver is. The abort's
+ * caller (vkb_crash_abort_caller, server_crashsym.c: the frame after abort()'s own) must be Arm's driver (a library named *mali*,
+ * not the server): an abort from libc itself (an allocator's heap check, Scudo, FORTIFY: a damaged heap) is never one, it ends the
+ * server as before. Then, from the crash handler:
+ *   - on the thread inside the compile (it owns the compile's watch slot): vkb_guard_abort_fault jumps back to the call's arm as a
+ *     contained fault does (the fallback, the stuck list; abort() blocked the other signals, the arm's sigsetjmp gives them back);
+ *   - on the driver's own "mali-compiler" thread: the compiles in flight are suspects and the thread is stopped where it is, as
+ *     after its fault (vkb_guard_compiler_park, with its rule that lets it die as before when the driver needs it);
+ *   - anywhere else: as before.
+ * Locks the driver held at its abort stay held, as at a contained fault. A device without such an abort runs none of this.
+ * After a contained one on the compiling thread the memory fault watchdog's stall rule runs (contained()): a later call stuck on a
+ * lock the abort left held ends its program, a second stuck program the server - never a silent freeze. A deterministic assertion
+ * is not asked again alone (crash_retry_may's retry would only abort a second time). The abort's message, if the driver left one,
+ * is quoted on the CONTAINED / stop line's detail.
+ * VKBRIDGE_DRIVER_ABORT=0 or VKBRIDGE_NO_CRASH_GUARD=1: as before. Host tests: a stand-in driver library (tests/fakemali_drv.c).
+ */
+int vkb_guard_driver_abort(const char *caller)
+{
+    if (!caller || __atomic_load_n(&dabort_on, __ATOMIC_ACQUIRE) != 1 || guard_off > 0) return 0;
+    const char *b = strrchr(caller, '/');
+    b = b ? b + 1 : caller;
+    /* never ours: the server, our layers (libVkLayer_malibridge_*), our host shims (libvkb_*) */
+    return strstr(b, "mali") != NULL && !strstr(b, "vkbridge") && !strstr(b, "malibridge") && !strstr(b, "vkb_");
+}
+
+/* Before the stack walk (crash handler, every SIGABRT): only plain loads and one prctl. 1 when an abort here could be the driver's
+ * own as vkb_guard_driver_abort takes it: the switch on, the guard on, and this thread inside a pipeline compile (it owns a compile
+ * slot) or the driver's "mali-compiler" thread outside any request of the server. Any other abort is left to the old path untouched
+ * (its crash line and suspects first, nothing walked before them). */
+int vkb_guard_driver_abort_may(void)
+{
+    if (__atomic_load_n(&dabort_on, __ATOMIC_ACQUIRE) != 1 || guard_off > 0) return 0;
+    pthread_t self = pthread_self();
+    for (int i = 0; i < WATCH_SLOTS; i++)
+        if (slots[i].used && __atomic_load_n(&slots[i].pipe, __ATOMIC_ACQUIRE) && pthread_equal(slots[i].thread, self)) return 1;
+    if (vkb_srv_current_cmd) return 0;
+    char name[17] = "";
+    prctl(PR_GET_NAME, name, 0, 0, 0);
+    name[16] = 0;
+    return strcmp(name, "mali-compiler") == 0;
+}
+
+void vkb_guard_abort_fault(int sig, void *addr, int code, uintptr_t pc, void *uc)
+{
+    pthread_t self = pthread_self();
+    for (int i = 0; i < WATCH_SLOTS; i++)
+        if (slots[i].used && __atomic_load_n(&slots[i].pipe, __ATOMIC_ACQUIRE) && pthread_equal(slots[i].thread, self)) {
+            vkb_guard_fault(sig, addr, code, pc, uc); /* returns when no arm takes it */
+            return;
+        }
+}
+
 /* What the compile watchdog does about a stop, each tick (watch_lock held): the stop's suspects (taken here, written by
  * cpark_after), the cut of the compiles in flight at it, the stall rule. */
 #define CPARK_KEYS 16
@@ -3050,6 +3740,7 @@ static uint64_t cpark_key[CPARK_KEYS][STAGES_MAX];
 static uint32_t cpark_kn[CPARK_KEYS];
 static uint64_t cpark_kfs[CPARK_KEYS], cpark_kpart[CPARK_KEYS], cpark_kdkey[CPARK_KEYS];
 static int cpark_kmode[CPARK_KEYS], cpark_kx[CPARK_KEYS], cpark_nkeys, cpark_new, cpark_cut, cpark_said_cut, cpark_let_go;
+static int cpark_alone; /* the stop's suspects were ONE compile in flight (VKBRIDGE_DRIVER_CRASH_ALONE): certain, for good */
 static double cpark_stuck_el;
 static char cpark_stuck_call[64];
 static void cpark_tick(double now)
@@ -3061,6 +3752,7 @@ static void cpark_tick(double now)
     if (n != cpark_seen) {
         cpark_seen = n;
         cpark_new = 1;
+        int k0 = cpark_nkeys;
         for (int i = 0; i < WATCH_SLOTS; i++) {
             watch_slot *w = &slots[i];
             if (!w->used || w->start > pat) continue;
@@ -3078,6 +3770,8 @@ static void cpark_tick(double now)
                 }
             }
         }
+        cpark_alone = alone_on && cpark_nkeys - k0 == 1;
+        if (cpark_alone) cpark_kx[k0] = 3;
     }
     if (now - pat >= 0.5)
         for (int i = 0; i < WATCH_SLOTS; i++) {
@@ -3142,8 +3836,9 @@ static void cpark_after(void)
     snprintf(call, sizeof(call), "%s", cpark_stuck_call);
     pthread_mutex_unlock(&watch_lock);
     if (fresh) {
-        for (int i = 0; i < nk; i++) add_stuck_x(key[i], kn[i], km[i], 1, kx[i], NULL); /* this run: suspects (the file has them) */
-        for (int i = 0; i < nk; i++) bst_suspect(kfs[i], kpart[i], kdk[i], kev);           /* their fragment shaders: one event */
+        int alone_now = nk == 1 && cpark_alone; /* the only compile in flight: for good in this run too (no try: RETRY_MAX) */
+        for (int i = 0; i < nk; i++) add_stuck_x(key[i], kn[i], km[i], alone_now ? RETRY_MAX : 1, kx[i], NULL); /* this run: suspects (the file has them) */
+        for (int i = 0; i < nk; i++) bst_suspect(kfs[i], kpart[i], kdk[i], kev, alone_now); /* one event; alone: certain */
         VKB_ERR("driver compiler thread stopped (%d in the process): %d pipeline compile(s) in flight at its fault are crash suspects "
                 "in this run too; their callers get the fallback now; a call stuck behind what it held ends its program (memory "
                 "fault watchdog); a compile begun after it that sleeps %.0f s in the driver (or stays %.0f s without a CPU clock) lets it "
@@ -3159,6 +3854,26 @@ static void cpark_after(void)
                 "needs its compiler thread; it now dies of its fault as it would have", call, el);
         __atomic_store_n(&cpark_release, 1, __ATOMIC_RELEASE);
     }
+}
+
+/* F2a (VKBRIDGE_PARK_END): a contained fault in a program's own compile after the driver's compiler thread was stopped: its
+ * compiles are broken from then on; the program is ended with the notice (once per program; infra never), not left to crash on */
+static void park_end_check(vkb_guard *g, int mine)
+{
+    static int ended_pid;
+    if (!park_end_on || vkb_bg_compile || !g || !g->t || !g->t->proc || g->t->proc->pid <= 0) return;
+    if (!__atomic_load_n(&cpark_at_ns, __ATOMIC_ACQUIRE) || __atomic_load_n(&cpark_release, __ATOMIC_ACQUIRE)) return;
+    const vkb_srv_proc *pr = g->t->proc;
+    if (cap_infra(pr->comm) || __atomic_load_n(&ended_pid, __ATOMIC_ACQUIRE) == pr->pid) return;
+    if (__atomic_exchange_n(&cap_ending, 1, __ATOMIC_ACQ_REL)) return;
+    char why[120];
+    snprintf(why, sizeof why, "its compiles fault after the driver's compiler thread was stopped (%d on this device)", mine);
+    if (cap_end_start(pr, pr->pid, mine, why)) {
+        __atomic_store_n(&ended_pid, pr->pid, __ATOMIC_RELEASE);
+        VKB_ERR("  driver compiler thread stopped and this program's compile faulted after it: the program is ended with a notice "
+                "(VKBRIDGE_PARK_END=0: it runs on)");
+    } else
+        __atomic_store_n(&cap_ending, 0, __ATOMIC_RELEASE);
 }
 
 /* Before the arm goes out of scope: a signal already on its way finds timed_out unset on the next
@@ -3566,10 +4281,12 @@ static int cj_run(cj_runner *rn, cjob *j)
         if (j->compute) {
             const VkComputePipelineCreateInfo *ci = j->infos;
             if (!(j->n && test_noopt_spared(ci[0].flags))) test_fault(&ci[0].stage, j->n, sizeof(*ci));
+            test_fbstage(ci, j->n, sizeof(*ci), 1);
             r = j->comp(j->device, j->cache, j->n, ci, j->a, j->out);
         } else {
             const VkGraphicsPipelineCreateInfo *ci = j->infos;
             for (uint32_t i = 0; i < j->n; i++) test_fault(ci[i].pStages, ci[i].stageCount, sizeof(*ci[i].pStages));
+            test_fbstage(ci, j->n, sizeof(*ci), 0);
             r = j->gfx(j->device, j->cache, j->n, ci, j->a, j->out);
         }
         j->in_driver = 0;
@@ -4113,6 +4830,7 @@ static int pcc_try(vkb_guard *g, int compute, VkDevice device, VkPipelineCache c
     w = watch_begin(&arm, NULL, call, g->t->id, tls_limit > 0 ? tls_limit : g->limit, h, stg, nh, st, nst, key, compute ? 2 : 1);
     vkb_pcc_try = 1;
     VkPipeline p = VK_NULL_HANDLE;
+    test_fbstage(j->infos, 1, compute ? sizeof(VkComputePipelineCreateInfo) : sizeof(VkGraphicsPipelineCreateInfo), compute);
     VkResult r = compute ? g->compute(device, cache, 1, j->infos, a, &p) : g->gfx(device, cache, 1, j->infos, a, &p);
     if (test == 2) {
         struct timespec ts = {0, 25 * 1000000L};
@@ -4229,8 +4947,12 @@ static int compiles_in_flight(uint32_t dev)
 /* the deferred crash counts after all */
 static int crash_retry_strike(vkb_guard *g)
 {
-    int dup;
-    return strike_add(g, &dup);
+    int dup, sernow;
+    int s = strike_add(g, &dup, &sernow, 1);
+    if (sernow)
+        VKB_WARN("device %u: a contained compile crash: one pipeline compile at a time on this device from now on (the others wait before "
+                 "the driver; a crash of one in flight with it counts once)", g->t->id);
+    return s;
 }
 
 typedef struct crash_retry {
@@ -4266,8 +4988,8 @@ static int crash_retry_begin(vkb_guard *g, crash_retry *c, const char *call, con
     if (others) {
         solo_release(g);
         int s = crash_retry_strike(g);
-        VKB_ERR("  retry after the crash: not asked, %d other compile(s) still in flight on device %u after %.1f s: the call fails (%d of %d "
-                "toward poisoning the device%s)", others, g->t->id, c->waited, s, POISON_AT, g->poisoned ? "; device poisoned: no more pipelines on it" : "");
+        VKB_ERR("  retry after the crash: not asked, %d other compile(s) still in flight on device %u after %.1f s: the call fails (%d counted "
+                "on the device%s)", others, g->t->id, c->waited, s, g->poisoned ? "; device poisoned: no more pipelines on it" : "");
         return 0;
     }
     c->c0 = __atomic_load_n(&g->crashes, __ATOMIC_RELAXED);
@@ -4285,17 +5007,17 @@ static int crash_retry_end(vkb_guard *g, crash_retry *c, VkResult r, int timed)
     solo_release(g);
     if (r == VK_SUCCESS) {
         VKB_WARN("  retry after the crash: built in %.0f ms, alone on device %u (waited %.0f ms for the compiles in flight): the crash is not "
-                 "counted (%d of %d toward poisoning the device)", ms, g->t->id, wms, __atomic_load_n(&g->strikes, __ATOMIC_RELAXED), POISON_AT);
+                 "counted (%d counted on the device)", ms, g->t->id, wms, __atomic_load_n(&g->strikes, __ATOMIC_RELAXED));
         return 0;
     }
     if (again) { /* its own contained() counted it */
-        VKB_ERR("  retry after the crash: crashed again, alone on device %u: the call fails (%d of %d toward poisoning the device)", g->t->id,
-                __atomic_load_n(&g->strikes, __ATOMIC_RELAXED), POISON_AT);
+        VKB_ERR("  retry after the crash: crashed again, alone on device %u: the call fails (%d counted on the device)", g->t->id,
+                __atomic_load_n(&g->strikes, __ATOMIC_RELAXED));
         return 0;
     }
     int s = crash_retry_strike(g);
-    VKB_ERR("  retry after the crash: %s in %.0f ms on device %u: %s (%d of %d toward poisoning the device%s)", timed ? "timed out" : "failed",
-            ms, g->t->id, timed ? "its fallbacks, as any compile that never ends" : "the call fails", s, POISON_AT,
+    VKB_ERR("  retry after the crash: %s in %.0f ms on device %u: %s (%d counted on the device%s)", timed ? "timed out" : "failed",
+            ms, g->t->id, timed ? "its fallbacks, as any compile that never ends" : "the call fails", s,
             g->poisoned ? "; device poisoned: no more pipelines on it" : "");
     return 1;
 }
@@ -4358,12 +5080,13 @@ __attribute__((noinline)) static VkResult armed_gfx(vkb_guard *g, VkDevice devic
             }
             if (fa.sig && tess_first(g, n, stg, nh)) return tess_crash(g, &fa, device, cache, infos, a, out, h, stg, nh, timed);
             if (fa.sig) {
-                int defer = crash_retry_may(g, n, key);
+                int defer = fa.sig != SIGABRT && crash_retry_may(g, n, key); /* a driver abort: not again */
                 contained(g, "vkCreateGraphicsPipelines", &fa, defer);
                 for (uint32_t i = 0; i < n; i++)
                     for (uint32_t s = 0; s < infos[i].stageCount; s++) log_stage(&infos[i].pStages[s], i, n);
                 if (defer) return gfx_crash_retry(g, device, cache, infos, a, out, h, stg, nh, timed, key);
                 if (n == 1 && (!tls_solo || !g->vss)) bst_contained(g, h, stg, nh); /* with the vertex stand-in on: a solo retry's is gfx_crash_retry's call */
+                if (n == 1) crash_list(g, key, nh, h, stg);
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
             for (uint32_t i = 0; rr == VK_SUCCESS && out && i < n; i++) vkb_ll_pipeline(out[i], h, stg, n == 1 ? nh : 0, 0, n == 1 ? stages_write(h, nh) : -1);
@@ -4385,7 +5108,7 @@ __attribute__((noinline)) static VkResult armed_gfx(vkb_guard *g, VkDevice devic
         } else if (tess_first(g, n, stg, nh)) {
             return tess_crash(g, &arm, device, cache, infos, a, out, h, stg, nh, timed);
         } else {
-            int defer = crash_retry_may(g, n, key);
+            int defer = arm.sig != SIGABRT && crash_retry_may(g, n, key); /* a driver abort: not again */
             contained(g, "vkCreateGraphicsPipelines", &arm, defer);
             for (uint32_t i = 0; i < n; i++)
                 for (uint32_t s = 0; s < infos[i].stageCount; s++) log_stage(&infos[i].pStages[s], i, n);
@@ -4394,6 +5117,7 @@ __attribute__((noinline)) static VkResult armed_gfx(vkb_guard *g, VkDevice devic
                 return gfx_crash_retry(g, device, cache, infos, a, out, h, stg, nh, timed, key);
             }
             if (n == 1 && (!tls_solo || !g->vss)) bst_contained(g, h, stg, nh);
+            if (n == 1) crash_list(g, key, nh, h, stg);
         }
         for (uint32_t i = 0; out && i < n; i++) out[i] = VK_NULL_HANDLE;
         return VK_ERROR_INITIALIZATION_FAILED;
@@ -4401,6 +5125,7 @@ __attribute__((noinline)) static VkResult armed_gfx(vkb_guard *g, VkDevice devic
     tls_arm = &arm;
     w = watch_begin(&arm, NULL, "vkCreateGraphicsPipelines", g->t->id, late_lim(tls_limit > 0 ? tls_limit : g->limit), h, stg, nh, n ? infos[0].pStages : NULL, n ? infos[0].stageCount : 0, key, 1);
     for (uint32_t i = 0; i < n; i++) test_fault(infos[i].pStages, infos[i].stageCount, sizeof(*infos[i].pStages));
+    test_fbstage(infos, n, sizeof(*infos), 0);
     VkResult r = g->gfx(device, cache, n, infos, a, out);
     tls_arm = arm.prev;
     watch_end(w);
@@ -4471,7 +5196,9 @@ static VkResult try_fallback(vkb_guard *g, VkDevice device, VkPipelineCache cach
     ci.pStages = b.st;
     unsigned c0 = tls_contained;
     tls_variant = 1;
+    if (mode == FB_INLINE) tls_fb_code = b.icb_code, tls_fb_size = b.icb_size; /* =spincall host test: the code the driver gets */
     VkResult r = armed_gfx(g, device, cache, 1, &ci, a, out, h, stg, nh, timed, NULL);
+    if (mode == FB_INLINE) tls_fb_code = NULL, tls_fb_size = 0;
     tls_variant = 0;
     fb_free(g, device, &b);
     VKB_WARN("compile fallback (%s) for stages h-%016llx...: %s", fb_names[mode], (unsigned long long)(nh ? h[0] : 0),
@@ -4629,7 +5356,7 @@ static VkResult tess_crash(vkb_guard *g, const guard_arm *arm, VkDevice device, 
                                            : VK_ERROR_INITIALIZATION_FAILED;
     if (r != VK_SUCCESS && tls_tess_held) {
         int s = crash_retry_strike(g); /* the held crash counts after all */
-        VKB_ERR("  the tessellation stand-in was not built: the crash counts (%d of %d toward poisoning the device%s)", s, POISON_AT,
+        VKB_ERR("  the tessellation stand-in was not built: the crash counts (%d counted on the device%s)", s,
                 g->poisoned ? "; device poisoned: no more pipelines on it" : "");
     }
     tls_tess_held = 0;
@@ -4815,7 +5542,7 @@ static void cap_device(vkb_guard *g, vkb_srv_table *t)
         if (!f.shaderClipDistance || vkb_emu_faked("clip")) g->lacks |= VKB_SPVCAP_CLIP;
         if (!f.shaderCullDistance || vkb_emu_faked("cull")) g->lacks |= VKB_SPVCAP_CULL;
         if (!f.shaderFloat64) g->lacks |= VKB_SPVCAP_F64;
-        if (!f.shaderInt64) g->lacks |= VKB_SPVCAP_I64;
+        if (!f.shaderInt64 || vkb_emu_faked("int64")) g->lacks |= VKB_SPVCAP_I64;
         if (!f.shaderInt16) g->lacks |= VKB_SPVCAP_I16;
         if (!f.geometryShader) g->lacks |= VKB_SPVCAP_GEOM;
         if (!f.tessellationShader) g->lacks |= VKB_SPVCAP_TESS;
@@ -4828,13 +5555,20 @@ static void cap_device(vkb_guard *g, vkb_srv_table *t)
         if (!f.shaderStorageImageWriteWithoutFormat) g->lacks |= VKB_SPVCAP_WRITE_NOFMT;
     }
     g->refuse = cap_gate == 3 ? 0 : cap_gate == 2 ? g->lacks : g->lacks & (VKB_SPVCAP_CLIP | VKB_SPVCAP_CULL);
+    /* shaderInt64 reported to DXVK without the driver having it (VKB_EMU_INT64, server_emu.c): a module that
+     * declares Int64 anyway is refused here, never handed to a driver that cannot take it */
+    const char *i64 = vkb_srv_env("VKBRIDGE_EMU_INT64");
+    int int64_emu = (g->lacks & VKB_SPVCAP_I64) && vkb_emu_int64_for(t) && !(i64 && !strcmp(i64, "0"));
+    if (int64_emu && cap_gate != 3) g->refuse |= VKB_SPVCAP_I64;
     for (size_t i = 0; i < sizeof(cap_dyn) / sizeof(cap_dyn[0]) && g->ndyn < sizeof(g->dyn) / sizeof(g->dyn[0]); i++)
         if (!*(void *const *)((const char *)&t->real + cap_dyn[i].setter)) g->dyn[g->ndyn++] = cap_dyn[i].state;
     if (g->lacks) {
         char txt[600];
         vkb_spv_caps_text(g->lacks, txt, sizeof(txt));
         VKB_INFO("capability check: device %u's driver lacks %s; %s", t->id, txt,
-                 g->refuse ? "a pipeline that still asks for clip/cull distances at the driver is refused" : "said, not refused");
+                 !g->refuse ? "said, not refused"
+                 : (g->refuse & VKB_SPVCAP_I64) && cap_gate != 2 ? "a pipeline that still asks for clip/cull distances or Int64 (reported to DXVK) at the driver is refused"
+                 : "a pipeline that still asks for clip/cull distances at the driver is refused");
     }
 }
 
@@ -4896,6 +5630,34 @@ static VkResult compute_guarded(VkDevice device, VkPipelineCache cache, uint32_t
 
 static VkResult gfx_guarded_in(VkDevice device, VkPipelineCache cache, uint32_t n, const VkGraphicsPipelineCreateInfo *infos,
                                const VkAllocationCallbacks *a, VkPipeline *out);
+
+/* VKBRIDGE_COMPILE_SERIAL=1: a top-level pipeline create of the device waits until no other is inside (gd_Create*Pipelines);
+ * a create made from inside one on the same thread (a layer's helper, the guard's retry or stand-in) passes. Returns 1 if this
+ * call took the device's turn (serial_leave gives it back). A compile the watchdog interrupted stays in the driver on its
+ * runner after its create returned: the next create may meet it there (as without the switch). Also on from a device's first
+ * counted contained crash (strike_add). */
+static int serial_enter(vkb_guard *g)
+{
+    if (!g || !__atomic_load_n(&g->serial, __ATOMIC_ACQUIRE) || tls_serial) return 0;
+    if (pthread_mutex_trylock(&g->serial_mu)) {
+        double t0 = mono_s();
+        pthread_mutex_lock(&g->serial_mu);
+        double w = mono_s() - t0;
+        g->serial_wait_s += w; /* under the lock */
+        if (g->serial_waits++ == 0)
+            VKB_INFO("device %u: %s: a pipeline create waited %.0f ms for another of the device's (logged once; totals at the device's end)",
+                     g->t->id, g->serial_auto ? "serial after a contained crash" : "VKBRIDGE_COMPILE_SERIAL", w * 1000);
+    }
+    tls_serial = 1;
+    return 1;
+}
+static void serial_leave(vkb_guard *g, int held)
+{
+    if (!held) return;
+    tls_serial = 0;
+    pthread_mutex_unlock(&g->serial_mu);
+}
+
 /* the pipeline this thread handles (strike_add, try_fallback) is gfx_guarded_in's for its time, then the caller's again */
 static VkResult gfx_guarded(VkDevice device, VkPipelineCache cache, uint32_t n, const VkGraphicsPipelineCreateInfo *infos,
                             const VkAllocationCallbacks *a, VkPipeline *out)
@@ -4917,9 +5679,9 @@ static VkResult gfx_guarded_in(VkDevice device, VkPipelineCache cache, uint32_t 
 {
     vkb_guard *g = find(device);
     if (!g) return VK_ERROR_INITIALIZATION_FAILED;
-    if (g->poisoned) {
+    if (g->poisoned) { /* -3, as any one pipeline that failed: DEVICE_LOST made vkd3d-proton / DXVK take the device as gone */
         for (uint32_t i = 0; out && i < n; i++) out[i] = VK_NULL_HANDLE;
-        return VK_ERROR_DEVICE_LOST;
+        return VK_ERROR_INITIALIZATION_FAILED;
     }
     if (cap_active(g)) {
         unsigned char small[16], *ref = n <= 16 ? small : calloc(n, 1);
@@ -4939,6 +5701,7 @@ static VkResult gfx_guarded_in(VkDevice device, VkPipelineCache cache, uint32_t 
     }
     if (!armable()) {
         for (uint32_t i = 0; i < n; i++) test_fault(infos[i].pStages, infos[i].stageCount, sizeof(*infos[i].pStages));
+        test_fbstage(infos, n, sizeof(*infos), 0);
         return g->gfx(device, cache, n, infos, a, out);
     }
     uint64_t h[STAGES_MAX], key[STAGES_MAX];
@@ -4950,6 +5713,34 @@ static VkResult gfx_guarded_in(VkDevice device, VkPipelineCache cache, uint32_t 
     int timed = 0;
     VkResult r;
     int known = tls_retrying || is_healed(key, nh) ? 0 : is_stuck(key, nh);
+    if (known && (known - 1 == FB_STANDIN || (known - 1 == FB_LUT && !__atomic_load_n(&lut_inl_cut, __ATOMIC_ACQUIRE))) && n == 1 &&
+        !tls_retrying && inline_on() && !crash_of(key, nh) && !inl_failed(key, nh)) {
+        /* a listed stand-in pipeline (m=2, the driver never finished it; or m=4, a UE4 LUT that got the neutral LUT,  12-10) is
+         * asked once with every function inlined (FB_INLINE): built, it is kept that way (m=2 / m=4 f=1); not built, f=2 and the list's
+         * usual handling */
+        int lut = known - 1 == FB_LUT;
+        char stx[400];
+        stages_text(h, stg, nh, stx, sizeof(stx));
+        r = try_fallback(g, device, cache, infos, a, out, h, stg, nh, FB_UNGUARD, &timed); /* compiles nothing without the bridge's read guard */
+        if (r == VK_SUCCESS) {
+            VKB_WARN("pipeline (stages %s) got a stand-in in an earlier run: built without its read guard (its own shaders), kept that way", stx);
+            remember("vkCreateGraphicsPipelines", h, key, stg, nh, FB_UNGUARD);
+            return r;
+        }
+        VKB_WARN("pipeline (stages %s) got the %s stand-in in an earlier run: asked with every function inlined first", stx,
+                 lut ? "neutral colour-grading LUT" : "constant-colour");
+        if (!timed) r = try_fallback(g, device, cache, infos, a, out, h, stg, nh, FB_INLINE, &timed);
+        if (r == VK_SUCCESS) {
+            VKB_WARN("  built with every function inlined (its own shaders): kept that way");
+            tls_inl_lut = lut;
+            remember("vkCreateGraphicsPipelines", h, key, stg, nh, FB_INLINE);
+            tls_inl_lut = 0;
+            return r;
+        }
+        if (lut && timed) __atomic_store_n(&lut_inl_cut, 1, __ATOMIC_RELEASE); /* an inlined LUT that hangs too: no more of those this run */
+        for (uint32_t i = 0; out && i < n; i++) out[i] = VK_NULL_HANDLE;
+        inl_mark(key, nh, "vkCreateGraphicsPipelines: with every function inlined it did not build either (f=2)");
+    }
     if (known) {
         int mode = known - 1;
         /* UE4's CombineLUTs (a colour-grading LUT) that timed out in an earlier run got its neutral stand-in, and
@@ -4987,7 +5778,20 @@ static VkResult gfx_guarded_in(VkDevice device, VkPipelineCache cache, uint32_t 
             }
             tls_limit = lim;
             tls_trying = 1;
-            r = armed_gfx(g, device, cache, 1, infos, a, out, h, stg, nh, &timed, key);
+            r = VK_ERROR_INITIALIZATION_FAILED;
+            if (!cx && !slow) { /* without the bridge's read guard first (compiles nothing when no stage has one) */
+                r = try_fallback(g, device, cache, infos, a, out, h, stg, nh, FB_UNGUARD, &timed);
+                if (r == VK_SUCCESS) {
+                    tls_trying = 0;
+                    tls_limit = 0;
+                    if (mode == FB_STANDIN) __atomic_store_n(&retry_busy, 0, __ATOMIC_RELEASE);
+                    VKB_WARN("  built without its read guard, in %.1f s: built that way from now on (stuck-pipelines m=11)", mono_s() - t0);
+                    snprintf(note, sizeof(note), "vkCreateGraphicsPipelines, stages %s, built without its read guard", stx);
+                    add_stuck(key, nh, FB_UNGUARD, 1, note);
+                    return r;
+                }
+            }
+            if (!timed) r = armed_gfx(g, device, cache, 1, infos, a, out, h, stg, nh, &timed, key);
             tls_trying = 0;
             tls_limit = 0;
             if (mode == FB_STANDIN) __atomic_store_n(&retry_busy, 0, __ATOMIC_RELEASE);
@@ -5084,10 +5888,34 @@ static VkResult gfx_guarded_in(VkDevice device, VkPipelineCache cache, uint32_t 
      * stand-in at once instead of after a timeout (before the
      * geometry fold: the spin is the worse failure). */
     int spins = __atomic_load_n(&lut_spins, __ATOMIC_ACQUIRE), cut = __atomic_load_n(&lut_cut, __ATOMIC_ACQUIRE);
-    if (n == 1 && (vkb_probe_flag(VKB_PROBE_FLAG_LUT_NOW) || spins || cut) && is_lut_pipeline(infos, h, nh)) {
-        r = try_fallback(g, device, cache, infos, a, out, h, stg, nh, FB_LUT, &timed);
+    int lut_now = vkb_probe_flag(VKB_PROBE_FLAG_LUT_NOW) || spins || cut;
+    if (n == 1 && (lut_now || (__atomic_load_n(&lut_inl, __ATOMIC_ACQUIRE) && lut_inl_may())) && is_lut_pipeline(infos, h, nh)) {
+        int itimed = 0;
+        /*  12-10: asked with every function inlined first (Stray's CombineLUTs sets: the original TIMEOUT on the G925 tablet, inlined
+         * 144 ms, probe round 5) - its real colour grading; until an inlined LUT runs out of time too in this run (lut_inl_cut) */
+        if (inline_on() && !inl_failed(key, nh) && !__atomic_load_n(&lut_inl_cut, __ATOMIC_ACQUIRE)) {
+            r = try_fallback(g, device, cache, infos, a, out, h, stg, nh, FB_INLINE, &itimed);
+            if (r == VK_SUCCESS) {
+                VKB_ONCE(VKB_LOG_WARN, "UE4 colour-grading LUT pipeline built with every function inlined instead of its neutral stand-in "
+                                       "(its own colour grading; VKBRIDGE_COMPILE_INLINE=0: the stand-in) (logged once)");
+                tls_inl_lut = 1;
+                remember("vkCreateGraphicsPipelines", h, key, stg, nh, FB_INLINE);
+                tls_inl_lut = 0;
+                return r;
+            }
+            for (uint32_t i = 0; out && i < n; i++) out[i] = VK_NULL_HANDLE;
+            if (itimed) __atomic_store_n(&lut_inl_cut, 1, __ATOMIC_RELEASE);
+        }
+        /* known by lut_inl alone: the neutral one only once an inlined LUT ran out of time too; else (nothing to inline) the driver below */
+        r = lut_now || __atomic_load_n(&lut_inl_cut, __ATOMIC_ACQUIRE)
+                ? try_fallback(g, device, cache, infos, a, out, h, stg, nh, FB_LUT, &timed) : VK_ERROR_INITIALIZATION_FAILED;
         if (r == VK_SUCCESS) {
-            if (spins || cut) {
+            if (!lut_now) {
+                VKB_ONCE(VKB_LOG_WARN, "UE4 colour-grading LUT pipeline not seen before built with its neutral stand-in: the inlined form of one "
+                                       "ran out of time in this run too (logged once)");
+                remember("vkCreateGraphicsPipelines", h, key, stg, nh, FB_LUT);
+                if (itimed) inl_mark(key, nh, "vkCreateGraphicsPipelines: with every function inlined it did not build either (f=2)");
+            } else if (spins || cut) {
                 VKB_ONCE(VKB_LOG_WARN, "UE4 colour-grading LUT pipeline not seen before built with its neutral stand-in at once: %s (logged once)",
                          spins ? "this driver's compiler spun on the shape with twice the limit" : "another LUT pipeline timed out in this run");
                 if (!spins) remember("vkCreateGraphicsPipelines", h, key, stg, nh, FB_LUT); /* retried once in a later run, as a timed-out one */
@@ -5126,15 +5954,22 @@ static VkResult gfx_guarded_in(VkDevice device, VkPipelineCache cache, uint32_t 
         for (uint32_t i = 0; out && i < n; i++) out[i] = VK_NULL_HANDLE;
         return VK_ERROR_INITIALIZATION_FAILED;
     }
+    /* before the slot is given back: a LUT pipeline that waited for it is asked inlined first, no wait of its own. Not after a time-out
+     * of a device whose cache wedged the driver (add_stuck_x). Taken back below when the inlined form is not what built this one. */
+    int lut = n == 1 && is_lut_pipeline(infos, h, nh) && !vkb_pcache_aside(vkb_srv_current_table());
+    int lut_set = lut && lut_inl_may() && !__atomic_exchange_n(&lut_inl, 1, __ATOMIC_ACQ_REL);
     vkb_compile_gate_drop(); /* interrupted: its fallbacks and stand-in never hold a compile-gate slot (the G720 tablet froze behind 3 such) */
     tls_retry_cut = 1;
     /* The driver never finished: the fallbacks. By default only fragment-level ones - on the G925
      * the geometry fold and float_controls2 stripping did not help (each costs a timeout) - the
      * best picture first; VKBRIDGE_COMPILE_FALLBACKS=gsfold,fc2 tries those before them. */
-    int order[6], norder = 0;
+    int order[7], norder = 0;
+    if (n == 1) order[norder++] = FB_UNGUARD; /* nothing is compiled when no stage has the bridge's read guard: the real picture */
     const char *extra = vkb_srv_env("VKBRIDGE_COMPILE_FALLBACKS");
     if (extra && strstr(extra, "gsfold")) order[norder++] = FB_NOGS;
     if (extra && strstr(extra, "fc2")) order[norder++] = FB_RELAXED;
+    int inl_tried = 0, inl_built = 0;
+    if (inline_on() && n == 1) order[norder++] = FB_INLINE, inl_tried = 1; /* the same code without calls first: the real picture */
     order[norder++] = FB_LUT;
     order[norder++] = FB_STANDIN;
     for (int k = 0; n == 1 && k < norder; k++) {
@@ -5144,11 +5979,18 @@ static VkResult gfx_guarded_in(VkDevice device, VkPipelineCache cache, uint32_t 
                     order[k] == FB_STANDIN ? " (its draws are wrong; the game goes on)"
                     : order[k] == FB_LUT    ? " (no colour grading; the picture keeps its content)"
                                             : "");
+            inl_built = order[k] == FB_INLINE;
+            if (lut && inl_built && lut_inl_may()) __atomic_store_n(&lut_inl, 1, __ATOMIC_RELEASE);
+            else if (lut_set) __atomic_store_n(&lut_inl, 0, __ATOMIC_RELEASE);
+            tls_inl_lut = inl_built && is_lut_pipeline(infos, h, nh); /* written m=4 f=1: an older build gives the neutral LUT */
             remember("vkCreateGraphicsPipelines", h, key, stg, nh, order[k]);
+            tls_inl_lut = 0;
+            if (inl_tried && !inl_built && order[k] != FB_UNGUARD) inl_mark(key, nh, "vkCreateGraphicsPipelines: built with every function inlined it was not either (f=2)");
             if (order[k] == FB_LUT) __atomic_store_n(&lut_cut, 1, __ATOMIC_RELEASE);
             return r;
         }
     }
+    if (lut_set) __atomic_store_n(&lut_inl, 0, __ATOMIC_RELEASE);
     VKB_ERR("  no fallback built the pipeline: the call fails");
     remember("vkCreateGraphicsPipelines", h, key, stg, nh, FB_FAIL);
     for (uint32_t i = 0; out && i < n; i++) out[i] = VK_NULL_HANDLE;
@@ -5202,7 +6044,7 @@ __attribute__((noinline)) static VkResult armed_compute(vkb_guard *g, VkDevice d
             }
             if (fa.sig) {
                 tls_guard_fail = 1;
-                int defer = crash_retry_may(g, n, key);
+                int defer = fa.sig != SIGABRT && crash_retry_may(g, n, key); /* a driver abort: not again */
                 contained(g, "vkCreateComputePipelines", &fa, defer);
                 for (uint32_t i = 0; i < n; i++) log_stage(&infos[i].stage, i, n);
                 if (defer) return compute_crash_retry(g, device, cache, infos, a, out, h, stg, nh, timed, key);
@@ -5237,7 +6079,7 @@ __attribute__((noinline)) static VkResult armed_compute(vkb_guard *g, VkDevice d
             *timed = 1;
             timed_out(g, tls_variant ? "vkCreateComputePipelines (fallback)" : "vkCreateComputePipelines", h, NULL, stg, nh, el, 0);
         } else {
-            int defer = crash_retry_may(g, n, key);
+            int defer = arm.sig != SIGABRT && crash_retry_may(g, n, key); /* a driver abort: not again */
             contained(g, "vkCreateComputePipelines", &arm, defer);
             for (uint32_t i = 0; i < n; i++) log_stage(&infos[i].stage, i, n);
             if (defer) {
@@ -5251,6 +6093,7 @@ __attribute__((noinline)) static VkResult armed_compute(vkb_guard *g, VkDevice d
     tls_arm = &arm;
     w = watch_begin(&arm, NULL, "vkCreateComputePipelines", g->t->id, late_lim(tls_limit > 0 ? tls_limit : g->limit), h, stg, nh, n ? &infos[0].stage : NULL, 1, key, 2);
     if (n && !test_noopt_spared(infos[0].flags)) test_fault(&infos[0].stage, n, sizeof(*infos));
+    test_fbstage(infos, n, sizeof(*infos), 1);
     VkResult r = g->compute(device, cache, n, infos, a, out);
     tls_arm = arm.prev;
     watch_end(w);
@@ -5322,14 +6165,68 @@ static VkResult compute_icb(vkb_guard *g, VkDevice device, VkPipelineCache cache
     return r;
 }
 
+/* FB_UNGUARD (spirv_robustssbo.c): the compute stage without the storage-buffer read guards the bridge put in. Mali's compiler on the G925
+ * r49p1 never finished four of Resident Evil 4's compute shaders with them (600-780 reads each) and the game ran without those
+ * effects; without them they build. *applied = 0 when the stage has no guard (nothing compiled). */
+static VkResult compute_unguarded(vkb_guard *g, VkDevice device, VkPipelineCache cache, const VkComputePipelineCreateInfo *info,
+                                  const VkAllocationCallbacks *a, VkPipeline *out, const uint64_t *h, const uint32_t *stg, uint32_t nh,
+                                  int *applied, int *timed)
+{
+    fb_build b;
+    uint32_t ns = 0;
+    *applied = *timed = 0;
+    if (!fb_stages(g, device, &info->stage, 1, h, FB_UNGUARD, &b, &ns)) return VK_ERROR_INITIALIZATION_FAILED;
+    *applied = 1;
+    VkComputePipelineCreateInfo ci = *info;
+    ci.stage = b.st[0];
+    double t0 = mono_s();
+    tls_variant = 1;
+    VkResult r = armed_compute(g, device, cache, 1, &ci, a, out, h, stg, nh, timed, NULL);
+    tls_variant = 0;
+    unsigned guards = b.icb_loads;
+    fb_free(g, device, &b);
+    VKB_WARN("compile fallback (read guard taken out: %u reads) for compute stage h-%016llx: %s in %.2f s", guards, (unsigned long long)h[0],
+             r == VK_SUCCESS ? "built" : *timed ? "timed out too" : "failed", mono_s() - t0);
+    return r;
+}
+
+/* FB_OPAQUE_LOOP (spirv_loopopaque.c, PowerVR only): the compute stage with its literal loop bounds >= 17 made opaque. PowerVR's
+ * compiler (DXT 25.1) never finished a 32-step probe loop of a UE game's hash-table shader; the copy built in 0.25 s. *applied = 0
+ * when the stage has no such loop or the device is not PowerVR's (nothing compiled). */
+static VkResult compute_opaque(vkb_guard *g, VkDevice device, VkPipelineCache cache, const VkComputePipelineCreateInfo *info,
+                               const VkAllocationCallbacks *a, VkPipeline *out, const uint64_t *h, const uint32_t *stg, uint32_t nh,
+                               int *applied)
+{
+    fb_build b;
+    uint32_t ns = 0;
+    int timed = 0;
+    *applied = 0;
+    if (!g->pvr) return VK_ERROR_INITIALIZATION_FAILED;
+    if (!fb_stages(g, device, &info->stage, 1, h, FB_OPAQUE_LOOP, &b, &ns)) return VK_ERROR_INITIALIZATION_FAILED;
+    *applied = 1;
+    VkComputePipelineCreateInfo ci = *info;
+    ci.stage = b.st[0];
+    double t0 = mono_s();
+    tls_variant = 1;
+    tls_fb_code = b.icb_code, tls_fb_size = b.icb_size;
+    VkResult r = armed_compute(g, device, cache, 1, &ci, a, out, h, stg, nh, &timed, NULL);
+    tls_fb_code = NULL, tls_fb_size = 0;
+    tls_variant = 0;
+    unsigned bounds = b.icb_loads;
+    fb_free(g, device, &b);
+    VKB_WARN("compile fallback (opaque loop: %u loop bounds made opaque) for compute stage h-%016llx: %s in %.2f s", bounds,
+             (unsigned long long)h[0], r == VK_SUCCESS ? "built" : timed ? "timed out too" : "failed", mono_s() - t0);
+    return r;
+}
+
 static VkResult compute_guarded(VkDevice device, VkPipelineCache cache, uint32_t n, const VkComputePipelineCreateInfo *infos,
                                 const VkAllocationCallbacks *a, VkPipeline *out)
 {
     vkb_guard *g = find(device);
     if (!g) return VK_ERROR_INITIALIZATION_FAILED;
-    if (g->poisoned) {
+    if (g->poisoned) { /* -3, as any one pipeline that failed: DEVICE_LOST made vkd3d-proton / DXVK take the device as gone */
         for (uint32_t i = 0; out && i < n; i++) out[i] = VK_NULL_HANDLE;
-        return VK_ERROR_DEVICE_LOST;
+        return VK_ERROR_INITIALIZATION_FAILED;
     }
     if (cap_active(g)) {
         uint32_t nref = 0;
@@ -5343,6 +6240,7 @@ static VkResult compute_guarded(VkDevice device, VkPipelineCache cache, uint32_t
     }
     if (!armable()) {
         if (n && !test_noopt_spared(infos[0].flags)) test_fault(&infos[0].stage, n, sizeof(*infos));
+        test_fbstage(infos, n, sizeof(*infos), 1);
         return g->compute(device, cache, n, infos, a, out);
     }
     uint64_t v = 0, h[1] = {n ? stage_hash(&infos[0].stage, &v) : 0};
@@ -5373,6 +6271,35 @@ static VkResult compute_guarded(VkDevice device, VkPipelineCache cache, uint32_t
         VKB_ONCE(VKB_LOG_INFO, "compute pipelines listed as built from their select-chain copy (stuck-pipelines m=7) are built that way at once (logged once)");
         r = compute_icb(g, device, cache, infos, a, out, h, key, stg, nh, &applied, NULL);
         if (r != VK_SUCCESS) {
+            tls_guard_fail = 1;
+            if (out) out[0] = VK_NULL_HANDLE;
+        }
+        return r;
+    }
+    if (known - 1 == FB_UNGUARD && n == 1) { /* built without its read guard in an earlier run: that way at once, no wait */
+        int applied = 0, ut = 0;
+        r = compute_unguarded(g, device, cache, infos, a, out, h, stg, nh, &applied, &ut);
+        if (r == VK_SUCCESS) return r;
+        if (out) out[0] = VK_NULL_HANDLE;
+        if (applied) {
+            char st[400], note[480];
+            stages_text(h, stg, nh, st, sizeof(st));
+            snprintf(note, sizeof(note), "vkCreateComputePipelines, stages %s, without its read guard it did not build: asked as before", st);
+            add_stuck(key, nh, FB_FAIL, 1, note);
+            tls_guard_fail = 1;
+            return r;
+        }
+        known = 0; /* no guard in it now (the switch is off): a pipeline like any other */
+    }
+    if (known - 1 == FB_OPAQUE_LOOP && n == 1 && g->pvr) { /* built from its opaque-bound copy in an earlier run: that copy at once */
+        int applied = 0;
+        VKB_ONCE(VKB_LOG_INFO, "compute pipelines listed as built with their loop bounds made opaque (stuck-pipelines m=9) are built that way at once (logged once)");
+        r = compute_opaque(g, device, cache, infos, a, out, h, stg, nh, &applied);
+        if (r != VK_SUCCESS) {
+            char st[400], note[480];
+            stages_text(h, stg, nh, st, sizeof(st));
+            snprintf(note, sizeof(note), "vkCreateComputePipelines, stages %s, its opaque-bound copy did not build: asked as before", st);
+            add_stuck(key, nh, FB_FAIL, 1, note);
             tls_guard_fail = 1;
             if (out) out[0] = VK_NULL_HANDLE;
         }
@@ -5416,6 +6343,37 @@ static VkResult compute_guarded(VkDevice device, VkPipelineCache cache, uint32_t
                      (unsigned long long)h[0], lim, step, RETRY_MAX);
             snprintf(note, sizeof(note), "vkCreateComputePipelines, stages %s, try %d with %.0f s", st, step, lim);
             add_stuck(key, nh, FB_FAIL, step, note); /* first: a try that hangs is not repeated */
+        }
+        if (!slow && !cx && n == 1) { /* a shader with the bridge's read guard in it: without the guard first */
+            int applied = 0, ut = 0;
+            tls_limit = lim;
+            tls_trying = 1;
+            r = compute_unguarded(g, device, cache, infos, a, out, h, stg, nh, &applied, &ut);
+            tls_trying = 0;
+            tls_limit = 0;
+            if (applied && r == VK_SUCCESS) {
+                VKB_WARN("  built without its read guard, in %.1f s: built that way from now on (stuck-pipelines m=11)", mono_s() - t0);
+                snprintf(note, sizeof(note), "vkCreateComputePipelines, stages %s, built without its read guard", st);
+                add_stuck(key, nh, FB_UNGUARD, 1, note);
+                return r;
+            }
+            if (out) out[0] = VK_NULL_HANDLE;
+            if (applied && ut) return r; /* the driver does not finish it either way: no second wait with the guard in */
+        }
+        if (!slow && !cx && n == 1 && g->pvr) { /* PowerVR: the rewritten module with its literal loop bounds made opaque first */
+            int applied = 0;
+            tls_limit = lim;
+            tls_trying = 1;
+            r = compute_opaque(g, device, cache, infos, a, out, h, stg, nh, &applied);
+            tls_trying = 0;
+            tls_limit = 0;
+            if (applied && r == VK_SUCCESS) {
+                VKB_WARN("  built with its loop bounds made opaque, in %.1f s: built that way from now on (stuck-pipelines m=9)", mono_s() - t0);
+                snprintf(note, sizeof(note), "vkCreateComputePipelines, stages %s, built with its loop bounds made opaque", st);
+                add_stuck(key, nh, FB_OPAQUE_LOOP, 1, note);
+                return r;
+            }
+            if (out) out[0] = VK_NULL_HANDLE;
         }
         tls_limit = lim;
         tls_trying = 1;
@@ -5481,6 +6439,12 @@ static VkResult compute_guarded(VkDevice device, VkPipelineCache cache, uint32_t
         add_stuck_x(key, nh, FB_FAIL, 1, 1, note);
         for (uint32_t i = 0; out && i < n; i++) out[i] = VK_NULL_HANDLE;
         return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    int ug_applied = 0, ug_timed = 0;
+    if (n == 1 && compute_unguarded(g, device, cache, infos, a, out, h, stg, nh, &ug_applied, &ug_timed) == VK_SUCCESS) {
+        VKB_ERR("  the compute pipeline was built with its fallback: %s", fb_names[FB_UNGUARD]);
+        remember("vkCreateComputePipelines", h, key, stg, nh, FB_UNGUARD);
+        return VK_SUCCESS;
     }
     int icb_applied = 0;
     if (n == 1 && compute_icb(g, device, cache, infos, a, out, h, key, stg, nh, &icb_applied, NULL) == VK_SUCCESS) {
@@ -5622,7 +6586,8 @@ static void account(VkDevice device, int compute, uint32_t n, const void *infos,
  * Off by default: it puts a structure on every pipeline the game makes, and no Mali driver has been
  * run with that yet (a feedback bug in the driver would hit every game, for a number only the
  * report reads). VKBRIDGE_CACHE_FEEDBACK=1 turns it on, VKBRIDGE_NO_CACHE_FEEDBACK=1 off whatever
- * else says; both are preset keys, so a game's preset file can do either.
+ * else says; both are preset keys, so a game's preset file can do either. The first Mali run (G720 r44p1,
+ * 12-05) did hit such a bug: see fb_wrap's per-stage array.
  */
 #define FB_BATCH 64
 
@@ -5651,14 +6616,24 @@ typedef struct fb_batch {
 } fb_batch;
 
 /* Copies of the create infos with a feedback structure in front of each chain that has none; NULL:
- * not asked (the originals go to the driver). */
-static void *fb_wrap(vkb_guard *g, fb_batch *b, uint32_t n, const void *infos, size_t isize)
+ * not asked (the originals go to the driver). compute: the infos are VkComputePipelineCreateInfo, else graphics.
+ * Each structure gets a real per-stage array (pipelineStageCreationFeedbackCount = 1 for compute, the pipeline's
+ * stageCount for graphics), held after the copies in the same block: the Mali-G720 r44p1 driver (X820, No Man's Sky,
+ * 12-05) writes the per-stage feedback through pPipelineStageCreationFeedbacks without reading the count, and a
+ * count of 0 with a NULL array (legal) was a SIGSEGV at address 0 in vkCreateComputePipelines on the first pipeline
+ * (host/fbstages_test.sh, VKBRIDGE_TEST_CRASH_PIPELINE=fbstage). A graphics pipeline with more stages than
+ * FB_STAGES gets no structure (nothing is counted for it) rather than an array too short for such a driver. */
+#define FB_STAGES 8
+static void *fb_wrap(vkb_guard *g, fb_batch *b, uint32_t n, const void *infos, size_t isize, int compute)
 {
     b->n = 0;
     if (!g || !g->feedback || !infos || !n || n > FB_BATCH) return NULL;
-    uint8_t *copy = malloc((size_t)n * isize);
+    size_t head = (size_t)n * isize;
+    head = (head + 15) & ~(size_t)15;
+    uint8_t *copy = malloc(head + (size_t)n * FB_STAGES * sizeof(VkPipelineCreationFeedback));
     if (!copy) return NULL;
     memcpy(copy, infos, (size_t)n * isize);
+    VkPipelineCreationFeedback *stages = (VkPipelineCreationFeedback *)(copy + head);
     for (uint32_t i = 0; i < n; i++) {
         VkBaseOutStructure *ci = (VkBaseOutStructure *)(copy + (size_t)i * isize);
         VkPipelineCreationFeedbackCreateInfo *own = chained_feedback(ci->pNext);
@@ -5668,13 +6643,33 @@ static void *fb_wrap(vkb_guard *g, fb_batch *b, uint32_t n, const void *infos, s
             b->seen[i] = own->pPipelineCreationFeedback;
             continue;
         }
+        uint32_t nst = compute ? 1 : ((const VkGraphicsPipelineCreateInfo *)ci)->stageCount;
+        if (nst > FB_STAGES) {
+            b->seen[i] = NULL;
+            continue;
+        }
+        VkPipelineCreationFeedback *st = stages + (size_t)i * FB_STAGES;
+        memset(st, 0, FB_STAGES * sizeof(*st));
         b->fb[i] = (VkPipelineCreationFeedback){0, 0};
-        b->info[i] = (VkPipelineCreationFeedbackCreateInfo){VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO, ci->pNext, &b->fb[i], 0, NULL};
+        b->info[i] = (VkPipelineCreationFeedbackCreateInfo){VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO, ci->pNext, &b->fb[i], nst, st};
         ci->pNext = (VkBaseOutStructure *)&b->info[i];
         b->seen[i] = &b->fb[i];
     }
     b->n = n;
     return copy;
+}
+
+/* Where the driver's time goes (VKBRIDGE_CACHE_FEEDBACK): pipelines found in the cache vs built, from each feedback's duration
+ * (No Man's Sky on the Mali-G720 r44p1: ~10 ms per create with a warm cache of its own - slow hits or misses?). Log only. */
+static void fb_time_line(vkb_guard *g, const char *when)
+{
+    uint64_t built = __atomic_load_n(&g->built, __ATOMIC_RELAXED), hits = __atomic_load_n(&g->hits, __ATOMIC_RELAXED);
+    uint64_t hn = __atomic_load_n(&g->hit_ns, __ATOMIC_RELAXED), mn = __atomic_load_n(&g->miss_ns, __ATOMIC_RELAXED);
+    uint64_t miss = built - hits;
+    VKB_INFO("device %u: creation feedback %s: %llu found in the cache, driver %.1f ms in all, %.2f ms each, longest %.1f ms; "
+             "%llu not found (compiled), driver %.1f ms in all, %.2f ms each, longest %.1f ms", g->t->id, when, (unsigned long long)hits, hn / 1e6,
+             hits ? hn / 1e6 / hits : 0.0, __atomic_load_n(&g->hit_max_ns, __ATOMIC_RELAXED) / 1e6, (unsigned long long)miss, mn / 1e6,
+             miss ? mn / 1e6 / miss : 0.0, __atomic_load_n(&g->miss_max_ns, __ATOMIC_RELAXED) / 1e6);
 }
 
 static void fb_count(vkb_guard *g, const fb_batch *b, const VkPipeline *out, VkResult r)
@@ -5686,10 +6681,17 @@ static void fb_count(vkb_guard *g, const fb_batch *b, const VkPipeline *out, VkR
         VkPipelineCreationFeedbackFlags f = b->seen[i]->flags;
         if (!(f & VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT)) continue;
         built++;
-        if (f & VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT) hits++;
+        int hit = !!(f & VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT);
+        hits += hit;
+        uint64_t d = b->seen[i]->duration;
+        __atomic_add_fetch(hit ? &g->hit_ns : &g->miss_ns, d, __ATOMIC_RELAXED);
+        uint64_t *mx = hit ? &g->hit_max_ns : &g->miss_max_ns, old = __atomic_load_n(mx, __ATOMIC_RELAXED);
+        while (d > old && !__atomic_compare_exchange_n(mx, &old, d, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
     }
-    __atomic_add_fetch(&g->built, built, __ATOMIC_RELAXED);
+    uint64_t was = __atomic_fetch_add(&g->built, built, __ATOMIC_RELAXED);
     __atomic_add_fetch(&g->hits, hits, __ATOMIC_RELAXED);
+    /* every 256 built: a game killed at its end never prints the device's end line */
+    if (built && (was >> 8) != ((was + built) >> 8)) fb_time_line(g, "so far");
     if (built) vkb_report_cache_hits(g->t, built, hits);
 }
 
@@ -5736,8 +6738,10 @@ static PFN_vkDestroyPipelineLayout mn_destroy_layout[MAX_TABLES];
 static PFN_vkDestroyRenderPass mn_destroy_rp[MAX_TABLES];
 static PFN_vkDestroyPipelineCache mn_destroy_cache[MAX_TABLES];
 
+static void rf_forget(VkDevice device);
 static void VKAPI_CALL gd_DestroyPipelineLayout(VkDevice device, VkPipelineLayout l, const VkAllocationCallbacks *a)
 {
+    rf_forget(device);
     uint32_t id = hook_id(device);
     PFN_vkDestroyPipelineLayout next = id < MAX_TABLES ? mn_destroy_layout[id] : NULL;
     if (cj_defer_destroy(CJH_LAYOUT, device, CJ_H(l), (void (*)(void))next, a)) return;
@@ -5746,6 +6750,7 @@ static void VKAPI_CALL gd_DestroyPipelineLayout(VkDevice device, VkPipelineLayou
 
 static void VKAPI_CALL gd_DestroyRenderPass(VkDevice device, VkRenderPass rp, const VkAllocationCallbacks *a)
 {
+    rf_forget(device);
     uint32_t id = hook_id(device);
     PFN_vkDestroyRenderPass next = id < MAX_TABLES ? mn_destroy_rp[id] : NULL;
     if (cj_defer_destroy(CJH_RENDERPASS, device, CJ_H(rp), (void (*)(void))next, a)) return;
@@ -5788,6 +6793,346 @@ static void test_compile_hold(void)
     if (v > 0) usleep((useconds_t)v * 1000);
 }
 
+/*
+ * Refused creates asked for again (No Man's Sky on the Pixel 10 Pro XL's PowerVR): Imagination's driver answers
+ * VK_ERROR_UNKNOWN for some of the game's graphics pipelines, and the game asks for each again at once, 2-10 times within a second
+ * (45 'asked for again' lines: 2 times in 0 s, 4 in 0-1 s, 8 in 1 s; the answer never changed). Each refusal costs ~90 ms of
+ * the game's thread and the driver keeps ~2 MB of the server's heap for good (236 refusals: heap 55 MB before the game, 936 MB
+ * at its end, 548 MB after every client had gone; our own layers keep ~0.3 KB per refusal: host/failleak_test.sh). On a phone
+ * with no memory left that is ~0.5 GB more for the system to swap.
+ *   - An exact repeat of a create the driver refused within RF_KEEP_S (5 s) gets the same VK_ERROR_UNKNOWN without the driver:
+ *     the same create info in every field this layer reads (flags, every stage's code, entry point and specialization, every
+ *     state structure and the structures chained to it that are listed in rf_key; any other chained structure: not kept),
+ *     the same layout, render pass, subpass, base pipeline and pipeline cache. Past RF_KEEP_S the driver is asked again, so a
+ *     refusal that would not repeat (memory) is never kept longer than the game's own retry burst. One create info per call
+ *     (a batch goes as before). A destroyed layout or render pass clears the device's kept refusals (a handle made again).
+ *   - The refused stages' SPIR-V goes to the session folder's failed-spv/ (refused-h-<hash>.spv, RF_SAVE_MAX per server), so a
+ *     Send-logs upload carries what the driver would not build: the next step is building them (no refusal at all).
+ * Counts at the device's end: "refused pipeline creates: N by the driver, M exact repeats answered without it ...".
+ * VKBRIDGE_REFUSAL_REPEAT=0: every repeat goes to the driver again (the old way).
+ */
+#define RF_KEEP_S 5.0
+#define RF_SAVE_MAX 48
+static pthread_mutex_t rf_lock = PTHREAD_MUTEX_INITIALIZER;
+static unsigned rf_saved_files;
+
+static int rf_on(void)
+{
+    static int v = -1;
+    if (v < 0) {
+        const char *e = vkb_srv_env_global("VKBRIDGE_REFUSAL_REPEAT");
+        v = !(e && *e == '0');
+    }
+    return v;
+}
+
+/* VKBRIDGE_GS_PASS=1 (a lead: reaches no game we have, 0 of 39 geometry modules; default off): a plain pass-through geometry stage (spirv_gspass.c) is left out of the pipeline. Mali has no geometry
+ * hardware (the driver emulates the stage), and the vertex shader's outputs reach the fragment shader as they are. Decided
+ * here, before the guard hashes the stages, so everything below (stuck lists, pipeline caches, lazy pipelines) sees the
+ * pipeline that is really built. Kept: tessellation, a dynamic topology, a topology the geometry shader's output does not
+ * equal (triangle strips and fans: the provoking vertex of every other triangle differs), a pipeline-statistics pool that counts
+ * geometry shader work (vkCreateQueryPool, server_children.c) made before. A log line per dropped module pair (the first 32),
+ * a count at the device's end is in vkb_gspass_counts. */
+#ifndef GSPASS_DEFAULT
+#define GSPASS_DEFAULT 0
+#endif
+static int gspass_on(void)
+{
+    static int v = -1;
+    if (v < 0) {
+        const char *e = vkb_srv_env("VKBRIDGE_GS_PASS");
+        v = e && *e ? *e == '1' : GSPASS_DEFAULT;
+        if (v) VKB_INFO("gspass: pass-through geometry stages are dropped (VKBRIDGE_GS_PASS=1; a lead, off by default)");
+    }
+    return v;
+}
+
+static uint64_t kv(uint64_t h, uint64_t v) { return mix(h, &v, sizeof(v)); }
+
+/* The exact key of one graphics create info (0: a part this layer does not read, so it is not kept). */
+static uint64_t rf_key(const VkGraphicsPipelineCreateInfo *ci, VkPipelineCache cache)
+{
+    uint64_t h = kv(0xcbf29ce484222325ull, 0x7266676678ull);
+    h = kv(h, ci->flags);
+    h = kv(h, ci->stageCount);
+    if (!ci->stageCount || ci->stageCount > STAGES_MAX || !ci->pStages) return 0;
+    for (uint32_t i = 0; i < ci->stageCount; i++) {
+        const VkPipelineShaderStageCreateInfo *st = &ci->pStages[i];
+        for (const VkBaseInStructure *b = st->pNext; b; b = b->pNext)
+            if (b->sType == VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO)
+                h = kv(h, ((const VkPipelineShaderStageRequiredSubgroupSizeCreateInfo *)b)->requiredSubgroupSize);
+            else if (b->sType != VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO) return 0;
+        uint64_t v, c = stage_hash(st, &v);
+        if (!c) return 0;
+        h = kv(kv(kv(kv(h, st->flags), st->stage), c), v);
+        const VkSpecializationInfo *si = st->pSpecializationInfo;
+        h = kv(h, si ? (uint64_t)si->mapEntryCount << 32 | si->dataSize : ~0ull);
+    }
+    const VkPipelineVertexInputStateCreateInfo *vi = ci->pVertexInputState;
+    if (vi) {
+        for (const VkBaseInStructure *b = vi->pNext; b; b = b->pNext) {
+            if (b->sType != VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_DIVISOR_STATE_CREATE_INFO_KHR) return 0;
+            const VkPipelineVertexInputDivisorStateCreateInfoKHR *d = (const void *)b;
+            h = kv(h, d->vertexBindingDivisorCount);
+            if (d->pVertexBindingDivisors) h = mix(h, d->pVertexBindingDivisors, d->vertexBindingDivisorCount * sizeof(*d->pVertexBindingDivisors));
+        }
+        h = kv(kv(h, vi->flags), vi->vertexBindingDescriptionCount);
+        if (vi->pVertexBindingDescriptions)
+            h = mix(h, vi->pVertexBindingDescriptions, vi->vertexBindingDescriptionCount * sizeof(*vi->pVertexBindingDescriptions));
+        h = kv(h, vi->vertexAttributeDescriptionCount);
+        if (vi->pVertexAttributeDescriptions)
+            h = mix(h, vi->pVertexAttributeDescriptions, vi->vertexAttributeDescriptionCount * sizeof(*vi->pVertexAttributeDescriptions));
+    } else h = kv(h, 1);
+    const VkPipelineInputAssemblyStateCreateInfo *ia = ci->pInputAssemblyState;
+    if (ia && ia->pNext) return 0;
+    h = ia ? kv(kv(kv(h, ia->flags), ia->topology), ia->primitiveRestartEnable) : kv(h, 2);
+    const VkPipelineTessellationStateCreateInfo *ts = ci->pTessellationState;
+    if (ts && ts->pNext) return 0;
+    h = ts ? kv(kv(h, ts->flags), ts->patchControlPoints) : kv(h, 3);
+    const VkPipelineViewportStateCreateInfo *vp = ci->pViewportState;
+    if (vp && vp->pNext) return 0;
+    if (vp) {
+        h = kv(kv(kv(h, vp->flags), vp->viewportCount), vp->scissorCount);
+        if (vp->pViewports) h = mix(h, vp->pViewports, vp->viewportCount * sizeof(*vp->pViewports));
+        if (vp->pScissors) h = mix(h, vp->pScissors, vp->scissorCount * sizeof(*vp->pScissors));
+    } else h = kv(h, 4);
+    const VkPipelineRasterizationStateCreateInfo *rs = ci->pRasterizationState;
+    if (rs) {
+        for (const VkBaseInStructure *b = rs->pNext; b; b = b->pNext) {
+            if (b->sType == VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_DEPTH_CLIP_STATE_CREATE_INFO_EXT) {
+                const VkPipelineRasterizationDepthClipStateCreateInfoEXT *d = (const void *)b;
+                h = kv(kv(h, d->flags), d->depthClipEnable);
+            } else if (b->sType == VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_PROVOKING_VERTEX_STATE_CREATE_INFO_EXT) {
+                h = kv(h, ((const VkPipelineRasterizationProvokingVertexStateCreateInfoEXT *)b)->provokingVertexMode);
+            } else if (b->sType == VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_LINE_STATE_CREATE_INFO_KHR) {
+                const VkPipelineRasterizationLineStateCreateInfoKHR *l = (const void *)b;
+                h = kv(kv(kv(kv(h, l->lineRasterizationMode), l->stippledLineEnable), l->lineStippleFactor), l->lineStipplePattern);
+            } else if (b->sType == VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_STREAM_CREATE_INFO_EXT) {
+                const VkPipelineRasterizationStateStreamCreateInfoEXT *r = (const void *)b;
+                h = kv(kv(h, r->flags), r->rasterizationStream);
+            } else return 0;
+            h = kv(h, b->sType);
+        }
+        float f[5] = {rs->depthBiasConstantFactor, rs->depthBiasClamp, rs->depthBiasSlopeFactor, rs->lineWidth, 0};
+        h = kv(kv(kv(kv(kv(h, rs->flags), rs->depthClampEnable), rs->rasterizerDiscardEnable), rs->polygonMode), rs->cullMode);
+        h = kv(kv(h, rs->frontFace), rs->depthBiasEnable);
+        h = mix(h, f, sizeof(f));
+    } else h = kv(h, 5);
+    const VkPipelineMultisampleStateCreateInfo *ms = ci->pMultisampleState;
+    if (ms && ms->pNext) return 0;
+    if (ms) {
+        h = kv(kv(kv(kv(h, ms->flags), ms->rasterizationSamples), ms->sampleShadingEnable), ms->alphaToCoverageEnable);
+        h = kv(h, ms->alphaToOneEnable);
+        h = mix(h, &ms->minSampleShading, sizeof(ms->minSampleShading));
+        if (ms->pSampleMask) h = mix(h, ms->pSampleMask, ((ms->rasterizationSamples + 31) / 32) * sizeof(*ms->pSampleMask));
+        else h = kv(h, 6);
+    } else h = kv(h, 7);
+    const VkPipelineDepthStencilStateCreateInfo *ds = ci->pDepthStencilState;
+    if (ds && ds->pNext) return 0;
+    if (ds) {
+        h = kv(kv(kv(kv(h, ds->flags), ds->depthTestEnable), ds->depthWriteEnable), ds->depthCompareOp);
+        h = kv(kv(h, ds->depthBoundsTestEnable), ds->stencilTestEnable);
+        h = mix(h, &ds->front, sizeof(ds->front));
+        h = mix(h, &ds->back, sizeof(ds->back));
+        h = mix(h, &ds->minDepthBounds, sizeof(ds->minDepthBounds));
+        h = mix(h, &ds->maxDepthBounds, sizeof(ds->maxDepthBounds));
+    } else h = kv(h, 8);
+    const VkPipelineColorBlendStateCreateInfo *cb = ci->pColorBlendState;
+    if (cb) {
+        for (const VkBaseInStructure *b = cb->pNext; b; b = b->pNext) {
+            if (b->sType != VK_STRUCTURE_TYPE_PIPELINE_COLOR_WRITE_CREATE_INFO_EXT) return 0;
+            const VkPipelineColorWriteCreateInfoEXT *w = (const void *)b;
+            h = kv(h, w->attachmentCount);
+            if (w->pColorWriteEnables) h = mix(h, w->pColorWriteEnables, w->attachmentCount * sizeof(*w->pColorWriteEnables));
+        }
+        h = kv(kv(kv(kv(h, cb->flags), cb->logicOpEnable), cb->logicOp), cb->attachmentCount);
+        if (cb->pAttachments) h = mix(h, cb->pAttachments, cb->attachmentCount * sizeof(*cb->pAttachments));
+        h = mix(h, cb->blendConstants, sizeof(cb->blendConstants));
+    } else h = kv(h, 9);
+    const VkPipelineDynamicStateCreateInfo *dy = ci->pDynamicState;
+    if (dy && dy->pNext) return 0;
+    if (dy) {
+        h = kv(kv(h, dy->flags), dy->dynamicStateCount);
+        if (dy->pDynamicStates) h = mix(h, dy->pDynamicStates, dy->dynamicStateCount * sizeof(*dy->pDynamicStates));
+    } else h = kv(h, 10);
+    for (const VkBaseInStructure *b = ci->pNext; b; b = b->pNext) {
+        if (b->sType == VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO) {
+            const VkPipelineRenderingCreateInfo *r = (const void *)b;
+            h = kv(kv(h, r->viewMask), r->colorAttachmentCount);
+            if (r->pColorAttachmentFormats) h = mix(h, r->pColorAttachmentFormats, r->colorAttachmentCount * sizeof(VkFormat));
+            h = kv(kv(h, r->depthAttachmentFormat), r->stencilAttachmentFormat);
+        } else if (b->sType == VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO_KHR) {
+            h = kv(h, ((const VkPipelineCreateFlags2CreateInfoKHR *)b)->flags);
+        } else if (b->sType == VK_STRUCTURE_TYPE_PIPELINE_ROBUSTNESS_CREATE_INFO_EXT) {
+            const VkPipelineRobustnessCreateInfoEXT *r = (const void *)b;
+            h = kv(kv(kv(kv(h, r->storageBuffers), r->uniformBuffers), r->vertexInputs), r->images);
+        } else if (b->sType != VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO) {
+            return 0; /* libraries and everything else: not kept */
+        }
+        h = kv(h, b->sType);
+    }
+    h = kv(kv(kv(h, (uint64_t)(uintptr_t)ci->layout), (uint64_t)(uintptr_t)ci->renderPass), ci->subpass);
+    h = kv(kv(kv(h, (uint64_t)(uintptr_t)ci->basePipelineHandle), (uint64_t)(int64_t)ci->basePipelineIndex), (uint64_t)(uintptr_t)cache);
+    return h ? h : 1;
+}
+
+/* 1: the driver refused this exact create within RF_KEEP_S (the caller answers VK_ERROR_UNKNOWN without it) */
+static int rf_again(vkb_guard *g, uint64_t key, double now)
+{
+    int hit = 0;
+    pthread_mutex_lock(&rf_lock);
+    for (unsigned i = 0; i < sizeof(g->rf) / sizeof(g->rf[0]) && !hit; i++)
+        if (g->rf[i].key == key && now - g->rf[i].t <= RF_KEEP_S) hit = 1;
+    if (hit) g->rf_again++;
+    uint64_t n = g->rf_again;
+    pthread_mutex_unlock(&rf_lock);
+    if (hit && n == 1)
+        VKB_INFO("device %u: a graphics pipeline the driver refused (VK_ERROR_UNKNOWN) %.0f s ago at most was asked for again, the same "
+                 "create: answered the same without the driver (each refusal costs the driver's compile and keeps its memory; "
+                 "VKBRIDGE_REFUSAL_REPEAT=0: asked again)", g->t->id, RF_KEEP_S);
+    return hit;
+}
+
+/* The refused stages' SPIR-V into the session folder's failed-spv/ (once per code, RF_SAVE_MAX per server) */
+static void rf_save(vkb_guard *g, const VkGraphicsPipelineCreateInfo *ci)
+{
+    char sdir[620];
+    if (__atomic_load_n(&rf_saved_files, __ATOMIC_RELAXED) >= RF_SAVE_MAX || !vkb_report_dir(sdir, sizeof(sdir)) || !*sdir) return;
+    for (uint32_t i = 0; i < ci->stageCount && i < STAGES_MAX; i++) {
+        const VkPipelineShaderStageCreateInfo *st = &ci->pStages[i];
+        uint64_t v, h = stage_hash(st, &v);
+        if (!h) continue;
+        char path[800];
+        snprintf(path, sizeof(path), "%s/failed-spv/refused-h-%016llx.spv", sdir, (unsigned long long)h);
+        if (access(path, F_OK) == 0) continue;
+        if (__atomic_add_fetch(&rf_saved_files, 1, __ATOMIC_RELAXED) > RF_SAVE_MAX) return;
+        size_t size = 0;
+        uint32_t *code = NULL;
+        for (const VkBaseInStructure *b = st->pNext; b && !code; b = b->pNext)
+            if (b->sType == VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO) {
+                const VkShaderModuleCreateInfo *m = (const void *)b;
+                if (m->pCode && (code = malloc(m->codeSize))) memcpy(code, m->pCode, size = m->codeSize);
+            }
+        if (!code && st->module) code = code_get_module(st->module, h, &size);
+        if (!code) continue;
+        char d[640];
+        snprintf(d, sizeof(d), "%s/failed-spv", sdir);
+        mkdir(d, 0700);
+        FILE *f = fopen(path, "wb");
+        int ok = f && fwrite(code, 1, size, f) == size;
+        if (f && fclose(f) != 0) ok = 0;
+        if (f && !ok) unlink(path);
+        free(code);
+        if (ok) {
+            __atomic_add_fetch(&g->rf_saved, 1, __ATOMIC_RELAXED);
+            VKB_INFO("device %u: a refused graphics pipeline's stage 0x%x (h-%016llx, %zu bytes) saved to failed-spv/", g->t->id, st->stage,
+                     (unsigned long long)h, size);
+        }
+    }
+}
+
+/* After the driver's answer: a VK_ERROR_UNKNOWN is kept with its key (key 0: counted, not kept) and its stages saved */
+static void rf_note(vkb_guard *g, uint64_t key, double now, const VkGraphicsPipelineCreateInfo *ci)
+{
+    pthread_mutex_lock(&rf_lock);
+    g->rf_refused++;
+    if (key) {
+        unsigned i = g->rf_next++ % (sizeof(g->rf) / sizeof(g->rf[0]));
+        g->rf[i].key = key, g->rf[i].t = now;
+    } else {
+        g->rf_unkeyed++;
+    }
+    pthread_mutex_unlock(&rf_lock);
+    rf_save(g, ci);
+}
+
+/* A layout or render pass destroyed: its handle may come back for another one; the device's kept refusals go */
+static void rf_forget(VkDevice device)
+{
+    vkb_guard *g = find(device);
+    if (!g) return;
+    pthread_mutex_lock(&rf_lock);
+    memset(g->rf, 0, sizeof(g->rf));
+    pthread_mutex_unlock(&rf_lock);
+}
+typedef struct gspass_memo {
+    uint64_t gs, vs;
+    int8_t kind; /* 0: kept; else VKB_GSPASS_* */
+    int8_t used;
+} gspass_memo;
+#define GSPASS_MEMO 512
+static gspass_memo gspass_tab[GSPASS_MEMO];
+static pthread_mutex_t gspass_lock = PTHREAD_MUTEX_INITIALIZER;
+static unsigned gspass_dropped, gspass_kept, gspass_said, gspass_said_kept;
+
+/* The pipeline without its geometry stage in *wi / wst when it is a plain pass-through, else 0. */
+static int gspass_rewrite(const VkGraphicsPipelineCreateInfo *in, VkGraphicsPipelineCreateInfo *wi, VkPipelineShaderStageCreateInfo *wst)
+{
+    if (in->stageCount < 2 || in->stageCount > STAGES_MAX || !in->pStages || !in->pInputAssemblyState || tls_own || tls_retrying) return 0;
+    if (__atomic_load_n(&vkb_gspass_stats_pool, __ATOMIC_ACQUIRE)) return 0;
+    int gs = -1, vs = -1;
+    for (uint32_t i = 0; i < in->stageCount; i++) {
+        VkShaderStageFlagBits s = in->pStages[i].stage;
+        if (s == VK_SHADER_STAGE_GEOMETRY_BIT) gs = (int)i;
+        else if (s == VK_SHADER_STAGE_VERTEX_BIT) vs = (int)i;
+        else if (s != VK_SHADER_STAGE_FRAGMENT_BIT) return 0; /* tessellation, mesh */
+    }
+    if (gs < 0 || vs < 0 || in->pStages[gs].pSpecializationInfo || in->pStages[vs].pSpecializationInfo) return 0;
+    const VkPipelineDynamicStateCreateInfo *ds = in->pDynamicState;
+    for (uint32_t i = 0; ds && i < ds->dynamicStateCount; i++)
+        if (ds->pDynamicStates[i] == VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY) return 0;
+    VkPrimitiveTopology topo = in->pInputAssemblyState->topology;
+    uint64_t v0 = 0, v1 = 0, gh = stage_hash(&in->pStages[gs], &v0), vh = stage_hash(&in->pStages[vs], &v1);
+    unsigned slot = (unsigned)((gh * 0x9E3779B97F4A7C15ull ^ vh) >> 40) % GSPASS_MEMO;
+    int kind = -1;
+    pthread_mutex_lock(&gspass_lock);
+    for (unsigned k = 0; k < 4 && kind < 0; k++) {
+        gspass_memo *m = &gspass_tab[(slot + k) % GSPASS_MEMO];
+        if (m->used && m->gs == gh && m->vs == vh) kind = m->kind;
+    }
+    pthread_mutex_unlock(&gspass_lock);
+    const char *why = NULL;
+    if (kind < 0) {
+        size_t gsz = 0, vsz = 0;
+        int gown = 0, vown = 0, k = 0;
+        uint32_t *gc = stage_code(&in->pStages[gs], gh, &gsz, &gown), *vc = stage_code(&in->pStages[vs], vh, &vsz, &vown);
+        if (gc && vc && vkb_gs_passthrough(gc, gsz, vc, vsz, &k, &why)) kind = k;
+        else kind = 0;
+        if (gown) free(gc);
+        if (vown) free(vc);
+        pthread_mutex_lock(&gspass_lock);
+        for (unsigned j = 0; j < 4; j++) {
+            gspass_memo *m = &gspass_tab[(slot + j) % GSPASS_MEMO];
+            if (!m->used || j == 3) {
+                m->gs = gh, m->vs = vh, m->kind = (int8_t)kind, m->used = 1;
+                break;
+            }
+        }
+        pthread_mutex_unlock(&gspass_lock);
+        if (!kind && gc && vc && __atomic_add_fetch(&gspass_said_kept, 1, __ATOMIC_RELAXED) <= 16)
+            VKB_INFO("gspass: kept the geometry stage h-%016llx (vertex h-%016llx): %s", (unsigned long long)gh, (unsigned long long)vh, why ? why : "?");
+    }
+    int topo_ok = kind == VKB_GSPASS_POINTS ? topo == VK_PRIMITIVE_TOPOLOGY_POINT_LIST
+                : kind == VKB_GSPASS_LINES  ? topo == VK_PRIMITIVE_TOPOLOGY_LINE_LIST || topo == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP
+                : kind == VKB_GSPASS_TRIANGLES ? topo == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST : 0;
+    if (!kind || !topo_ok) {
+        __atomic_add_fetch(&gspass_kept, 1, __ATOMIC_RELAXED);
+        return 0;
+    }
+    uint32_t nst = 0;
+    for (uint32_t i = 0; i < in->stageCount; i++)
+        if ((int)i != gs) wst[nst++] = in->pStages[i];
+    *wi = *in;
+    wi->stageCount = nst;
+    wi->pStages = wst;
+    unsigned nd = __atomic_add_fetch(&gspass_dropped, 1, __ATOMIC_RELAXED);
+    if (__atomic_add_fetch(&gspass_said, 1, __ATOMIC_RELAXED) <= 32)
+        VKB_WARN("gspass: dropped the pass-through geometry stage h-%016llx (%s in, vertex h-%016llx); %u dropped so far", (unsigned long long)gh,
+                 kind == VKB_GSPASS_POINTS ? "points" : kind == VKB_GSPASS_LINES ? "lines" : "triangles", (unsigned long long)vh, nd);
+    return 1;
+}
+
+
 static VkResult VKAPI_CALL gd_CreateGraphicsPipelines(VkDevice device, VkPipelineCache cache, uint32_t n,
                                                      const VkGraphicsPipelineCreateInfo *infos, const VkAllocationCallbacks *a,
                                                      VkPipeline *out)
@@ -5797,18 +7142,53 @@ static VkResult VKAPI_CALL gd_CreateGraphicsPipelines(VkDevice device, VkPipelin
     test_compile_hold();
     double t0 = mono_s();
     vkb_guard *g = find(device);
+    /* VKBRIDGE_GS_PASS: pass-through geometry stages left out (gspass_rewrite) */
+    VkGraphicsPipelineCreateInfo *gp_infos = NULL;
+    VkPipelineShaderStageCreateInfo *gp_st = NULL;
+    if (n && infos && gspass_on()) {
+        int any = 0;
+        for (uint32_t i = 0; i < n && !any; i++)
+            for (uint32_t s = 0; s < infos[i].stageCount && !any; s++) any = infos[i].pStages && infos[i].pStages[s].stage == VK_SHADER_STAGE_GEOMETRY_BIT;
+        if (any) {
+            gp_infos = malloc(n * sizeof(*gp_infos));
+            gp_st = malloc((size_t)n * STAGES_MAX * sizeof(*gp_st));
+            int changed = 0;
+            for (uint32_t i = 0; gp_infos && gp_st && i < n; i++)
+                if (gspass_rewrite(&infos[i], &gp_infos[i], &gp_st[(size_t)i * STAGES_MAX])) changed = 1;
+                else gp_infos[i] = infos[i];
+            if (changed && gp_infos && gp_st) infos = gp_infos;
+            else free(gp_infos), free(gp_st), gp_infos = NULL, gp_st = NULL;
+        }
+    }
+    /* (after the gs-pass rewrite: the key is that of the pipeline really built) */
+    /* an exact repeat of a create the driver refused a moment ago: the same answer, no driver call (rf_key above) */
+    uint64_t rkey = g && n == 1 && rf_on() ? rf_key(&infos[0], cache) : 0;
+    if (rkey && rf_again(g, rkey, t0)) {
+        vkb_compile_gate_leave(gate);
+        out[0] = VK_NULL_HANDLE;
+        account(device, 0, n, infos, t0, VK_ERROR_UNKNOWN);
+        free(gp_infos);
+        free(gp_st);
+        return VK_ERROR_UNKNOWN;
+    }
     fb_batch b;
-    VkGraphicsPipelineCreateInfo *w = fb_wrap(g, &b, n, infos, sizeof(*infos));
+    VkGraphicsPipelineCreateInfo *w = fb_wrap(g, &b, n, infos, sizeof(*infos), 0);
     VkResult r;
     if (test_pipeline_fail()) {
         for (uint32_t i = 0; i < n; i++) out[i] = VK_NULL_HANDLE;
         r = (VkResult)test_pipeline_fail();
-    } else
+    } else {
+        int ser = serial_enter(g);
         r = gfx_guarded(device, cache, n, w ? w : infos, a, out);
+        serial_leave(g, ser);
+    }
+    if (r == VK_ERROR_UNKNOWN && g && n == 1 && rf_on()) rf_note(g, rkey, mono_s(), &infos[0]); /* the guard itself never answers -13 */
     vkb_compile_gate_leave(gate);
     fb_count(g, &b, out, r);
     account(device, 0, n, infos, t0, r);
     free(w);
+    free(gp_infos);
+    free(gp_st);
     return r;
 }
 
@@ -6095,7 +7475,7 @@ static VkResult VKAPI_CALL gd_CreateComputePipelines(VkDevice device, VkPipeline
     double t0 = mono_s();
     vkb_guard *g = find(device);
     fb_batch b;
-    VkComputePipelineCreateInfo *w = fb_wrap(g, &b, n, infos, sizeof(*infos));
+    VkComputePipelineCreateInfo *w = fb_wrap(g, &b, n, infos, sizeof(*infos), 1);
     VkResult r;
     if (test_pipeline_fail()) {
         for (uint32_t i = 0; i < n; i++) out[i] = VK_NULL_HANDLE;
@@ -6104,6 +7484,7 @@ static VkResult VKAPI_CALL gd_CreateComputePipelines(VkDevice device, VkPipeline
         tls_guard_fail = 0;
         tls_cj_full = 0;
         int crashes0 = g ? g->crashes : 0;
+        int ser = serial_enter(g);
         r = compute_guarded(device, cache, n, w ? w : infos, a, out);
         if (r != VK_SUCCESS && tls_guard_fail && n == 1 && compute_standin_on(g)) {
             uint64_t v = 0, h0 = stage_hash(&infos[0].stage, &v);
@@ -6117,6 +7498,7 @@ static VkResult VKAPI_CALL gd_CreateComputePipelines(VkDevice device, VkPipeline
                          "an empty compute pipeline instead of E_FAIL - its dispatches do nothing, that effect is missing (%u given by the server so far)",
                          (unsigned long long)h0, crashed ? "a contained driver crash" : tls_cj_full ? "every compile runner held" : "a time-out or a listed suspect", g->t->id,
                          pooled ? "from the pool" : "made now", k);
+                save_standin_spirv(&infos[0].stage, h0);
                 r = VK_SUCCESS;
             } else {
                 VKB_WARN("compute stand-in for h-%016llx not built (%d): the call fails", (unsigned long long)h0, (int)sr);
@@ -6124,6 +7506,7 @@ static VkResult VKAPI_CALL gd_CreateComputePipelines(VkDevice device, VkPipeline
             }
         }
         tls_guard_fail = 0;
+        serial_leave(g, ser);
     }
     vkb_compile_gate_leave(gate);
     fb_count(g, &b, out, r);
@@ -6205,8 +7588,6 @@ static uint32_t cur_id(void)
         tls_arm = arm.prev;                                                                               \
     } while (0)
 
-static const char *mem_fault_call; /* the last contained memory fault, for the watchdog's lines */
-static uint32_t mem_fault_dev;
 static double mem_stall_s = 30;
 
 static void *mem_watch_main(void *arg)
@@ -6286,7 +7667,7 @@ static void mem_contained(vkb_guard *g, const char *call, const guard_arm *a, ..
             a->sig, a->addr, call, g->t->id, p && p->comm[0] ? p->comm : "?", p ? p->pid : 0,
             bind ? "the device is taken as lost" : mine >= 2 ? "the allocation fails and the device is taken as lost"
                                                             : "the allocation fails (VK_ERROR_OUT_OF_DEVICE_MEMORY)",
-            mine, total, total >= PROCESS_MAX ? "; containment now off, the next fault kills the process" : "");
+            mine, total, cap_reached(total));
     fault_detail(call, a);
     if (!strcmp(call, "vkAllocateMemory")) drv_alloc_line();
     VKB_ERR("  driver locks held at the fault stay held: a hang in a later driver call would be this crash's doing");
@@ -6425,7 +7806,7 @@ static void end_contained(vkb_guard *g, const char *call, const guard_arm *a, ..
             "and the device is stopped (taken as lost, not reached again), its program ends, the other programs go on "
             "(%d on this device, %d contained in the process%s)",
             a->sig, a->addr, call, g->t->id, p && p->comm[0] ? p->comm : "?", p ? p->pid : 0, mine, total,
-            total >= PROCESS_MAX ? "; containment now off, the next fault kills the process" : "");
+            cap_reached(total));
     char tail[640];
     int n = 0;
     uint32_t done = vkb_srv_replay_n, first = done > VKB_REPLAY_RING ? done - VKB_REPLAY_RING : 0;
@@ -6531,7 +7912,7 @@ int vkb_guard_request_contained(vkb_srv_table *t, const char *call, const char *
             t ? t->id : 0, p && p->comm[0] ? p->comm : "?", p ? p->pid : 0,
             dev ? "the device is stopped (taken as lost, not reached again): its program gets VK_ERROR_DEVICE_LOST and ends"
                 : "the request is refused",
-            total, total >= PROCESS_MAX ? "; containment now off, the next fault kills the process" : "");
+            total, cap_reached(total));
     if (vkb_srv_replay_cb) {
         char tail[640];
         int n = 0;
@@ -6642,6 +8023,21 @@ void vkb_guard_device_init(vkb_srv_table *t)
         /* (Forza Horizon 4 on a Mali-G925 r49p1, a player log): per game (a preset), off by default */
         const char *v = vkb_srv_env("VKBRIDGE_VS_STANDIN");
         g->vss = v && *v == '1';
+        /* Forza Horizon 4 on the Mali-G925 r49p1 (0.5.7 player logs, 12-03..12-05): its compiler faults (SIGSEGV 0x40) with two or more
+         * compiles in flight, and after one fault every later compile of the device faults (the guard's own stand-ins too), so the
+         * third poisons the device and the game dies. Per game (a preset), off by default: all of the device's pipeline creates
+         * (graphics and compute, the guard's retries and stand-ins inside one) take turns; the cost is a slower first compile of a
+         * game that compiles on many threads (nothing once its pipelines are cached). */
+        const char *tv = vkb_srv_env("VKBRIDGE_TEST_FAULT_EVERY");
+        int te = tv && *tv ? atoi(tv) : 0;
+        if (te != __atomic_exchange_n(&test_every, te > 0 ? te : 0, __ATOMIC_RELAXED) && te > 0)
+            VKB_WARN("device %u: VKBRIDGE_TEST_FAULT_EVERY=%d: about 1 in %d of the program's graphics pipelines fault on purpose (a test)", t->id, te, te);
+        const char *sv = vkb_srv_env("VKBRIDGE_COMPILE_SERIAL");
+        g->serial = sv && *sv == '1';
+        pthread_mutex_init(&g->serial_mu, NULL);
+        if (g->serial)
+            VKB_INFO("device %u: VKBRIDGE_COMPILE_SERIAL=1: one pipeline compile at a time on this device (the others wait before the driver)",
+                     t->id);
         /* a contained tessellation compile crash: no TCS/TES to the driver from then on, a tessellation-free stand-in (tess_standin); =0 off */
         const char *ts = vkb_srv_env("VKBRIDGE_TESS_STANDIN");
         g->tss = !(ts && *ts == '0');
@@ -6661,6 +8057,11 @@ void vkb_guard_device_init(vkb_srv_table *t)
             uint32_t w[3] = {pp.vendorID, pp.deviceID, pp.driverVersion};
             k = mix(k, w, sizeof(w));
             k = mix(k, pp.deviceName, strnlen(pp.deviceName, sizeof(pp.deviceName)));
+            g->pvr = vkb_driver_is_powervr(&pp, vkb_driver_id(&t->real, t->physical, t->api_version));
+        }
+        {
+            const char *fp = getenv("VKBRIDGE_TEST_PVR");
+            if (fp && *fp && *fp != '0') g->pvr = 1;
         }
         const char *salt = getenv("VKBRIDGE_TEST_DKEY_SALT"); /* host tests: another driver build */
         if (salt && *salt) k = mix(k, salt, strlen(salt));
@@ -6769,6 +8170,11 @@ void vkb_guard_device_release(const vkb_srv_table *t, const char *why)
 void vkb_guard_device_destroy(vkb_srv_table *t)
 {
     if (t->id >= MAX_TABLES) return;
+    if (__atomic_load_n(&test_abort_locked, __ATOMIC_ACQUIRE)) { /* host test: the lock an abort left held (waits for good) */
+        VKB_WARN("test: vkDestroyDevice takes the driver lock the abort left held");
+        pthread_mutex_lock(&test_abort_lock);
+        pthread_mutex_unlock(&test_abort_lock);
+    }
     if (test_crash == 9) __atomic_add_fetch(&sj_dev_gen[t->id], 1, __ATOMIC_RELEASE); /* =stackjob: its worker's check */
     vkb_guard_device_release(t, NULL);
     vkb_guard *g = guards[t->id];
@@ -6778,6 +8184,7 @@ void vkb_guard_device_destroy(vkb_srv_table *t)
     if (g->built)
         VKB_INFO("device %u: %llu pipelines built, %llu of them found in the pipeline cache (the driver's creation feedback)", t->id,
                  (unsigned long long)g->built, (unsigned long long)g->hits);
+    if (g->built) fb_time_line(g, "at the end");
     t->real.vkCreateGraphicsPipelines = g->gfx;
     t->real.vkCreateComputePipelines = g->compute;
     t->real.vkCreateShaderModule = g->module;
@@ -6806,11 +8213,19 @@ void vkb_guard_device_destroy(vkb_srv_table *t)
                  g->cj_wake_ns / 1e3 / nc, g->cj_back_ns / 1e3 / nc, (unsigned long long)g->cj_new, g->cj_drv_ns / 1e6 / nc,
                  (unsigned long long)g->cj_slower, (unsigned long long)g->cj_faster);
     }
+    if (g->rf_refused)
+        VKB_INFO("device %u: refused pipeline creates: %llu graphics by the driver (VK_ERROR_UNKNOWN; %llu not kept: a part not read), "
+                 "%llu exact repeats answered again without the driver (within %.0f s of its refusal), %llu stage(s) saved to failed-spv/",
+                 t->id, (unsigned long long)g->rf_refused, (unsigned long long)g->rf_unkeyed, (unsigned long long)g->rf_again, RF_KEEP_S,
+                 (unsigned long long)g->rf_saved);
     if (g->pcc_tries)
         VKB_INFO("device %u: cache hits on the calling thread: %llu of %llu flagged tries answered there, %.1f us each on the caller; %llu "
                  "slow (over %.0f ms)%s%s", t->id, (unsigned long long)g->pcc_hits, (unsigned long long)g->pcc_tries,
                  g->pcc_ns / 1e3 / (double)g->pcc_tries, (unsigned long long)g->pcc_slow, PCC_SLOW_S * 1e3, g->pcc_why[0] ? "; turned off: " : "",
                  g->pcc_why);
+    if (g->serial)
+        VKB_INFO("device %u: VKBRIDGE_COMPILE_SERIAL: %llu pipeline create(s) waited for another of the device's, %.1f s in all",
+                 t->id, (unsigned long long)g->serial_waits, g->serial_wait_s);
     mn_destroy_dev[t->id] = VK_NULL_HANDLE; /* a late call through a layer's saved wrapper: the clean-up beneath destroys what it misses */
     mod_forget_device(t->id);
 #define MEM_UNHOOK(field, fn, save)                                                                  \

@@ -97,6 +97,19 @@ target_link_libraries(vkbridge_jni PRIVATE vkb_server_common)
 target_compile_definitions(vkbridge_jni PRIVATE VKB_JNI)
 target_link_options(vkbridge_jni PRIVATE -Wl,--no-undefined)
 
+# The NMS encoder fix (server/server_nmsenc.c) rewrites with SPIRV-Tools' optimizer: VKB_SPVTOOLS_DIR names a build of it
+# (scripts/build-spvtools.sh: include/ and lib/libSPIRV-Tools{-link,-opt,}.a; -link for C2a's fused twins); without it the server keeps the game's modules.
+set(VKB_SPVTOOLS_DIR "" CACHE PATH "SPIRV-Tools build for the NMS encoder fix (scripts/build-spvtools.sh)")
+if(VKB_SPVTOOLS_DIR)
+    foreach(t vkbridge_server vkbridge_jni)
+        target_sources(${t} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/server/nmsenc_xform.cpp)
+        target_include_directories(${t} PRIVATE ${VKB_SPVTOOLS_DIR}/include)
+        target_compile_definitions(${t} PRIVATE VKB_HAVE_SPVTOOLS)
+        target_link_libraries(${t} PRIVATE ${VKB_SPVTOOLS_DIR}/lib/libSPIRV-Tools-link.a ${VKB_SPVTOOLS_DIR}/lib/libSPIRV-Tools-opt.a ${VKB_SPVTOOLS_DIR}/lib/libSPIRV-Tools.a)
+    endforeach()
+    set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/server/nmsenc_xform.cpp PROPERTIES COMPILE_OPTIONS "-std=c++17;-fno-exceptions;-fno-rtti")
+endif()
+
 # Client-side
 file(GLOB CLIENT_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/client/*.c")
 set(CLIENT_ALL_SOURCES
@@ -149,77 +162,10 @@ file(GENERATE
 ]=]
 )
 
-file(GLOB LAYER_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/layer/*.cpp")
-set(LAYER_ALL_SOURCES
-    ${SERVER_SOURCES}
-    ${COMMON_GEN_SOURCES}
-    ${CAPS_SOURCE}
-    ${CMAKE_CURRENT_SOURCE_DIR}/common/gen/vkb_gen_server.c
-    ${LAYER_SOURCES}
-)
-
-add_library(VkLayer_malibridge_compat SHARED ${LAYER_ALL_SOURCES})
-target_compile_features(VkLayer_malibridge_compat PRIVATE cxx_std_17)
-target_link_libraries(VkLayer_malibridge_compat PRIVATE vkb_server_common)
-target_link_libraries(VkLayer_malibridge_compat PRIVATE Threads::Threads)
-target_include_directories(VkLayer_malibridge_compat PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/layer
-    ${CMAKE_CURRENT_SOURCE_DIR}/server
-    ${CMAKE_CURRENT_SOURCE_DIR}/common
-    ${CMAKE_CURRENT_SOURCE_DIR}
-)
-target_compile_definitions(VkLayer_malibridge_compat PRIVATE VKB_LAYER)
-# Only the loader's entry points are exported (VKB_LAYER_EXPORT): the server's C functions stay
-# inside the layer, so they cannot bind to (or be bound by) another library's of the same name
-set_target_properties(VkLayer_malibridge_compat PROPERTIES
-    C_VISIBILITY_PRESET hidden
-    CXX_VISIBILITY_PRESET hidden
-    VISIBILITY_INLINES_HIDDEN YES
-    OUTPUT_NAME "VkLayer_malibridge_compat"
-)
-target_link_options(VkLayer_malibridge_compat PRIVATE
-    -Wl,-z,max-page-size=16384
-    -Wl,--build-id=none
-    # The loader exports vkGetInstanceProcAddr too, so without this, the dynamic linker binds the
-    # layer's own copy to the loader's (the first definition in the global scope wins), and the
-    # loader then takes the layer for itself causing a stackoverflow/deadlock
-    -Wl,-Bsymbolic-functions
-    # The static C++ runtime (Android's c++_static) is kept inside the layer too: exported, its
-    # operator new and the like would be another library's in a game's process
-    -Wl,--exclude-libs,ALL
-)
-
-set(LAYER_JSON_PATH
-    "${CMAKE_CURRENT_BINARY_DIR}/VkLayer_malibridge_compat.json")
-file(GENERATE
-    OUTPUT "${LAYER_JSON_PATH}"
-    CONTENT [=[{
-    "file_format_version": "1.1.2",
-    "layer": {
-        "name": "VK_LAYER_MALIBRIDGE_compat",
-        "type": "GLOBAL",
-        "library_path": "./libVkLayer_malibridge_compat.so",
-        "api_version": "1.3.278",
-        "implementation_version": "1",
-        "description": "MaliBridge Compatibility & Errata Layer for Arm Mali",
-        "enable_environment": {
-            "ENABLE_MALIBRIDGE_COMPAT": "1"
-        },
-        "disable_environment": {
-            "DISABLE_MALIBRIDGE_COMPAT": "1"
-        }
-    }
-}
-]=]
-)
-
 install(TARGETS vulkan_droidbridge
     LIBRARY DESTINATION lib/vkbridge
 )
 install(TARGETS vkbridge_server
-    RUNTIME DESTINATION lib/vkbridge
-)
-install(TARGETS VkLayer_malibridge_compat
     RUNTIME DESTINATION lib/vkbridge
 )
 
@@ -235,25 +181,3 @@ install(TARGETS droiddeck-vkbridge-smoke
 install(FILES "${ICD_JSON_PATH}"
     DESTINATION share/vkbridge
 )
-install(FILES "${LAYER_JSON_PATH}"
-    DESTINATION etc/vulkan/implicit_layer.d
-)
-
-find_package(Catch2 3 QUIET)
-set(layer_tests_target "${CMAKE_SYSTEM_PROCESSOR}")
-if(NOT layer_tests_target)
-    set(layer_tests_target "${CMAKE_HOST_SYSTEM_PROCESSOR}")
-endif()
-set(layer_tests_32bit OFF)
-if(CMAKE_C_FLAGS MATCHES "-m32" OR CMAKE_CXX_FLAGS MATCHES "-m32")
-    set(layer_tests_32bit ON) # the host's Catch2 is not 32-bit
-endif()
-if(Catch2_FOUND AND NOT layer_tests_32bit AND
-   layer_tests_target STREQUAL CMAKE_HOST_SYSTEM_PROCESSOR)
-    enable_testing()
-    add_subdirectory(layer/tests)
-else()
-    message(STATUS "unit tests are not built (Catch2: ${Catch2_FOUND}, "
-                   "target: ${layer_tests_target}, host: ${CMAKE_HOST_SYSTEM_PROCESSOR}, "
-                   "32-bit: ${layer_tests_32bit})")
-endif()

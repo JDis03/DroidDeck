@@ -17,6 +17,10 @@
                           * RE8 command buffer named 4 pipelines) */
 #define VKB_LL_WRITES 4 /* images a command buffer writes, named: render targets, BC destinations */
 #define VKB_LL_IN_DRIVER 1 /* a submission's answer while the driver's call has not returned */
+#define VKB_LL_WORK 8   /* submissions with work kept per device past the ring (VKBRIDGE_LL_KEEP): the last ones whose command buffers
+                          * held draws, dispatches or copies (a Mali-G925 tablet, ER 12-01: vkd3d-proton's small submissions pushed the
+                          * one with the work out of the 32 within milliseconds, every record listed 'pipelines: none bound') */
+#define VKB_LL_QUEUES 4 /* ... and each queue's newest (the first VKB_LL_QUEUES queues a device submits to) */
 #define VKB_LL_SEMS 3   /* semaphores named per submission: waits and signals each (the first, across its batches) */
 
 typedef struct vkb_ll_sub {
@@ -58,11 +62,19 @@ typedef struct vkb_ll {
     /* the driver's own GPU fault lines (vkb_ll_driver_log): a burst = lines less than 2 s apart; a fault record on its first */
     uint64_t fe_last_ns;
     uint32_t fe_lines, fe_bursts, fe_records;
+    uint64_t fe_count_ns; /* the last count line past the record cap (0: none yet), and what it had counted */
+    uint32_t fe_count_lines, fe_count_bursts;
     volatile int fhelper;            /* fault records' threads still running */
     PFN_vkGetSemaphoreCounterValue sem_value; /* beneath every layer (server_lost.c): a fault record reads the app's timelines */
     /* RWHO (server_rwho.c, VKBRIDGE_RWHO=1): READ fault lines on this device, the last one recorded (its 64-byte line, when) */
     uint32_t rw_lines, rw_recs;
     uint64_t rw_line, rw_ns;
+    /* kept past the ring (VKBRIDGE_LL_KEEP, default on): copies, written as the ring's entries (seq 0 while written) */
+    int keep;
+    uint32_t wn;                     /* submissions with work kept */
+    vkb_ll_sub work[VKB_LL_WORK];
+    uint64_t qh[VKB_LL_QUEUES];      /* the queues, claimed in submission order (0 free) */
+    vkb_ll_sub qlast[VKB_LL_QUEUES]; /* each one's newest */
 } vkb_ll;
 
 /* server_lost.c's calls */
@@ -74,9 +86,12 @@ void vkb_ll_said(vkb_ll *l, const char *what);
 void vkb_ll_unsaid(vkb_ll *l);
 /* before the driver's call (a submission that blocks in the driver is named too), then its answer */
 vkb_ll_sub *vkb_ll_submit(vkb_ll *l, int kind, VkQueue q, uint32_t n, const void *infos, VkFence f);
-static inline void vkb_ll_answer(vkb_ll_sub *e, VkResult r)
+void vkb_ll_keep(vkb_ll *l, const vkb_ll_sub *e); /* the copies past the ring (server_lostlog.c) */
+static inline void vkb_ll_answer(vkb_ll *l, vkb_ll_sub *e, VkResult r)
 {
-    if (e) __atomic_store_n(&e->r, (int32_t)r, __ATOMIC_RELAXED);
+    if (!e) return;
+    __atomic_store_n(&e->r, (int32_t)r, __ATOMIC_RELAXED);
+    if (l->keep) vkb_ll_keep(l, e); /* with its answer: a copy is never 'still in the driver' */
 }
 void vkb_ll_fences_done(vkb_ll *l, uint32_t n, const VkFence *f, VkBool32 all);
 void vkb_ll_sems_done(vkb_ll *l, const VkSemaphoreWaitInfo *wi);

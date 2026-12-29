@@ -58,9 +58,11 @@
  */
 #define _GNU_SOURCE
 #include "vkb_client.h"
+#include "sm_clock.h"
 #include "gen/vkb_client_gen.h"
 
 #include <sched.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 
@@ -139,6 +141,7 @@ typedef struct sm_fence {
 typedef struct sm_event {
     uint32_t slot;
     uint8_t mirrored;        /* atomic */
+    uint32_t reset_run;      /* reset answers from the mirror in a row (relaxed; for VKBRIDGE_EVPOLL_NAP_US) */
     uint64_t wire_ns;
 } sm_event;
 
@@ -190,11 +193,38 @@ typedef struct vkb_evop {
     uint32_t val;
 } vkb_evop;
 
+/* Nanoseconds on a monotonic clock, only ever compared with other sm_now() values (client/sm_clock.h: the timer
+ * counter on arm64, clock_gettime with VKBRIDGE_SM_CLOCK=gettime or elsewhere). */
 static uint64_t sm_now(void)
 {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+    return sm_clock_now();
+}
+
+/* Mirror answers to event polls, counted per thread and added to the device's count every 64 (the count is only
+ * logged at the end; a shared atomic add on every poll of a spinning app was measurable). Up to 63 per thread go
+ * uncounted. */
+static __thread uint32_t sm_tl_local_event;
+static void sm_count_local_event(vkb_sm_dev *sm)
+{
+    if (++sm_tl_local_event >= 64) {
+        __atomic_add_fetch(&sm->local_event, sm_tl_local_event, __ATOMIC_RELAXED);
+        sm_tl_local_event = 0;
+    }
+}
+
+/* VKBRIDGE_EVPOLL_NAP_US=N (default 0 = off): after 256 reset answers in a row for one event, the polling thread
+ * sleeps N us, so an app spinning on vkGetEventStatus gives its core back. Answers are unchanged; a set event is
+ * seen at most N us later. */
+static uint32_t sm_evpoll_nap_us(void)
+{
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("VKBRIDGE_EVPOLL_NAP_US");
+        long n = e && *e ? strtol(e, NULL, 10) : 0;
+        v = n > 0 && n <= 10000 ? (int)n : 0;
+        if (v) VKB_ONCE(VKB_LOG_WARN, "sync mirror: event-poll nap on: %d us after 256 reset answers in a row (VKBRIDGE_EVPOLL_NAP_US)", v);
+    }
+    return (uint32_t)v;
 }
 
 static int sm_enabled(void)
@@ -293,6 +323,7 @@ static int sm_ready_locked(vkb_device *d, vkb_sm_dev *sm)
     sm->tval = (uint64_t *)((uint8_t *)vm->ptr + SM_TVAL_OFF);
     sm->tstage = (uint64_t *)((uint8_t *)vm->ptr + SM_TSTAGE_OFF);
     sm->tdone = (uint32_t *)((uint8_t *)vm->ptr + SM_TDONE_OFF);
+    VKB_INFO("sync mirror: clock %s%s", sm_clock_source(), getenv("VKBRIDGE_SM_CLOCK") ? " (VKBRIDGE_SM_CLOCK)" : "");
     sm->freelist = malloc(SM_SLOTS * sizeof(*sm->freelist));
     sm->tfree = malloc(SM_TS * sizeof(*sm->tfree));
     sm->sems = calloc(SM_SLOTS, sizeof(*sm->sems));
@@ -1095,13 +1126,20 @@ int vkb_sm_event_status(vkb_device *d, VkEvent ev, VkResult *out)
     if (!e || !__atomic_load_n(&e->mirrored, __ATOMIC_ACQUIRE)) return 0;
     vkb_sm_dev *sm = d->sm;
     if (__atomic_load_n(&sm->slots[e->slot], __ATOMIC_ACQUIRE)) {
-        __atomic_add_fetch(&sm->local_event, 1, __ATOMIC_RELAXED);
+        sm_count_local_event(sm);
+        __atomic_store_n(&e->reset_run, 0, __ATOMIC_RELAXED);
         *out = VK_EVENT_SET;
         return 1;
     }
     uint64_t now = sm_now();
     if (now - __atomic_load_n(&e->wire_ns, __ATOMIC_RELAXED) < SM_RECHECK_NS) {
-        __atomic_add_fetch(&sm->local_event, 1, __ATOMIC_RELAXED);
+        sm_count_local_event(sm);
+        uint32_t nap = sm_evpoll_nap_us();
+        if (nap && __atomic_add_fetch(&e->reset_run, 1, __ATOMIC_RELAXED) >= 256) {
+            __atomic_store_n(&e->reset_run, 0, __ATOMIC_RELAXED);
+            struct timespec ts = {0, (long)nap * 1000};
+            nanosleep(&ts, NULL);
+        }
         *out = VK_EVENT_RESET;
         return 1;
     }

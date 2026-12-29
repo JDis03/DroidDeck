@@ -33,7 +33,7 @@
  * check below, which asks the server about a query the mirror has said "not ready" for too long.
  *
  * VKBRIDGE_QUERY_MIRROR=0 turns this off, VKBRIDGE_QUERY_MIRROR_OCCLUSION=0 for occlusion pools only;
- * VKBRIDGE_QUERY_STUCK_MS sets the stuck-query time.
+ * VKBRIDGE_QUERY_STUCK_MS sets the stuck-query time; late pools are read in blocks (below; on by default, VKBRIDGE_QUERY_BATCH=0 off).
  */
 #define _GNU_SOURCE
 #include "vkb_client.h"
@@ -64,7 +64,26 @@ typedef struct vkb_qmirror {
     uint32_t *nr_since;      /* per query: ms clock of the first of them */
     uint32_t late;           /* atomic: a query of this pool was found done on the GPU while the mirror said not ready (stuck_ask) */
     uint32_t probe_at;       /* atomic: ms clock of this pool's last late probe (stuck_ask), 0 = none yet */
+    /* Batched reads of a late pool (vkb_query_batch_read). gen per query, atomic: +1 before and +1 after a host reset (odd = one
+     * in flight), +2 at each vkCmdResetQueryPool and each end recorded; 0 = never touched. */
+    uint32_t *gen;
+    uint32_t gpu_reset;      /* atomic: a vkCmdResetQueryPool of this pool was recorded: no kept answers, ever */
+    struct vkb_qkept *kept;  /* atomic pointer, made when the pool first reads in a batch */
+    /* VKBRIDGE_QUERY_AHEAD (ahead_send): per query {gen, value} written by the server (CPU) beside value[] in the slab, gen 0 while it
+     * writes (a seqlock); never written by the GPU. slots = count (value[]) + 2 * count with the switch on, count without. */
+    uint64_t *ans;
+    uint32_t slots;
+    uint32_t ahead_at;       /* atomic: ms clock of this pool's last read sent ahead (at most one per LATE_MS) */
+    uint32_t ahead_dry;      /* atomic: ms clock since when reads were sent ahead with no answer used (0 = an answer came) */
 } vkb_qmirror;
+
+/* Answers a batched read brought for queries not asked: val[q] is query q's result for the use gen[q] named (0 = none kept). Read
+ * and written under lock. */
+typedef struct vkb_qkept {
+    pthread_mutex_t lock;
+    uint64_t *val;
+    uint32_t *gen;
+} vkb_qkept;
 
 typedef struct vkb_qop {
     vkb_qmirror *m;
@@ -100,6 +119,11 @@ typedef struct vkb_qm_dev {
     VkQueueFlags *fam_flags;
 } vkb_qm_dev;
 
+static void batch_totals(void);
+static int batch_on(void);
+static int ahead_on(void);
+static void ahead_totals(void);
+
 /* VKBRIDGE_QUERY_MIRROR_OCCLUSION=0 (guest env): occlusion results from the server, timestamps
  * still from the mirror. For a game whose occlusion results would still come wrong from the mirror
  * on some driver (a per-game preset), at the cost of its round trips. */
@@ -123,7 +147,7 @@ static int mirror_enabled(void)
     return v;
 }
 
-/* No mirror in vkd3d-proton processes, on every GPU (qmirror, rnd1 11-26; before: only the drivers listed below).
+/* No mirror in vkd3d-proton processes, on every GPU (qmirror,  11-26; before: only the drivers listed below).
  * Why: vkd3d-proton resolves D3D12 queries on the GPU (vkCmdCopyQueryPoolResults into the app's buffer) and reads none from the
  * host: 0 'query reads' lines in every vkd3d process of the saved logs (RE2/3/4/7/8, Elden Ring, DMC5, Forza, P3R ... on the
  * counted-reads builds), so in its processes the mirror only adds commands to every query reset / timestamp / resolve command buffer
@@ -253,7 +277,7 @@ static void mirror_free(vkb_device *d, vkb_qmirror *m)
     if (m->slab && qm) {
         qslab *sl = m->slab;
         pthread_mutex_lock(&qm->lock);
-        slab_give(sl, (uint32_t)(m->off / 8), m->count);
+        slab_give(sl, (uint32_t)(m->off / 8), m->slots);
         if (!sl->used) {
             /* empty: freed, except one empty standard slab stays (a create/destroy loop would otherwise allocate every time) */
             int other_empty = 0;
@@ -272,6 +296,13 @@ static void mirror_free(vkb_device *d, vkb_qmirror *m)
         pthread_mutex_unlock(&qm->lock);
     }
     if (dead) slab_destroy(d, dead);
+    if (m->kept) {
+        pthread_mutex_destroy(&m->kept->lock);
+        free(m->kept->val);
+        free(m->kept->gen);
+        free(m->kept);
+    }
+    free(m->gen);
     free(m->mirrored);
     free(m->nr_polls);
     free(m->nr_since);
@@ -331,6 +362,8 @@ void vkb_query_destroy_device(vkb_device *d)
     if (qstat_on()) qstat_line(qs_now_ns(), 1); /* the window so far (process-wide counts) */
     vkb_qm_dev *qm = d->qm;
     if (!qm) return;
+    batch_totals();
+    ahead_totals();
     /* Pools the app never destroyed. */
     for (uint32_t i = 0; i < qm->pools.cap; i++)
         if (qm->pools.keys[i] && qm->pools.keys[i] != ~(uint64_t)0) mirror_free(d, qm->pools.vals[i]);
@@ -380,27 +413,31 @@ static vkb_qmirror *mirror_create(vkb_device *d, VkQueryPool pool, uint32_t coun
 {
     vkb_qm_dev *qm = d->qm;
     vkb_qmirror *m = calloc(1, sizeof(*m));
-    if (!m || !(m->mirrored = calloc(count, 1)) || !(m->nr_polls = calloc(count, 4)) || !(m->nr_since = calloc(count, 4))) {
+    if (!m || !(m->mirrored = calloc(count, 1)) || !(m->nr_polls = calloc(count, 4)) || !(m->nr_since = calloc(count, 4)) ||
+        (batch_on() && !(m->gen = calloc(count, 4)))) { /* gen: only with the batch on (the default; VKBRIDGE_QUERY_BATCH=0 off) */
         if (m) {
             free(m->mirrored);
             free(m->nr_polls);
+            free(m->nr_since);
         }
         free(m);
         return NULL;
     }
     m->pool = pool;
     m->count = count;
+    m->slots = ahead_on() && m->gen ? 3 * count : count; /* value[] + the server's {gen, value} answers (VKBRIDGE_QUERY_AHEAD) */
+    uint32_t slots = m->slots;
     qslab *sl = NULL;
     uint32_t off = 0;
     pthread_mutex_lock(&qm->lock);
     for (qslab *o = qm->slabs; o && !sl; o = o->next)
-        if (o->slots - o->used >= count && slab_take(o, count, &off)) sl = o;
+        if (o->slots - o->used >= slots && slab_take(o, slots, &off)) sl = o;
     pthread_mutex_unlock(&qm->lock);
     if (!sl) {
-        qslab *ns = slab_make(d, count <= QSLAB_SLOTS ? QSLAB_SLOTS : count); /* a pool bigger than a slab gets one of its own size */
+        qslab *ns = slab_make(d, slots <= QSLAB_SLOTS ? QSLAB_SLOTS : slots); /* a pool bigger than a slab gets one of its own size */
         if (!ns) goto fail;
         pthread_mutex_lock(&qm->lock);
-        slab_take(ns, count, &off); /* fresh: it fits */
+        slab_take(ns, slots, &off); /* fresh: it fits */
         ns->next = qm->slabs;
         qm->slabs = ns;
         qm->nslabs++;
@@ -416,6 +453,10 @@ static vkb_qmirror *mirror_create(vkb_device *d, VkQueryPool pool, uint32_t coun
     m->off = (VkDeviceSize)off * 8;
     m->value = sl->base + off;
     for (uint32_t i = 0; i < count; i++) m->value[i] = PENDING; /* a reused range holds the last pool's values */
+    if (slots > count) {
+        m->ans = m->value + count;
+        for (uint32_t i = 0; i < 2 * count; i++) __atomic_store_n(&m->ans[i], 0, __ATOMIC_RELAXED); /* gen 0: no answer */
+    }
     return m;
 fail:
     VKB_ONCE(VKB_LOG_WARN, "query mirror: a pool could not get its mirror; its results stay on the wire (logged once)");
@@ -462,6 +503,7 @@ VKAPI_ATTR void VKAPI_CALL vkb_ep_vkResetQueryPool(VkDevice device, VkQueryPool 
          * still recording; sent to the server, those were ~5,400 round trips a second in DRG. A
          * command buffer that ends one without being able to copy it unmirrors it (below). */
         for (uint32_t q = firstQuery; q < end; q++) {
+            if (m->gen) __atomic_add_fetch(&m->gen[q], 1, __ATOMIC_SEQ_CST); /* odd: a reset on its way (vkb_query_batch_read keeps nothing) */
             __atomic_store_n(&m->value[q], PENDING, __ATOMIC_RELEASE);
             __atomic_store_n(&m->mirrored[q], 1, __ATOMIC_RELEASE);
             __atomic_store_n(&m->nr_polls[q], 0, __ATOMIC_RELAXED);
@@ -470,6 +512,11 @@ VKAPI_ATTR void VKAPI_CALL vkb_ep_vkResetQueryPool(VkDevice device, VkQueryPool 
     vkb_qvis_reset(queryPool, firstQuery, queryCount);
     vkb_wire_vkResetQueryPool(device, queryPool, firstQuery, queryCount);
     vkb_query_host_reset_note(queryPool, firstQuery, queryCount); /* icd.c: reads keep the barrier until it has run */
+    if (m && m->gen && firstQuery < m->count) {
+        uint32_t end = queryCount > m->count - firstQuery ? m->count : firstQuery + queryCount;
+        /* even again, after its seq is noted: a batched read that sees this gen finds the note */
+        for (uint32_t q = firstQuery; q < end; q++) __atomic_add_fetch(&m->gen[q], 1, __ATOMIC_SEQ_CST);
+    }
 }
 
 /* ------------------------------------------------------------------ recording */
@@ -508,6 +555,7 @@ static void ended(VkCommandBuffer commandBuffer, VkQueryPool queryPool, uint32_t
     vkb_cmdbuf *cb = vkb_cb(commandBuffer);
     if (cb->recording) vkb_qvis_end(cb, queryPool, query);
     vkb_qmirror *m = mirror_of(cb->device, queryPool);
+    if (m && m->gen && query < m->count) __atomic_add_fetch(&m->gen[query], 2, __ATOMIC_SEQ_CST); /* a new use: kept answers of the last are void */
     if (m && cb->recording && query < m->count) qop_add(cb, m, query, 1, 0);
 }
 
@@ -522,6 +570,11 @@ VKAPI_ATTR void VKAPI_CALL vkb_ep_vkCmdResetQueryPool(VkCommandBuffer commandBuf
     vkb_cmdbuf *cb = vkb_cb(commandBuffer);
     if (cb->recording) vkb_qvis_reset(queryPool, firstQuery, queryCount);
     vkb_qmirror *m = mirror_of(cb->device, queryPool);
+    if (m) {
+        /* a reset that runs with a submit: when it has run is not known here, so this pool keeps no batched answers */
+        __atomic_store_n(&m->gpu_reset, 1, __ATOMIC_SEQ_CST);
+        for (uint32_t q = firstQuery; m->gen && q < m->count && q - firstQuery < queryCount; q++) __atomic_add_fetch(&m->gen[q], 2, __ATOMIC_SEQ_CST);
+    }
     if (!m || !cb->recording || firstQuery >= m->count) return;
     uint32_t n = queryCount > m->count - firstQuery ? m->count - firstQuery : queryCount;
     /* After earlier writes of the mirror (earlier copies and fills of the same values). */
@@ -1041,14 +1094,474 @@ void vkb_query_wire_answer(vkb_device *d, VkQueryPool pool, uint32_t first, uint
         return;
     }
     for (uint32_t q = first; q < first + count && q < m->count; q++) __atomic_store_n(&m->mirrored[q], 0, __ATOMIC_RELEASE);
-    if (!__atomic_exchange_n(&m->late, 1, __ATOMIC_RELAXED))
+    if (!__atomic_exchange_n(&m->late, 1, __ATOMIC_RELAXED)) {
         VKB_INFO("query mirror: pool %llx is late (the GPU had a result %u ms before the mirror): its not-ready queries are asked of the "
                  "server after %d ms from now on", (unsigned long long)(uintptr_t)pool, stuck_probe.ms, LATE_MS);
+        static int told_off;
+        if (!batch_on() && !__atomic_exchange_n(&told_off, 1, __ATOMIC_RELAXED))
+            vkb_log_info_always("query batch: off (VKBRIDGE_QUERY_BATCH=0 or this game's row): late pools are read one query at a time");
+    }
     uint32_t n = __atomic_add_fetch(&stuck_found, 1, __ATOMIC_RELAXED);
     if (n <= 5 || (n & (n - 1)) == 0)
         VKB_WARN("query mirror: query %u+%u of pool %llx was not ready in the mirror for %u ms but done on the GPU; answered by the "
                  "server until it is reset (%u so far)",
                  first, count, (unsigned long long)(uintptr_t)pool, stuck_probe.ms, n);
+}
+
+/* ------------------------------------------------------------------ batched reads of late pools
+ *
+ * A UE4 game through DXVK (a player log, 2026-11-13), the minutes it was CPU-bound: in a pool found late
+ * (above) UE4's render thread asked the server for each occlusion result, one query per round trip: 24-43k vkGetQueryPoolResults
+ * round trips per 10 s on that thread, ~52 us each, 0.9-2.5 s of every 10 s blocked, about 7 ms a frame on the thread that bounds it.
+ * The queries it reads one after the other were ended in the same passes and are mostly done on the GPU at the same time.
+ *
+ * So a read of a late pool that goes to the server (no WAIT, PARTIAL or STATUS flag; up to 16 queries) reads the whole 256-query
+ * block holding it instead, with availability: the app's own answer is built from it as the driver writes one (a value only for
+ * an available query, its availability word, 32-bit values cut as the mirror cuts them). Every OTHER available query r of the block
+ * is kept, and answers r's later reads with no round trip, only while it is the answer for r's current use:
+ *   - r's last host reset (icd.c's note of its seq, an upper bound) had run on the server when it read r: the seq had run before the
+ *     read was sent, or the read itself carried a barrier at or past it. A reset still queued on the client, or queued but not yet
+ *     run there, leaves the server answering for the use before it: such an answer is not kept;
+ *   - nothing touched r since: no host reset in flight when the read was sent (gen even), and gen unchanged when an answer is used
+ *     (a host reset, an end or a vkCmdResetQueryPool recorded after the read changes it);
+ *   - the pool was never reset on the GPU (when such a reset runs is not known on the client), and r was host-reset at least once.
+ * No new command, no thread, nothing on the GPU: the server runs the same vkGetQueryPoolResults over more queries (a reply of 4 KB).
+ * Memory: 4 bytes per query of every mirrored pool (gen), 12 more per query once a pool reads in a batch.
+ * On by default (batch_on; was a lead until  12-10): VKBRIDGE_QUERY_BATCH=0 or the game's row :0 turns it off; off, no gen array is
+ * kept and reads go one query at a time as before. One line per 10 s with batched reads: reads, answers kept, reads answered from them, answers
+ * not kept by the reset rule / by a reset since. Test hooks (host tests only): VKBRIDGE_TEST_QUERY_BATCH_NOGEN=1 leaves the gen
+ * check out, VKBRIDGE_TEST_QUERY_BATCH_NORESET=1 the reset rule, VKBRIDGE_TEST_QUERY_BATCH_HOLD_MS=N holds each batched read N ms
+ * between the server's answer and keeping it: the tests show they catch what each guards. */
+#define BATCH_BLOCK 256u
+#define BATCH_MAX_ASK 16u
+
+/* VKBRIDGE_QUERY_BATCH in the guest wins (=0: the kill switch); else this game's entry in VKBRIDGE_QUERY_BATCH_GAMES=<app id>:1|0,...
+ * (the app's per-game row, sent for every game of the session); else ON, for every game ( 12-10:  G925 ABBAs Ghostrunner
+ * 26.15 -> 36.05 fps = +37.9 %, query round trips 75k -> 12k per 10 s; Stray DX11 -0.6 % and RE2 DX11 +0.4 % = noise where GPU-bound) */
+static int batch_on(void)
+{
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("VKBRIDGE_QUERY_BATCH");
+        if (e && *e) {
+            v = !strcmp(e, "1");
+        } else {
+            const char *id = getenv("SteamAppId");
+            int g = vkb_game_choice(getenv("VKBRIDGE_QUERY_BATCH_GAMES"), id);
+            v = g != 0; /* not listed: on (the default) */
+            if (g >= 0)
+                vkb_log_info_always("query batch: this game's row says %s (VKBRIDGE_QUERY_BATCH_GAMES, SteamAppId %s)", v ? "on" : "off", id);
+        }
+    }
+    return v;
+}
+
+static int test_hook(const char *name)
+{
+    const char *e = getenv(name);
+    return e && *e && strcmp(e, "0") != 0;
+}
+
+static struct {
+    int nogen, noreset, hold_ms, init;
+} bhook;
+
+static void bhook_init(void)
+{
+    if (__atomic_load_n(&bhook.init, __ATOMIC_ACQUIRE)) return;
+    bhook.nogen = test_hook("VKBRIDGE_TEST_QUERY_BATCH_NOGEN");
+    bhook.noreset = test_hook("VKBRIDGE_TEST_QUERY_BATCH_NORESET");
+    const char *h = getenv("VKBRIDGE_TEST_QUERY_BATCH_HOLD_MS");
+    bhook.hold_ms = h && *h ? atoi(h) : 0;
+    if (bhook.nogen) VKB_WARN("query batch: test: VKBRIDGE_TEST_QUERY_BATCH_NOGEN=1: kept answers are used even after the query's reset");
+    if (bhook.noreset) VKB_WARN("query batch: test: VKBRIDGE_TEST_QUERY_BATCH_NORESET=1: answers kept whether or not the reset had run");
+    if (bhook.hold_ms > 0) VKB_WARN("query batch: test: each batched read held %d ms before its answers are kept", bhook.hold_ms);
+    __atomic_store_n(&bhook.init, 1, __ATOMIC_RELEASE);
+}
+
+/* counters (relaxed atomics): this window's and the run's */
+enum { BS_READS, BS_KEPT, BS_USED, BS_RULE, BS_TOUCHED, BS_N };
+static uint64_t bstat[BS_N], btotal[BS_N];
+static uint32_t bstat_at;
+
+static void bstat_add(int i, uint64_t n)
+{
+    if (!n) return;
+    __atomic_add_fetch(&bstat[i], n, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&btotal[i], n, __ATOMIC_RELAXED);
+}
+
+static void bstat_line(void)
+{
+    uint32_t now = now_ms(), at = __atomic_load_n(&bstat_at, __ATOMIC_RELAXED);
+    if (!at) {
+        if (__atomic_compare_exchange_n(&bstat_at, &at, now ? now : 1, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+            vkb_log_info_always("query batch: on: a late pool's server read brings every ready query of its %u-query block; an answer kept is used "
+                     "only while its query is not reset or ended again and only if its last reset had run on the server "
+                     "(VKBRIDGE_QUERY_BATCH=1; off by default)", BATCH_BLOCK);
+        return;
+    }
+    if (now - at < 10000 || !__atomic_compare_exchange_n(&bstat_at, &at, now ? now : 1, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) return;
+    uint64_t v[BS_N];
+    for (int i = 0; i < BS_N; i++) v[i] = __atomic_exchange_n(&bstat[i], 0, __ATOMIC_RELAXED);
+    vkb_log_info_always("query batch: %.1fs: %llu late-pool reads batched, %llu answers kept, %llu reads answered from them, not kept: %llu "
+             "(reset not run on the server yet) %llu (query reset or ended since)",
+             (now - at) / 1000.0, (unsigned long long)v[BS_READS], (unsigned long long)v[BS_KEPT], (unsigned long long)v[BS_USED],
+             (unsigned long long)v[BS_RULE], (unsigned long long)v[BS_TOUCHED]);
+}
+
+static vkb_qkept *kept_of(vkb_qmirror *m, int make)
+{
+    vkb_qkept *k = __atomic_load_n(&m->kept, __ATOMIC_ACQUIRE);
+    if (k || !make) return k;
+    k = calloc(1, sizeof(*k));
+    if (!k || !(k->val = calloc(m->count, 8)) || !(k->gen = calloc(m->count, 4))) {
+        if (k) {
+            free(k->val);
+            free(k);
+        }
+        return NULL;
+    }
+    pthread_mutex_init(&k->lock, NULL);
+    vkb_qkept *none = NULL;
+    if (!__atomic_compare_exchange_n(&m->kept, &none, k, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        pthread_mutex_destroy(&k->lock);
+        free(k->val);
+        free(k->gen);
+        free(k);
+        return none;
+    }
+    return k;
+}
+
+/* vkb_query_results: [first, first+count) of a late pool answered when each query is ready in the mirror or kept from a batched
+ * read; 1 = answered (all available). */
+static int batch_answer(vkb_qmirror *m, uint32_t first, uint32_t count, void *data, VkDeviceSize stride, VkQueryResultFlags flags,
+                        VkResult *result)
+{
+    vkb_qkept *k = kept_of(m, 0);
+    if (!k || __atomic_load_n(&m->gpu_reset, __ATOMIC_SEQ_CST)) return 0;
+    uint64_t vals[BATCH_MAX_ASK];
+    if (count > BATCH_MAX_ASK) return 0;
+    uint32_t used = 0;
+    pthread_mutex_lock(&k->lock);
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t q = first + i;
+        uint64_t v = __atomic_load_n(&m->value[q], __ATOMIC_ACQUIRE);
+        if (__atomic_load_n(&m->mirrored[q], __ATOMIC_ACQUIRE) && v != PENDING) {
+            vals[i] = v;
+            continue;
+        }
+        uint32_t g = __atomic_load_n(&m->gen[q], __ATOMIC_SEQ_CST), kg = k->gen[q];
+        if (!kg || (kg != g && !bhook.nogen)) {
+            pthread_mutex_unlock(&k->lock);
+            return 0;
+        }
+        vals[i] = k->val[q];
+        used++;
+    }
+    pthread_mutex_unlock(&k->lock);
+    if (!used) return 0; /* the mirror's own answer, as before */
+    int b64 = (flags & VK_QUERY_RESULT_64_BIT) != 0, avail = (flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) != 0;
+    for (uint32_t i = 0; i < count; i++) {
+        uint8_t *out = (uint8_t *)data + (size_t)i * stride;
+        if (__atomic_load_n(&m->nr_polls[first + i], __ATOMIC_RELAXED)) __atomic_store_n(&m->nr_polls[first + i], 0, __ATOMIC_RELAXED);
+        if (b64) {
+            uint64_t a[2] = {vals[i], 1};
+            memcpy(out, a, avail ? 16 : 8);
+        } else {
+            uint32_t a[2] = {(uint32_t)vals[i], 1};
+            memcpy(out, a, avail ? 8 : 4);
+        }
+    }
+    bstat_add(BS_USED, used);
+    *result = VK_SUCCESS;
+    return 1;
+}
+
+/* icd.c, for a read about to go to the server (query_poll_free already ran: this is that next call). 1 = sent batched, *result
+ * and the app's data set as the driver's own read would; 0 = send the app's read as it is. */
+int vkb_query_batch_read(vkb_device *d, VkQueryPool pool, uint32_t first, uint32_t count, size_t size, void *data, VkDeviceSize stride,
+                         VkQueryResultFlags flags, VkResult *result)
+{
+    if (!batch_on()) return 0;
+    vkb_qmirror *m = mirror_of(d, pool);
+    if (!m || !__atomic_load_n(&m->late, __ATOMIC_RELAXED) || __atomic_load_n(&m->gpu_reset, __ATOMIC_SEQ_CST)) return 0;
+    if (flags & ~(VkQueryResultFlags)(VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT)) return 0;
+    if (!count || count > BATCH_MAX_ASK || first >= m->count || count > m->count - first) return 0;
+    int b64 = (flags & VK_QUERY_RESULT_64_BIT) != 0, avail = (flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) != 0;
+    /* a 32-bit timestamp may saturate in the driver where a cut 64-bit one wraps: the app's read as it is */
+    if (!b64 && m->type != VK_QUERY_TYPE_OCCLUSION) return 0;
+    size_t elem = (b64 ? 8 : 4) * (avail ? 2 : 1);
+    if ((count - 1) * stride + elem > size) return 0;
+    bhook_init();
+    vkb_qkept *k = kept_of(m, 1);
+    if (!k) return 0;
+    /* the block holding the asked queries (and them, if they cross its end) */
+    uint32_t blo = first & ~(BATCH_BLOCK - 1), bhi = blo + BATCH_BLOCK;
+    if (bhi < first + count) bhi = first + count;
+    if (bhi > m->count) bhi = m->count;
+    uint32_t bn = bhi - blo;
+    uint32_t g0[BATCH_BLOCK + BATCH_MAX_ASK];
+    uint64_t rs[BATCH_BLOCK + BATCH_MAX_ASK];
+    uint8_t want[BATCH_BLOCK + BATCH_MAX_ASK], ran[BATCH_BLOCK + BATCH_MAX_ASK];
+    /* gen first, then the reset notes: a gen seen even after a reset was taken after that reset's note (vkb_ep_vkResetQueryPool) */
+    for (uint32_t i = 0; i < bn; i++) g0[i] = __atomic_load_n(&m->gen[blo + i], __ATOMIC_SEQ_CST);
+    if (!vkb_query_reset_seqs(pool, blo, bn, rs)) {
+        static int told;
+        if (!__atomic_exchange_n(&told, 1, __ATOMIC_RELAXED))
+            vkb_log_info_always("query batch: off: host resets are not noted (VKBRIDGE_QUERY_NOBARRIER=0); late pools are read one query at a time");
+        return 0;
+    }
+    /* The range read: the asked queries and the run of their neighbours in the block that the server certainly has initialized
+     * (reading a query never reset is not allowed): host-reset before (gen >= 2) and not a first reset still on its way (gen 1, or
+     * gen 2 = reset once, never ended, with its reset not yet seen run). Never-used queries of a big pool (DXVK's 16384) stay out. */
+#define READABLE(i) (g0[i] >= 2 && !(g0[i] == 2 && !vkb_async_ran(rs[i])))
+    uint32_t a0 = first - blo, a1 = first + count - blo, s = a0, e = a1;
+    while (s > 0 && READABLE(s - 1)) s--;
+    while (e < bn && READABLE(e)) e++;
+#undef READABLE
+    uint32_t lo = blo + s, n = e - s;
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t q = lo + i, j = s + i;
+        int asked = j >= a0 && j < a1;
+        int have = __atomic_load_n(&m->mirrored[q], __ATOMIC_ACQUIRE) && __atomic_load_n(&m->value[q], __ATOMIC_ACQUIRE) != PENDING;
+        g0[i] = g0[j];
+        rs[i] = rs[j];
+        want[i] = !asked && !have && g0[i] >= 2 && !(g0[i] & 1) && rs[i];
+        ran[i] = want[i] && vkb_async_ran(rs[i]);
+    }
+    uint64_t tmp[2 * (BATCH_BLOCK + BATCH_MAX_ASK)];
+    VkResult wr = vkb_wire_vkGetQueryPoolResults((VkDevice)d, pool, lo, n, (size_t)n * 16, tmp, 16,
+                                                VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
+    uint64_t barrier = vkb_call_last_barrier();
+    if (wr != VK_SUCCESS && wr != VK_NOT_READY) return 0; /* the app's own read then says what is wrong */
+    /* the app's answer, as the driver writes one without WAIT and PARTIAL: values of available queries only */
+    int all = 1;
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t j = first + i - lo;
+        uint64_t v = tmp[2 * j], a = tmp[2 * j + 1] != 0;
+        uint8_t *out = (uint8_t *)data + (size_t)i * stride;
+        all &= (int)a;
+        if (b64) {
+            if (a) memcpy(out, &v, 8);
+            if (avail) memcpy(out + 8, &a, 8);
+        } else {
+            uint32_t v32 = (uint32_t)v, a32 = (uint32_t)a;
+            if (a) memcpy(out, &v32, 4);
+            if (avail) memcpy(out + 4, &a32, 4);
+        }
+    }
+    *result = all ? VK_SUCCESS : VK_NOT_READY;
+    if (bhook.hold_ms > 0) {
+        VKB_WARN("query batch: test: held %d ms (pool %llx, %u+%u)", bhook.hold_ms, (unsigned long long)(uintptr_t)pool, lo, n);
+        struct timespec ts = {bhook.hold_ms / 1000, (long)(bhook.hold_ms % 1000) * 1000000L};
+        nanosleep(&ts, NULL);
+    }
+    uint64_t kept = 0, rule = 0, touched = 0;
+    pthread_mutex_lock(&k->lock);
+    for (uint32_t i = 0; i < n; i++) {
+        if (!want[i] || !tmp[2 * i + 1]) continue;
+        uint32_t q = lo + i;
+        if (!ran[i] && !(barrier && rs[i] <= barrier) && !bhook.noreset) {
+            rule++;
+            continue;
+        }
+        if (__atomic_load_n(&m->gen[q], __ATOMIC_SEQ_CST) != g0[i] && !bhook.nogen) {
+            touched++;
+            continue;
+        }
+        k->val[q] = tmp[2 * i];
+        k->gen[q] = g0[i];
+        kept++;
+    }
+    pthread_mutex_unlock(&k->lock);
+    bstat_add(BS_READS, 1);
+    bstat_add(BS_KEPT, kept);
+    bstat_add(BS_RULE, rule);
+    bstat_add(BS_TOUCHED, touched);
+    bstat_line();
+    return 1;
+}
+
+static void batch_totals(void)
+{
+    if (!__atomic_load_n(&btotal[BS_READS], __ATOMIC_RELAXED)) return;
+    vkb_log_info_always("query batch: run: %llu late-pool reads batched, %llu answers kept, %llu reads answered from them, not kept: %llu (reset "
+             "not run on the server yet) %llu (query reset or ended since)",
+             (unsigned long long)btotal[BS_READS], (unsigned long long)btotal[BS_KEPT], (unsigned long long)btotal[BS_USED],
+             (unsigned long long)btotal[BS_RULE], (unsigned long long)btotal[BS_TOUCHED]);
+}
+
+/* ------------------------------------------------------------------ late pools: reads sent ahead (VKBRIDGE_QUERY_AHEAD)
+ *
+ * Ghostrunner (UE4 through DXVK) on a Mali-G925 tablet, 12-10 (session 49, query batch on): UE4's render thread read ~1.1 M query results a
+ * 10 s, 98 % from the mirror; the 10-23k that still went to the server ('why: stuck', late pools after LATE_MS) cost that thread
+ * 3.0-3.8 s of every 10 s (0.33 ms a round trip, the server's handler 8 us). The batch made each of them bring its block, but each is
+ * still a round trip the thread waits on.
+ *
+ * So with VKBRIDGE_QUERY_AHEAD=1 (off by default; needs the batch, whose rules it keeps) a late pool's ask is not a round trip: the
+ * client sends vkbQueryAhead with no reply - the block's readable range (as the batch reads it) and, per query, the gen it is asked
+ * for (0 = not wanted: a host reset in flight, never reset, or the mirror has it) - and answers this read from the mirror (not ready)
+ * as it would have for a poll under LATE_MS. The server runs it in the process's order (after every request queued before it,
+ * the queries' host resets included), reads the range once without WAIT, and for each available wanted query writes {gen, value}
+ * into this pool's answer slots in the mirror's slab (server_qahead.c; CPU writes, gen 0 first: a seqlock). A later read takes an
+ * answer only when its gen is the query's gen NOW (a host reset, an end or a vkCmdResetQueryPool recorded since changes it), so an
+ * answer for an older use is never used; pools ever reset on the GPU stay out (the batch's rule). The answer slots are never
+ * written by the GPU (issue #37's exactness: one word per answer, read between two loads of its gen).
+ * Cost: 16 bytes of shared memory per query of every mirrored pool with the switch on (DXVK's 16384-query pool: 256 KB), one
+ * request (~1 KB) per late pool per LATE_MS while a thread polls it, the server's read of up to 272 queries per request.
+ * The asks that find a pool late (the late probe, the 200 ms rule) stay synchronous: they decide lateness. */
+static int ahead_on(void)
+{
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("VKBRIDGE_QUERY_AHEAD");
+        int on = e && !strcmp(e, "1") && batch_on();
+        if (on)
+            vkb_log_info_always("query ahead: on: a late pool's server read is sent ahead with no reply; the server writes the block's ready "
+                                "answers into the mirror's memory (VKBRIDGE_QUERY_AHEAD=1; off by default)");
+        else if (e && !strcmp(e, "1"))
+            vkb_log_info_always("query ahead: off: it needs the query batch (VKBRIDGE_QUERY_BATCH)");
+        v = on;
+    }
+    return v;
+}
+
+/* Reads sent ahead for this long with no answer used: the next ask is a round trip, as without the switch (a server that refuses
+ * the request, or answers that never come, must not leave a query not ready for good: the DRG hang class above) */
+#define AHEAD_DRY_MS 100
+
+enum { AS_SENT, AS_USED, AS_DRY, AS_N };
+static uint64_t astat[AS_N], atotal[AS_N];
+static uint32_t astat_at;
+
+static void astat_add(int i, uint64_t n)
+{
+    __atomic_add_fetch(&astat[i], n, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&atotal[i], n, __ATOMIC_RELAXED);
+    uint32_t now = now_ms(), at = __atomic_load_n(&astat_at, __ATOMIC_RELAXED);
+    if (!at) {
+        __atomic_compare_exchange_n(&astat_at, &at, now ? now : 1, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+        return;
+    }
+    if (now - at < 10000 || !__atomic_compare_exchange_n(&astat_at, &at, now ? now : 1, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) return;
+    uint64_t sent = __atomic_exchange_n(&astat[AS_SENT], 0, __ATOMIC_RELAXED), used = __atomic_exchange_n(&astat[AS_USED], 0, __ATOMIC_RELAXED),
+             dry = __atomic_exchange_n(&astat[AS_DRY], 0, __ATOMIC_RELAXED);
+    vkb_log_info_always("query ahead: %.1fs: %llu late-pool reads sent ahead (no round trip), %llu reads answered from the server's answers, "
+                        "%llu asked of the server after %d ms with no answer", (now - at) / 1000.0, (unsigned long long)sent,
+                        (unsigned long long)used, (unsigned long long)dry, AHEAD_DRY_MS);
+}
+
+/* A query's answer from the server's slots, for its current use: 1 and *v set, else 0. */
+static int ahead_get(vkb_qmirror *m, uint32_t q, uint64_t *v)
+{
+    uint32_t g = __atomic_load_n(&m->gen[q], __ATOMIC_SEQ_CST);
+    if (g < 2 || (g & 1)) return 0;
+    uint64_t *a = m->ans + 2 * (size_t)q;
+    uint64_t g1 = __atomic_load_n(&a[0], __ATOMIC_ACQUIRE);
+    if (g1 != g) return 0;
+    uint64_t val = __atomic_load_n(&a[1], __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    if (__atomic_load_n(&a[0], __ATOMIC_RELAXED) != g1) return 0;
+    *v = val;
+    return 1;
+}
+
+/* A late pool's read answered from the mirror and the server's answers: 1 when every query has one (*result, data as the driver
+ * writes them without WAIT/PARTIAL), 0 = on to the mirror's own path. */
+static int ahead_answer(vkb_qmirror *m, uint32_t first, uint32_t count, void *data, VkDeviceSize stride, VkQueryResultFlags flags,
+                        VkResult *result)
+{
+    /* any flags, as batch_answer: an answer here is final and available (WAIT has nothing to wait for, PARTIAL gets the final value) */
+    if (!m->ans || !m->gen || count > BATCH_MAX_ASK || __atomic_load_n(&m->gpu_reset, __ATOMIC_SEQ_CST)) return 0;
+    uint64_t vals[BATCH_MAX_ASK];
+    uint32_t used = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t q = first + i;
+        uint64_t v = __atomic_load_n(&m->value[q], __ATOMIC_ACQUIRE);
+        if (__atomic_load_n(&m->mirrored[q], __ATOMIC_ACQUIRE) && v != PENDING) {
+            vals[i] = v;
+            continue;
+        }
+        if (!ahead_get(m, q, &vals[i])) return 0;
+        used++;
+    }
+    if (!used) return 0;
+    int b64 = (flags & VK_QUERY_RESULT_64_BIT) != 0, avail = (flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) != 0;
+    for (uint32_t i = 0; i < count; i++) {
+        uint8_t *out = (uint8_t *)data + (size_t)i * stride;
+        if (__atomic_load_n(&m->nr_polls[first + i], __ATOMIC_RELAXED)) __atomic_store_n(&m->nr_polls[first + i], 0, __ATOMIC_RELAXED);
+        if (b64) {
+            uint64_t a[2] = {vals[i], 1};
+            memcpy(out, a, avail ? 16 : 8);
+        } else {
+            uint32_t a[2] = {(uint32_t)vals[i], 1};
+            memcpy(out, a, avail ? 8 : 4);
+        }
+    }
+    __atomic_store_n(&m->ahead_dry, 0, __ATOMIC_RELAXED);
+    astat_add(AS_USED, used);
+    *result = VK_SUCCESS;
+    return 1;
+}
+
+/* The ask of a late pool, sent ahead with no reply instead of a round trip: 1 = sent (the caller answers from the mirror), 0 = ask the
+ * server as before. Same range as the batch read (the readable run of the block around the asked queries). */
+static int ahead_send(vkb_device *d, vkb_qmirror *m, VkQueryPool pool, uint32_t first, uint32_t count, VkQueryResultFlags flags)
+{
+    if (!m->ans || !m->gen || !count || count > BATCH_MAX_ASK || __atomic_load_n(&m->gpu_reset, __ATOMIC_SEQ_CST)) return 0;
+    if (flags & ~(VkQueryResultFlags)(VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT)) return 0;
+    if (!(flags & VK_QUERY_RESULT_64_BIT) && m->type != VK_QUERY_TYPE_OCCLUSION) return 0; /* the batch's 32-bit timestamp rule */
+    uint32_t now = now_ms(), at = __atomic_load_n(&m->ahead_at, __ATOMIC_RELAXED), dry = __atomic_load_n(&m->ahead_dry, __ATOMIC_RELAXED);
+    if (!dry || (at && now - at >= AHEAD_DRY_MS)) __atomic_store_n(&m->ahead_dry, now ? now : 1, __ATOMIC_RELAXED); /* a new run of asks */
+    else if (now - dry >= AHEAD_DRY_MS) {
+        __atomic_store_n(&m->ahead_dry, now ? now : 1, __ATOMIC_RELAXED);
+        astat_add(AS_DRY, 1);
+        return 0;
+    }
+    /* one request a pool per LATE_MS: the server reads the whole block each time */
+    if (at && now - at < LATE_MS) return 1;
+    __atomic_store_n(&m->ahead_at, now ? now : 1, __ATOMIC_RELAXED);
+    uint32_t blo = first & ~(BATCH_BLOCK - 1), bhi = blo + BATCH_BLOCK;
+    if (bhi < first + count) bhi = first + count;
+    if (bhi > m->count) bhi = m->count;
+    uint32_t bn = bhi - blo;
+    uint32_t g0[BATCH_BLOCK + BATCH_MAX_ASK];
+    for (uint32_t i = 0; i < bn; i++) g0[i] = __atomic_load_n(&m->gen[blo + i], __ATOMIC_SEQ_CST);
+    /* readable on the server when this runs there: reset from the host before (gen >= 2: its reset was queued before this request;
+     * the request runs after it). The asked ones must be readable, or the read goes to the server as before. */
+    uint32_t a0 = first - blo, a1 = first + count - blo, s0 = a0, e0 = a1;
+    for (uint32_t j = a0; j < a1; j++)
+        if (g0[j] < 2) return 0;
+    while (s0 > 0 && g0[s0 - 1] >= 2) s0--;
+    while (e0 < bn && g0[e0] >= 2) e0++;
+    uint32_t lo = blo + s0, n = e0 - s0;
+    qslab *sl = m->slab;
+    vkb_call c;
+    vkb_call_begin(&c, VKB_CMD_vkbQueryAhead, vkb_table_of((const void *)d));
+    vkb_enc_u64(&c.e, vkb_remote((const void *)d));
+    vkb_enc_u64(&c.e, (uint64_t)pool);
+    vkb_enc_u32(&c.e, lo);
+    vkb_enc_u32(&c.e, n);
+    vkb_enc_u64(&c.e, (uint64_t)sl->mem);
+    vkb_enc_u64(&c.e, (uint64_t)((m->ans - sl->base) + 2 * (size_t)lo) * 8); /* byte offset of query lo's answer in the slab's memory */
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t q = lo + i, g = g0[s0 + i];
+        int have = __atomic_load_n(&m->mirrored[q], __ATOMIC_ACQUIRE) && __atomic_load_n(&m->value[q], __ATOMIC_ACQUIRE) != PENDING;
+        vkb_enc_u32(&c.e, !have && !(g & 1) ? g : 0); /* 0: not wanted (a host reset in flight, or the mirror has it) */
+    }
+    if (!vkb_call_exec_async(&c)) return 0;
+    astat_add(AS_SENT, 1);
+    return 1;
+}
+
+static void ahead_totals(void)
+{
+    if (!__atomic_load_n(&atotal[AS_SENT], __ATOMIC_RELAXED)) return;
+    vkb_log_info_always("query ahead: run: %llu late-pool reads sent ahead, %llu reads answered from the server's answers, %llu asked of "
+                        "the server after %d ms with no answer", (unsigned long long)atotal[AS_SENT], (unsigned long long)atotal[AS_USED],
+                        (unsigned long long)atotal[AS_DRY], AHEAD_DRY_MS);
 }
 
 /* 1 = answered from the mirror (*result set); 0 = ask the server. */
@@ -1074,6 +1587,10 @@ int vkb_query_results(vkb_device *d, VkQueryPool pool, uint32_t first, uint32_t 
     size_t elem = (b64 ? 8 : 4) * (avail ? 2 : 1);
     WHY(WHY_SIZE, "size");
     if ((count - 1) * stride + elem > size) return 0;
+    /* a late pool: queries kept from a batched read (above) */
+    if (batch_on() && __atomic_load_n(&m->late, __ATOMIC_RELAXED) && batch_answer(m, first, count, data, stride, flags, result)) return 1;
+    /* a late pool: the server's answers to reads sent ahead (above) */
+    if (m->ans && __atomic_load_n(&m->late, __ATOMIC_RELAXED) && ahead_answer(m, first, count, data, stride, flags, result)) return 1;
     int all = 1;
     uint32_t first_nr = UINT32_MAX;
     WHY(WHY_NOTMIRRORED, "query not mirrored (reset, or not ended in a finished primary)");
@@ -1091,6 +1608,8 @@ int vkb_query_results(vkb_device *d, VkQueryPool pool, uint32_t first, uint32_t 
     if (!all && notready_wire()) return 0; /* the driver may have it before the mirror's copy ran */
     uint32_t held = 0;
     int ask = !all ? stuck_ask(m, first_nr, &held) : 0;
+    /* a pool known late: the ask sent ahead, this read answered from the mirror as under LATE_MS (VKBRIDGE_QUERY_AHEAD) */
+    if (ask == 1 && m->ans && __atomic_load_n(&m->late, __ATOMIC_RELAXED) && ahead_send(d, m, pool, first, count, flags)) ask = 0;
     if (ask) {
         if (ask == 2) WHY(WHY_LATE, "late probe: not ready in the mirror for VKBRIDGE_QUERY_LATE_PROBE_MS (asked once)");
         else WHY(WHY_STUCK, "not ready in the mirror for VKBRIDGE_QUERY_STUCK_MS (asked once)");

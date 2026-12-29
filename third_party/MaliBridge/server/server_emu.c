@@ -189,8 +189,30 @@ int vkb_emu_ext_hidden(const char *name)
     return vkb_emu_ext_hidden_by_env(name);
 }
 
+/* VKBRIDGE_EMU_ROBUSTNESS2=force: robustness2 from the bridge's emulation (null descriptors become its stand-ins,
+ * server_nulldesc.c) also where the driver has its own, which is then hidden from the client and never enabled.
+ * Read per client (a game's preset, else <cache dir>/env or the environment). For Mali-G1-Ultra r54p1, where
+ * vkd3d-proton games hang the GPU for 5 s at a time with the driver's own null descriptors (Cyberpunk 2077: every
+ * session; the G925 r49p1, which lacks robustness2 and so always had the stand-ins, never did). Default off. */
+int vkb_emu_r2_forced(void)
+{
+    const char *v = vkb_srv_env("VKBRIDGE_EMU_ROBUSTNESS2");
+    return v && !strcmp(v, "force");
+}
+
+/* The line a player's upload proves it by: once per process and driver. */
+void vkb_emu_r2_forced_say(const vkb_dispatch *idt, VkPhysicalDevice pd, const char *where)
+{
+    VkPhysicalDeviceProperties pr;
+    idt->vkGetPhysicalDeviceProperties(pd, &pr);
+    VKB_INFO("robustness2 forced (VKBRIDGE_EMU_ROBUSTNESS2=force): the driver's own hidden, null descriptors become stand-ins; "
+             "driver %s r%up%u (driverVersion 0x%08x), %s", pr.deviceName, pr.driverVersion >> 22, (pr.driverVersion >> 12) & 0x3ff,
+             pr.driverVersion, where);
+}
+
 int vkb_emu_ext_hidden_by_env(const char *name)
 {
+    if ((!strcmp(name, "VK_EXT_robustness2") || !strcmp(name, "VK_KHR_robustness2")) && vkb_emu_r2_forced()) return 1;
     const char *hide = hide_list(), *fake = fake_list();
     if (hide && token(hide, name)) return 1;
     if (!fake) return 0;
@@ -972,6 +994,15 @@ int vkb_emu_bgr10_for(const vkb_srv_table *inst, VkPhysicalDevice pd)
  * (player logs with 2850, 3507, 3045 and 3270 MB free at the start, under a 4096 MB cap) started so;
  * the test tablets: no cap on the 16 GB G925 tablet, 3 of 4 S10+ starts with 4096 MB free or more.
  * VKBRIDGE_EMU_MEMBUDGET=1: offered to every DXVK/vkd3d process (A/B), =0: to none. */
+/* VKB_EMU_INT64: DXVK processes only. vkd3d-proton keeps the driver's answer: DXIL Int64 is real use
+ * (it then skips its GDeflate shaders and reports Int64ShaderOps false), and so does everything else. */
+int vkb_emu_int64_for(const vkb_srv_table *t)
+{
+    if (!t) return 0;
+    const vkb_srv_table *inst = t->is_device && t->parent ? t->parent : t;
+    return inst->dxvk;
+}
+
 int vkb_emu_membudget_for(const vkb_srv_table *t)
 {
     if (!t) return 0;
@@ -1010,7 +1041,7 @@ uint32_t vkb_emu_detect(const vkb_dispatch *idt, VkPhysicalDevice pd, uint32_t *
         if (!strcmp(e[i].extensionName, "VK_KHR_imageless_framebuffer")) imageless = 1;
     }
     free(e);
-    /* VKBRIDGE_FAKE_MISSING=bc,divisor,clip,cull,depthclip pretends the GPU lacks them (host tests);
+    /* VKBRIDGE_FAKE_MISSING=bc,divisor,clip,cull,depthclip,depthclamp pretends the GPU lacks them (host tests);
      * divisorzero: a divisor without vertexAttributeInstanceRateZeroDivisor (Mali-G925). */
     const char *fake = fake_list();
     if (fake) {
@@ -1031,6 +1062,7 @@ uint32_t vkb_emu_detect(const vkb_dispatch *idt, VkPhysicalDevice pd, uint32_t *
         if (token(fake, "loadstorenone")) lson_khr = 0;
         if (token(fake, "dynrend")) dynrend = 0;
         if (token(fake, "membudget")) membudget = 0;
+        if (token(fake, "int64")) f.shaderInt64 = VK_FALSE;
     }
     uint32_t emu = 0;
     VkPhysicalDeviceProperties props;
@@ -1056,7 +1088,6 @@ uint32_t vkb_emu_detect(const vkb_dispatch *idt, VkPhysicalDevice pd, uint32_t *
     if (!divisor && !env_off("VKBRIDGE_EMU_DIVISOR")) emu |= VKB_EMU_DIVISOR;
     if (!f.shaderClipDistance && !env_off("VKBRIDGE_EMU_CLIP")) emu |= VKB_EMU_CLIP_DISTANCE;
     if (!f.shaderCullDistance && !env_off("VKBRIDGE_EMU_CULL")) emu |= VKB_EMU_CULL_DISTANCE;
-    if (!depth_clip && f.depthClamp && !env_off("VKBRIDGE_EMU_DEPTHCLIP")) emu |= VKB_EMU_DEPTH_CLIP;
     /* DXVK will not start without robustness2. Mali r44 lacks it; another stack's wrapper reports it
      * (robustBufferAccess2, robustImageAccess2, nullDescriptor) without enforcing it, and DXVK
      * games run - out-of-bounds reads and null descriptors are then up to the driver. */
@@ -1146,10 +1177,19 @@ uint32_t vkb_emu_detect(const vkb_dispatch *idt, VkPhysicalDevice pd, uint32_t *
             VKB_ONCE(VKB_LOG_INFO, "depthClamp: the driver has none; not reported on a Vulkan 1.%u driver (VKBRIDGE_EMU_DEPTHCLAMP=1 reports it)",
                      VK_API_VERSION_MINOR(api));
     }
+    /* Depth clip enable is built on depth clamp, the GPU's or the emulated one (clamped in the last
+     * pre-rasterization stage, server_emu_depthclamp.c). */
+    if (!depth_clip && (f.depthClamp || (emu & VKB_EMU_DEPTH_CLAMP)) && !env_off("VKBRIDGE_EMU_DEPTHCLIP")) emu |= VKB_EMU_DEPTH_CLIP;
     if (!f.multiViewport && !env_off("VKBRIDGE_EMU_MULTIVIEWPORT")) emu |= VKB_EMU_MULTI_VIEWPORT;
     /* DXVK refuses a device without multiDrawIndirect; Mali-G57 on r32p1/r38p1 has none (Lee Gao's
      * compat_layer README). Indirect draws are split into single ones (server_emu_compat.c). */
     if (!f.multiDrawIndirect && !env_off("VKBRIDGE_EMU_MULTIDRAW")) emu |= VKB_EMU_MULTI_DRAW;
+    /* DXVK 2.7+ refuses a device without shaderInt64 (dxvk_device_info.cpp: a required feature); Mali
+     * r38p1 (Vulkan 1.3.219: G68, G715, G57, G610) has none, so those phones stayed on DXVK 2.6.2. DXVK's
+     * own shaders make no 64-bit integers there (dxbc-spirv: only in an Nvidia workaround), so the
+     * feature is reported to DXVK processes (vkb_emu_int64_for) and taken off at vkCreateDevice; a
+     * module that still declares Int64 is refused at pipeline creation (server_guard.c). */
+    if (!f.shaderInt64 && !env_off("VKBRIDGE_EMU_INT64")) emu |= VKB_EMU_INT64;
     if (!maint6 && (props.apiVersion < VK_API_VERSION_1_4 || (fake && token(fake, "maint6"))) && !env_off("VKBRIDGE_EMU_MAINT6"))
         emu |= VKB_EMU_MAINT6;
     if (!lson_khr && lson_ext) emu |= VKB_EMU_LOADSTORE_NONE;
@@ -1268,6 +1308,7 @@ uint32_t vkb_emu_detect(const vkb_dispatch *idt, VkPhysicalDevice pd, uint32_t *
     if (!texel_single) miss |= VKB_EMU_TEXEL_ALIGN;
     if (desc_short) miss |= VKB_EMU_DESC_LIMITS;
     if (emu & VKB_EMU_DRM_MOD_LINEAR) miss |= VKB_EMU_DRM_MOD_LINEAR;
+    if (!f.shaderInt64) miss |= VKB_EMU_INT64;
     *missing = miss;
     return emu & VKB_EMU_IMPLEMENTED;
 }
@@ -1294,6 +1335,7 @@ void vkb_emu_device_create_info(vkb_srv_table *inst, VkPhysicalDevice pd, uint32
 {
     VkPhysicalDeviceFeatures real;
     inst->real.vkGetPhysicalDeviceFeatures(pd, &real);
+    if (vkb_emu_faked("int64")) real.shaderInt64 = VK_FALSE; /* host tests: the driver imitated without it */
     VkPhysicalDeviceFeatures *f = find_features(ci);
     if ((emu & (VKB_EMU_BCN | VKB_EMU_DEPTH_CLIP)) && !f) {
         /* The BC decoder writes R8/RG8 storage images: it needs this feature on, so the request
@@ -1304,6 +1346,8 @@ void vkb_emu_device_create_info(vkb_srv_table *inst, VkPhysicalDevice pd, uint32
     if (f) {
         /* pEnabledFeatures came from the request: it is ours to change. Anything the client asked
          * for that the GPU does not have is either emulated or would fail the call. */
+        if ((emu & VKB_EMU_INT64) && f->shaderInt64 && !real.shaderInt64)
+            VKB_INFO("vkCreateDevice: shaderInt64 taken off (the driver lacks it; VKB_EMU_INT64): a module declaring Int64 is refused");
         VkBool32 *want = (VkBool32 *)f;
         const VkBool32 *have = (const VkBool32 *)&real;
         for (size_t i = 0; i < sizeof(*f) / sizeof(VkBool32); i++) {
@@ -1315,7 +1359,9 @@ void vkb_emu_device_create_info(vkb_srv_table *inst, VkPhysicalDevice pd, uint32
             f->textureCompressionETC2 |= real.textureCompressionETC2;
             f->textureCompressionASTC_LDR |= real.textureCompressionASTC_LDR;
         }
-        if (emu & VKB_EMU_DEPTH_CLIP) f->depthClamp = VK_TRUE;
+        /* depth clip enable on the GPU's depth clamp, or on the shader's where it has none */
+        if ((emu & VKB_EMU_DEPTH_CLIP) && !(emu & VKB_EMU_DEPTH_CLAMP)) f->depthClamp = VK_TRUE;
+        if (emu & VKB_EMU_DEPTH_CLAMP) f->depthClamp = VK_FALSE; /* (VKBRIDGE_FAKE_MISSING=depthclamp: the driver's stays off) */
     }
     /* BC6H transcoded to ASTC HDR needs its feature on: in the app's Vulkan 1.3 features if it gave
      * them (where the feature's own structure may not also be), else in that structure. */

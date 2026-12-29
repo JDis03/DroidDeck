@@ -488,6 +488,7 @@ int vkb_physdev_ready(vkb_physdev *pd)
     vkb_call_end(&c);
     vkb_client_knobs_set(pd->info.client_knobs);
     vkb_hitch_server_ms(pd->info.hitch_ms); /* 0 from an older server */
+    vkb_hudtap_server(pd->info.hud_tap);    /* hudtap.c: 0 from an older server = never sent */
     vkb_lat_server(pd->info.latlog);        /* the latency log (latency.c); 0 from an older server */
     vkb_wsi_frame_queue_server(pd->info.frame_queue); /* the frame queue cap (wsi.c); 0 from an older server */
     vkb_wire_vkGetPhysicalDeviceProperties((VkPhysicalDevice)pd, &pd->props);
@@ -535,7 +536,7 @@ int vkb_physdev_ready(vkb_physdev *pd)
             have_app |= !strcmp(pd->exts[j].extensionName, vkb_ext_aliases[i].app);
             have_driver |= !strcmp(pd->exts[j].extensionName, vkb_ext_aliases[i].driver);
         }
-        if (have_app || !have_driver) continue;
+        if (have_app || !have_driver || !vkb_ext_alias_on(i)) continue;
         VkExtensionProperties *e = &pd->exts[pd->next++];
         snprintf(e->extensionName, sizeof(e->extensionName), "%s", vkb_ext_aliases[i].app);
         e->specVersion = vkb_ext_aliases[i].spec;
@@ -1095,7 +1096,14 @@ static VkResult VKAPI_CALL ifp2_impl(VkPhysicalDevice physicalDevice,
 {
     ifmt_entry k;
     VkResult r;
-    if (!ifmt_key(&k, physicalDevice, pInfo, pProps, 0)) return image_format_properties2(physicalDevice, pInfo, pProps);
+    if (!ifmt_key(&k, physicalDevice, pInfo, pProps, 0)) {
+        /* a chain this cache does not keep (Zink's dma-buf queries: DRM modifier, format list): uicache.c's, by the whole chain */
+        vkb_uic_query q;
+        if (vkb_uicache_fmt_get(physicalDevice, pInfo, pProps, &r, &q)) return r;
+        r = image_format_properties2(physicalDevice, pInfo, pProps);
+        vkb_uicache_fmt_put(&q, r, pProps);
+        return r;
+    }
     VkExternalImageFormatProperties *ext = k.shape & 16 ? (VkExternalImageFormatProperties *)pProps->pNext : NULL;
     if (ifmt_get(&k, &r, &pProps->imageFormatProperties, ext ? &ext->externalMemoryProperties : NULL)) return r;
     r = image_format_properties2(physicalDevice, pInfo, pProps);

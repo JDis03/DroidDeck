@@ -541,15 +541,14 @@ const char *const *vkb_dab_selftest_exts(uint32_t *n)
 #endif
 }
 
-void vkb_dab_selfcheck(const vkb_dispatch *idt, VkPhysicalDevice pd, VkDevice dev, const vkb_dispatch *dt, VkQueue q, uint32_t qf)
+static void run_check(const vkb_dispatch *idt, VkPhysicalDevice pd, VkDevice dev, const vkb_dispatch *dt, VkQueue q, uint32_t qf,
+                      PFN_vkGetDeviceProcAddr gdpa)
 {
-    int sw = switch_value(), needed;
-    const char *why;
-    if (sw == 0 || !candidate(idt, pd, &needed, &why) || (!needed && sw != 1)) return;
     dab_dev_fns f = {dev, dt, pd, idt};
 #ifdef __ANDROID__
-    f.ahb_props = vkb_mem_gdpa ? (PFN_vkGetAndroidHardwareBufferPropertiesANDROID)vkb_mem_gdpa(dev, "vkGetAndroidHardwareBufferPropertiesANDROID")
-                               : NULL;
+    f.ahb_props = gdpa ? (PFN_vkGetAndroidHardwareBufferPropertiesANDROID)gdpa(dev, "vkGetAndroidHardwareBufferPropertiesANDROID") : NULL;
+#else
+    (void)gdpa;
 #endif
     VkCommandPoolCreateInfo pci = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, NULL, 0, qf};
     VkCommandPool pool = VK_NULL_HANDLE;
@@ -588,6 +587,81 @@ void vkb_dab_selfcheck(const vkb_dispatch *idt, VkPhysicalDevice pd, VkDevice de
         VKB_WARN("dma-buf over AHardwareBuffer: the start's check FAILED for OPTIMAL images, passed for LINEAR ones (%s); offered with "
                  "LINEAR images only", check_text);
     else VKB_WARN("dma-buf over AHardwareBuffer: the start's check FAILED (%s); not offered", check_text);
+}
+
+void vkb_dab_selfcheck(const vkb_dispatch *idt, VkPhysicalDevice pd, VkDevice dev, const vkb_dispatch *dt, VkQueue q, uint32_t qf)
+{
+    int sw = switch_value(), needed;
+    const char *why;
+    if (sw == 0 || !candidate(idt, pd, &needed, &why) || (!needed && sw != 1)) return;
+    run_check(idt, pd, dev, dt, q, qf, vkb_mem_gdpa);
+}
+
+/*
+ * The driver has dma-buf memory of its own and claims export, and the startup probe found the
+ * export does not work (server_probe.c, p_dmabuf_export; the idea from PR #48, kb7b8z5k9d-creator):
+ * this path may stand in, so its check runs now if the self-test did not run it (it runs there only
+ * where the driver lacks dma-bufs or the switch forces it), on a device of its own with the
+ * extensions the check needs. Returns what came of it, for the probe's line.
+ */
+const char *vkb_dab_check_on_demand(const vkb_dispatch *idt, VkInstance inst, VkPhysicalDevice pd)
+{
+    static char text[200];
+    int sw = switch_value(), needed;
+    const char *why;
+    if (sw == 0) return "off (VKBRIDGE_DMABUF_VIA_AHB=0)";
+    if (check_ok < 0) {
+        if (!candidate(idt, pd, &needed, &why)) {
+            snprintf(text, sizeof(text), "not possible (%s)", why);
+            return text;
+        }
+        uint32_t nq = 0, qf = UINT32_MAX;
+        idt->vkGetPhysicalDeviceQueueFamilyProperties(pd, &nq, NULL);
+        VkQueueFamilyProperties *qp = calloc(nq ? nq : 1, sizeof(*qp));
+        idt->vkGetPhysicalDeviceQueueFamilyProperties(pd, &nq, qp);
+        for (uint32_t i = 0; i < nq && qf == UINT32_MAX; i++)
+            if (qp[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) qf = i;
+        free(qp);
+        uint32_t ne;
+        const char *const *exts = vkb_dab_selftest_exts(&ne);
+        float prio = 1.0f;
+        VkDeviceQueueCreateInfo qci = {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, NULL, 0, qf, 1, &prio};
+        VkDeviceCreateInfo dci = {VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, NULL, 0, 1, &qci, 0, NULL, ne, exts, NULL};
+        VkDevice dev = VK_NULL_HANDLE;
+        VkResult r = qf == UINT32_MAX ? VK_ERROR_INITIALIZATION_FAILED : idt->vkCreateDevice(pd, &dci, NULL, &dev);
+        PFN_vkGetDeviceProcAddr gdpa = (PFN_vkGetDeviceProcAddr)vkb_gipa(inst, "vkGetDeviceProcAddr");
+        if (r != VK_SUCCESS || !gdpa) {
+            if (dev) idt->vkDestroyDevice(dev, NULL);
+            snprintf(text, sizeof(text), "its check could not run (no device: %d)", r);
+            return text;
+        }
+        vkb_dispatch dt = *idt;
+        vkb_dispatch_load_device(&dt, gdpa, dev);
+        VkQueue q = VK_NULL_HANDLE;
+        dt.vkGetDeviceQueue(dev, qf, 0, &q);
+        run_check(idt, pd, dev, &dt, q, qf, gdpa);
+        dt.vkDestroyDevice(dev, NULL);
+    }
+    snprintf(text, sizeof(text), "the start's check %s", check_ok == 1 ? "passed" : "FAILED");
+    return text;
+}
+
+int vkb_dab_ready(void)
+{
+    return switch_value() != 0 && check_ok == 1;
+}
+
+/* After the probe chose this path in place of a driver export that does not work (vkb_dab_ready). */
+void vkb_dab_take_over(void)
+{
+    if (!vkb_dab_ready() || vkb_dab_on()) return;
+    /* the driver's own import stays for dma-bufs the bridge did not hand out, as with the switch */
+    __atomic_store_n(&dab_forced, 1, __ATOMIC_RELAXED);
+    __atomic_store_n(&dab_on, 1, __ATOMIC_RELEASE);
+    VKB_INFO("dma-buf over AHardwareBuffer: on (the driver claims dma-buf export and it does not work: probe dmabuf_export): clients get "
+             "VK_KHR_external_memory_fd, VK_EXT_external_memory_dma_buf and the modifier extension (LINEAR %s); the driver's own import "
+             "takes dma-bufs the bridge did not hand out",
+             check_linear ? "only" : "refused: LINEAR did not pass the check");
 }
 
 const char *vkb_dab_check_text(void)
@@ -800,6 +874,7 @@ void vkb_dab_image_created(vkb_emu_device *e, VkImage image, const VkImageCreate
     d->images[h] = i;
     pthread_mutex_unlock(&d->lock);
     if (n->dmabuf) {
+        if (t->proc) vkb_ssbo_presentable(t->proc->pid); /* Performance Plus: a start is judged from its first presentable image */
         static int told;
         if (__atomic_fetch_add(&told, 1, __ATOMIC_RELAXED) < 6)
             VKB_INFO("dma-buf over AHardwareBuffer: dma-buf image %llx (pid %d): format %d %ux%u, tiling %d made %d, usage 0x%x flags 0x%x",
@@ -1267,4 +1342,112 @@ void vkb_dab_mem_release(vkb_srv_mem *m)
     if (!m || !m->dab) return;
     dab_reg_put(m->dab);
     m->dab = NULL;
+}
+
+/* ------------------------------------------------------------------ host tests: an export that fails */
+
+/*
+ * VKBRIDGE_FAKE_MISSING=dmabufexportfail (host tests): a driver that claims dma-buf export and fails
+ * it, as PanVK did on the Retroid Pocket 4 Pro (PR #48: the LINEAR-modifier query answered 0x6,
+ * vkGetMemoryFdKHR -2). The driver's queries are left as they are; vkGetMemoryFdKHR of a dma-buf
+ * from memory dedicated to an image returns VK_ERROR_OUT_OF_DEVICE_MEMORY. Memory without an image
+ * still exports: the host's stand-ins for AHardwareBuffers are made from such memory
+ * (VKBRIDGE_TEST_EXPORT_PAGES=driver), where on the device they come from the gralloc, not the
+ * driver.
+ */
+#define XF_MAX 512
+static struct {
+    PFN_vkGetInstanceProcAddr gipa;
+    PFN_vkGetDeviceProcAddr gdpa;
+    PFN_vkAllocateMemory alloc;
+    PFN_vkFreeMemory free;
+    PFN_vkGetMemoryFdKHR get_fd;
+    pthread_mutex_t lock;
+    VkDeviceMemory mem[XF_MAX];
+    unsigned n, refused;
+} xf = {.lock = PTHREAD_MUTEX_INITIALIZER};
+
+static int xf_find(VkDeviceMemory m)
+{
+    for (unsigned i = 0; i < xf.n; i++)
+        if (xf.mem[i] == m) return (int)i;
+    return -1;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL xf_AllocateMemory(VkDevice d, const VkMemoryAllocateInfo *ai, const VkAllocationCallbacks *a,
+                                                        VkDeviceMemory *out)
+{
+    VkResult r = xf.alloc(d, ai, a, out);
+    if (r != VK_SUCCESS) return r;
+    int image = 0, dmabuf = 0;
+    for (const VkBaseInStructure *b = ai->pNext; b; b = b->pNext) {
+        if (b->sType == VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO && ((const VkMemoryDedicatedAllocateInfo *)b)->image) image = 1;
+        if (b->sType == VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO && (((const VkExportMemoryAllocateInfo *)b)->handleTypes & DMABUF))
+            dmabuf = 1;
+    }
+    if (image && dmabuf) {
+        pthread_mutex_lock(&xf.lock);
+        if (xf.n < XF_MAX) xf.mem[xf.n++] = *out;
+        pthread_mutex_unlock(&xf.lock);
+    }
+    return r;
+}
+
+static VKAPI_ATTR void VKAPI_CALL xf_FreeMemory(VkDevice d, VkDeviceMemory m, const VkAllocationCallbacks *a)
+{
+    pthread_mutex_lock(&xf.lock);
+    int i = m ? xf_find(m) : -1;
+    if (i >= 0) xf.mem[i] = xf.mem[--xf.n];
+    pthread_mutex_unlock(&xf.lock);
+    xf.free(d, m, a);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL xf_GetMemoryFdKHR(VkDevice d, const VkMemoryGetFdInfoKHR *gi, int *fd)
+{
+    if (gi->handleType == DMABUF) {
+        pthread_mutex_lock(&xf.lock);
+        int i = xf_find(gi->memory);
+        if (i >= 0) xf.refused++;
+        unsigned refused = xf.refused;
+        pthread_mutex_unlock(&xf.lock);
+        if (i >= 0) {
+            VKB_INFO("imitated export failure: vkGetMemoryFdKHR of an image's dma-buf refused (%u so far; VKBRIDGE_FAKE_MISSING=dmabufexportfail)",
+                     refused);
+            return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        }
+    }
+    return xf.get_fd(d, gi, fd);
+}
+
+static PFN_vkVoidFunction xf_wrap(const char *n, PFN_vkVoidFunction f)
+{
+    if (!f) return f;
+    if (!strcmp(n, "vkAllocateMemory")) return xf.alloc = (PFN_vkAllocateMemory)f, (PFN_vkVoidFunction)xf_AllocateMemory;
+    if (!strcmp(n, "vkFreeMemory")) return xf.free = (PFN_vkFreeMemory)f, (PFN_vkVoidFunction)xf_FreeMemory;
+    if (!strcmp(n, "vkGetMemoryFdKHR")) return xf.get_fd = (PFN_vkGetMemoryFdKHR)f, (PFN_vkVoidFunction)xf_GetMemoryFdKHR;
+    return f;
+}
+
+static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL xf_GetDeviceProcAddr(VkDevice d, const char *n)
+{
+    return xf_wrap(n, xf.gdpa(d, n));
+}
+
+static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL xf_GetInstanceProcAddr(VkInstance inst, const char *n)
+{
+    PFN_vkVoidFunction f = xf.gipa(inst, n);
+    if (!f || !inst) return f;
+    if (!strcmp(n, "vkGetDeviceProcAddr")) {
+        xf.gdpa = (PFN_vkGetDeviceProcAddr)f;
+        return (PFN_vkVoidFunction)xf_GetDeviceProcAddr;
+    }
+    return xf_wrap(n, f);
+}
+
+PFN_vkGetInstanceProcAddr vkb_dab_imitate_gipa(PFN_vkGetInstanceProcAddr gipa)
+{
+    if (!vkb_emu_faked("dmabufexportfail")) return gipa;
+    xf.gipa = gipa;
+    VKB_INFO("imitating a driver that claims dma-buf export and fails it: an image's dma-buf export refused (VKBRIDGE_FAKE_MISSING=dmabufexportfail)");
+    return xf_GetInstanceProcAddr;
 }

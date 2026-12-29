@@ -55,7 +55,10 @@ struct vkb_pk_ci {
     uint8_t *blob;
     size_t len;
     uint32_t nstage;
-    vkb_code *code[NSTAGE]; /* NULL: the stage had no module (inline code is in the blob) */
+    vkb_code *code[NSTAGE]; /* NULL: the stage had no module (inline code is in the blob), or its code is in cf */
+    uint64_t frec[NSTAGE];  /* the stage's record in cf (vkb_pk_spill), 0: none */
+    uint32_t fsize[NSTAGE];
+    vkb_codefile *cf;
     VkPipelineLayout layout;
     VkRenderPass rp;
     int compute; /* a VkComputePipelineCreateInfo (vkb_pk_keep_compute) */
@@ -263,6 +266,48 @@ void vkb_pk_release(vkb_pk *s, vkb_pk_ci *k)
     free(k);
 }
 
+size_t vkb_pk_spill(vkb_pk *s, vkb_pk_ci *k, vkb_codefile *cf)
+{
+    if (!s || !k || !cf) return 0;
+    size_t moved = 0;
+    for (uint32_t i = 0; i < k->nstage; i++) {
+        if (!k->code[i]) continue;
+        size_t size = vkb_code_size(k->code[i]);
+        uint64_t rec = vkb_codefile_put(cf, vkb_code_words(k->code[i]), size); /* file IO: not under s->lock */
+        if (!rec) continue;
+        pthread_mutex_lock(&s->lock);
+        vkb_code_unref(k->code[i]);
+        pthread_mutex_unlock(&s->lock);
+        k->code[i] = NULL, k->frec[i] = rec, k->fsize[i] = (uint32_t)size, k->cf = cf;
+        moved += size;
+    }
+    return moved;
+}
+
+/* stage i's module made from its kept code, in RAM or read back from the code file; VK_SUCCESS with *m NULL: no module kept */
+static VkResult stage_module(vkb_pk *s, const vkb_pk_ci *k, uint32_t i, VkShaderModule *m)
+{
+    *m = VK_NULL_HANDLE;
+    const uint32_t *words = NULL;
+    uint32_t *tmp = NULL;
+    size_t size = 0;
+    if (k->code[i]) words = vkb_code_words(k->code[i]), size = vkb_code_size(k->code[i]);
+    else if (k->frec[i]) {
+        size = k->fsize[i];
+        if (!(tmp = malloc(size))) return VK_ERROR_OUT_OF_HOST_MEMORY;
+        if (vkb_codefile_read(k->cf, k->frec[i], tmp, size) != 0) {
+            free(tmp);
+            return VK_ERROR_INITIALIZATION_FAILED; /* the record did not check: a failed make */
+        }
+        words = tmp;
+    } else
+        return VK_SUCCESS;
+    VkShaderModuleCreateInfo mi = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, size, words};
+    VkResult res = s->next->vkCreateShaderModule(k->dev, &mi, NULL, m);
+    free(tmp);
+    return res;
+}
+
 VkResult vkb_pk_make_compute(vkb_pk *s, const vkb_pk_ci *k, VkPipeline *out)
 {
     *out = VK_NULL_HANDLE;
@@ -277,12 +322,8 @@ VkResult vkb_pk_make_compute(vkb_pk *s, const vkb_pk_ci *k, VkPipeline *out)
     VkResult res = VK_ERROR_INITIALIZATION_FAILED;
     VkShaderModule mod = VK_NULL_HANDLE;
     if (!d.err) {
-        res = VK_SUCCESS;
-        if (k->code[0]) {
-            VkShaderModuleCreateInfo mi = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, vkb_code_size(k->code[0]), vkb_code_words(k->code[0])};
-            res = s->next->vkCreateShaderModule(k->dev, &mi, NULL, &mod);
-            ci.stage.module = mod;
-        }
+        res = stage_module(s, k, 0, &mod);
+        if (mod) ci.stage.module = mod;
         if (res == VK_SUCCESS) res = s->next->vkCreateComputePipelines(k->dev, VK_NULL_HANDLE, 1, &ci, NULL, out);
         if (mod) s->next->vkDestroyShaderModule(k->dev, mod, NULL);
     }
@@ -338,10 +379,8 @@ VkResult vkb_pk_make(vkb_pk *s, const vkb_pk_ci *k, vkb_pk_edit edit, void *ctx,
         VkPipelineShaderStageCreateInfo *st = (VkPipelineShaderStageCreateInfo *)ci.pStages;
         res = VK_SUCCESS;
         for (uint32_t i = 0; i < k->nstage && res == VK_SUCCESS; i++) {
-            if (!k->code[i]) continue;
-            VkShaderModuleCreateInfo mi = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, vkb_code_size(k->code[i]), vkb_code_words(k->code[i])};
-            res = s->next->vkCreateShaderModule(k->dev, &mi, NULL, &mods[i]);
-            st[i].module = mods[i];
+            res = stage_module(s, k, i, &mods[i]);
+            if (mods[i]) st[i].module = mods[i];
         }
         if (res == VK_SUCCESS && edit) res = edit(&ci, &arena, ctx);
         if (res == VK_SUCCESS) res = s->next->vkCreateGraphicsPipelines(k->dev, VK_NULL_HANDLE, 1, &ci, NULL, out);

@@ -187,6 +187,8 @@ enum {
     C_ITER_FRAG_READY_BLOCKED, C_ITER_TILER_ACTIVE, C_ITER_TILER_READY_BLOCKED, C_ITER_FRAG_TASK_COMPLETED,
     C_L2_EXT_READ, C_L2_EXT_READ_BEATS, C_L2_EXT_AR_STALL, C_L2_EXT_WRITE, C_L2_EXT_WRITE_BEATS, C_L2_EXT_W_STALL,
     C_L2_READ_LOOKUP, C_L2_WRITE_LOOKUP,
+    C_L2_EXT_AR_OTQ1, C_L2_EXT_AR_OTQ2, C_L2_EXT_AR_OTQ3, C_L2_EXT_LAT0, C_L2_EXT_LAT128, C_L2_EXT_LAT192, C_L2_EXT_LAT256, C_L2_EXT_LAT320,
+    C_BEATS_WR_LSC_OTHER, C_BEATS_WR_LSC_WB,
     C_SHADER_CORE_ACTIVE, C_FRAG_ACTIVE, C_COMPUTE_ACTIVE, C_EXEC_CORE_ACTIVE, C_EXEC_INSTR_FMA, C_EXEC_INSTR_CVT,
     C_EXEC_INSTR_SFU, C_EXEC_INSTR_SLOT_1, C_EXEC_STARVE_ARITH, C_TEX_FILT_NUM_OPERATIONS, C_TEX_TFCH_NUM_TCL_OPERATIONS,
     C_TEX_CFCH_NUM_DIRECT_PATH_OPERATIONS, C_TEX_CFCH_NUM_RP_OPERATIONS, C_TEX_MSGI_NUM_FLITS,
@@ -223,6 +225,12 @@ static const struct {
     [C_L2_EXT_W_STALL] = {HB_MEM, 0, {48, 48}},
     [C_L2_READ_LOOKUP] = {HB_MEM, 0, {26, 26}},
     [C_L2_WRITE_LOOKUP] = {HB_MEM, 0, {27, 27}},
+    /* external reads by how full the outstanding-read queue was, read beats by latency in GPU (top-level) cycles; shader core load/store
+     * write beats (Arm's libGPUCounters 438edc2, 5th_generation.cpp: the G720 and G925 tables agree; the G1's has no 61 / 63) */
+    [C_L2_EXT_AR_OTQ1] = {HB_MEM, 0, {34, 34}}, [C_L2_EXT_AR_OTQ2] = {HB_MEM, 0, {35, 35}}, [C_L2_EXT_AR_OTQ3] = {HB_MEM, 0, {36, 36}},
+    [C_L2_EXT_LAT0] = {HB_MEM, 0, {37, 37}},    [C_L2_EXT_LAT128] = {HB_MEM, 0, {38, 38}},  [C_L2_EXT_LAT192] = {HB_MEM, 0, {39, 39}},
+    [C_L2_EXT_LAT256] = {HB_MEM, 0, {40, 40}},  [C_L2_EXT_LAT320] = {HB_MEM, 0, {41, 41}},
+    [C_BEATS_WR_LSC_OTHER] = {HB_SC, 0, {61, 61}}, [C_BEATS_WR_LSC_WB] = {HB_SC, 0, {63, 63}},
     [C_SHADER_CORE_ACTIVE] = {HB_SC, 0, {53, 53}},
     [C_FRAG_ACTIVE] = {HB_SC, 0, {4, 4}},
     [C_COMPUTE_ACTIVE] = {HB_SC, 0, {22, 22}},
@@ -633,6 +641,17 @@ static void report(hw_state *h)
              N2(rd / secs / 1e9), N0(rd / div / 1e6), per, N2(wr / secs / 1e9), N0(wr / div / 1e6), per, N0(st_rd), N0(st_wr),
              N0(miss_rd), N0(miss_wr), N0(tex_ext / div / 1e6), N0(ls_ext / div / 1e6), N0(ftc_ext / div / 1e6), per,
              N0(tile_wr / div / 1e6), per);
+    if (vkb_srv_env("VKBRIDGE_GPU_MEMLAT") && !strcmp(vkb_srv_env("VKBRIDGE_GPU_MEMLAT"), "1")) { /* off by default, log only */
+        double bt = V(h, C_L2_EXT_READ_BEATS), ar = V(h, C_L2_EXT_READ), lt[5], lsum = 0, oq[3], osum = 0;
+        for (int i = 0; i < 5; i++) lsum += lt[i] = V(h, C_L2_EXT_LAT0 + i);
+        for (int i = 0; i < 3; i++) osum += oq[i] = V(h, C_L2_EXT_AR_OTQ1 + i);
+        double ls_wr = h->arch >= 14 ? NAN : (V(h, C_BEATS_WR_LSC_OTHER) + V(h, C_BEATS_WR_LSC_WB)) * SC_BUS_BYTES;
+        VKB_INFO("  memory latency: read beats %% by GPU cycles: 0-127 %s, 128-191 %s, 192-255 %s, 256-319 %s, 320-383 %s, 384+ %s; reads %% by "
+                 "outstanding-read queue fill: 0-25 %s, 25-50 %s, 50-75 %s, 75-100 %s; load/store writes to L2 %s MB/%s; shader core / GPU clock "
+                 "cycles %s%% (the cores have a clock of their own: not how busy they are)",
+                 N0(pct(lt[0], bt)), N0(pct(lt[1], bt)), N0(pct(lt[2], bt)), N0(pct(lt[3], bt)), N0(pct(lt[4], bt)), N0(pct(bt - lsum, bt)),
+                 N0(pct(oq[0], ar)), N0(pct(oq[1], ar)), N0(pct(oq[2], ar)), N0(pct(ar - osum, ar)), N0(ls_wr / div / 1e6), per, N0(sc_busy));
+    }
     VKB_INFO("  geometry per %s: %s k triangles in, %s k primitives into the tiler, culled %%: facing %s, frustum %s, "
              "sample %s, scissor %s; visible %s k",
              per, N0(V(h, C_TRIANGLES) / div / 1e3), N0(prims / div / 1e3), N0(pct(c_face, prims)), N0(pct(c_frus, prims)),

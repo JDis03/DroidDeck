@@ -33,6 +33,7 @@
  */
 #define _GNU_SOURCE
 #include "vkb_server.h"
+#include "spirv_gspass.h"
 #include "server_emu.h"
 
 #include <stdio.h>
@@ -322,6 +323,13 @@ static VKAPI_ATTR VkResult VKAPI_CALL ch_CreateQueryPool(VkDevice d, const VkQue
                                                          VkQueryPool *o)
 {
     VkResult r = get(d)->create_querypool(d, ci, a, o);
+    /* a pool that counts geometry shader invocations / primitives: pass-through geometry stages are kept from now on (spirv_gspass.c;
+     * only read with VKBRIDGE_GS_PASS=1) */
+    if (r == VK_SUCCESS && ci->queryType == VK_QUERY_TYPE_PIPELINE_STATISTICS &&
+        (ci->pipelineStatistics & (VK_QUERY_PIPELINE_STATISTIC_GEOMETRY_SHADER_INVOCATIONS_BIT | VK_QUERY_PIPELINE_STATISTIC_GEOMETRY_SHADER_PRIMITIVES_BIT)) &&
+        !__atomic_exchange_n(&vkb_gspass_stats_pool, 1, __ATOMIC_RELEASE) && vkb_srv_env("VKBRIDGE_GS_PASS") &&
+        *vkb_srv_env("VKBRIDGE_GS_PASS") == '1')
+        VKB_INFO("gspass: a pipeline-statistics pool counts geometry shader work: pass-through geometry stages are kept for the pipelines made from now on");
     if (r == VK_SUCCESS) note_val(d, K_QUERYPOOL, H(*o), (uint64_t)ci->queryType << 32 | ci->queryCount);
     return r;
 }
@@ -481,6 +489,7 @@ long vkb_children_cmdpools(VkDevice d)
  * except on PowerVR (c->pvr), where it is destroyed too, after the device is idle. */
 void vkb_children_device_destroy(vkb_srv_table *t, int destroy_left)
 {
+    vkb_cbreuse_device_destroy(t); /* the recordings still alive counted, the totals line (server_cbreuse.c) */
     vkb_cmdtrim_device_destroy(t); /* its pools' trims over and their notes gone before any pool goes (server_cmdtrim.c) */
     pthread_mutex_lock(&ch_lock);
     vkb_children **pp = &ch_list;

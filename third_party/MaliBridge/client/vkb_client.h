@@ -128,12 +128,21 @@ typedef struct vkb_queue {
     struct vkb_queue *next;
 } vkb_queue;
 
+/* A command buffer's stream-buffer trim state (streamtrim.c). */
+typedef struct vkb_stream_stat {
+    uint32_t n;                 /* resets in the open window */
+    size_t peak_cur, peak_prev; /* biggest recorded stream of the open / the last window */
+} vkb_stream_stat;
+/* A recording's stream has been sent (or dropped): the buffer is empty again; returns the bytes given back to the allocator. */
+size_t vkb_stream_recycle(vkb_enc *e, vkb_stream_stat *st);
+
 typedef struct vkb_cmdbuf {
     vkb_object obj;
     vkb_device *device;
     VkCommandPool pool;
     VkCommandBufferLevel level;
     vkb_enc stream;
+    vkb_stream_stat stream_stat;
     size_t entry;            /* offset of the open entry's payload */
     int recording;
     int broken;
@@ -146,7 +155,16 @@ typedef struct vkb_cmdbuf {
     struct vkb_cmdbuf *pool_next, *pool_prev;
     uint64_t qv_rec;         /* qvisible.c: this recording's number */
     struct vkb_bs *bs;       /* bindskip.c: what is bound, for skipping repeated binds (NULL: never switched on) */
+    int hud_tap;             /* hudtap.c: this recording carries vkd3d's tap label (slot hud_k, hud_serial) */
+    uint32_t hud_k;
+    uint64_t hud_serial;
+    int spec;                /* cmdbuf.c: this recording is marked VKB_CB_USAGE_SPECULATIVE */
+    size_t held;             /* cmdbuf.c: bytes of an ended, marked recording still in stream, not sent (0: none) */
 } vkb_cmdbuf;
+/* A private VkCommandBufferUsageFlags bit: 'this recording may never be submitted' (vkd3d's mb_copy_tee marks its stock form). Never put on
+ * the wire. vkb_cb_submit: at a queue submit, before its request: sends a kept recording. */
+#define VKB_CB_USAGE_SPECULATIVE 0x40000000u
+void vkb_cb_submit(VkCommandBuffer commandBuffer);
 
 typedef struct vkb_cmdpool {
     vkb_cmdbuf *head;
@@ -198,9 +216,13 @@ int vkb_call_exec_async(vkb_call *c);
 void vkb_call_poll_next(void);
 uint64_t vkb_async_seq_last(void);
 int vkb_async_ran(uint64_t seq);
+/* the barrier this thread's last finished synchronous call carried: every async request up to it had run on the server before the
+ * call did (0: a poll or a fast create, which prove nothing) */
+uint64_t vkb_call_last_barrier(void);
 /* VKBRIDGE_FAST_CREATE (conn.c): send vkCreateImage / vkCreateBuffer with VKB_F_FAST_CREATE (client/memory.c). 0 off; bit 1 on,
  * bit 2 BC images too, bit 4 every create (VKBRIDGE_TEST_FAST_CREATE_ALL) */
 int vkb_fast_create(void);
+int vkb_game_choice(const char *list, const char *app_id); /* client/memory.c: '<app id>:1|0,...' -> 1 / 0, -1 not listed */
 /* the next vkb_call_begin on this thread sends VKB_F_FAST_CREATE; after a vkCreateImage so sent, take: the requirements its
  * reply carried (have 0: none) */
 typedef struct vkb_fast_reqs {
@@ -210,6 +232,7 @@ typedef struct vkb_fast_reqs {
 } vkb_fast_reqs;
 void vkb_call_fast_next(uint32_t flags);
 void vkb_fast_reqs_take(vkb_fast_reqs *q);
+int vkb_buf_reqs(void); /* VKB_KNOB_BUF_REQS_SHIFT: vkCreateBuffer's reply may carry the buffer's requirements (conn.c) */
 int vkb_async_results(void);
 /* Descriptor batching: asynchronous requests framed as one vkbBatch message (on by default, VKBRIDGE_DESC_BATCH=0 or
  * VKBRIDGE_NO_DESC_BATCH=1 off) and vkUpdateDescriptorSets packed (off unless VKBRIDGE_DESC_PACK=1); vkb_async_framed
@@ -227,6 +250,25 @@ int vkb_query_mirror_wanted(void);
 int vkb_sync_mirror_wanted(void);
 /* The server's switch at shift (VKB_KNOB_*): 1 on, 0 off, -1 nothing said (*known 0: not in yet) */
 int vkb_client_knob(int shift, int *known);
+/* Steam's Big Picture UI: image format answers and memory fds kept by the client (uicache.c; VKBRIDGE_UICACHE=0 off) */
+typedef struct vkb_uic_query {
+    VkPhysicalDevice pd;
+    uint32_t key_len, before_len, nout, hash;
+    int bad;
+    uint8_t before[128]; /* the output structs' bodies as the caller passed them */
+    uint8_t key[768];
+} vkb_uic_query;
+int vkb_uicache_on(void);
+/* 1: answered from the cache (*r, props); 0: ask the server, then vkb_uicache_fmt_put with the same q */
+int vkb_uicache_fmt_get(VkPhysicalDevice pd, const VkPhysicalDeviceImageFormatInfo2 *info, VkImageFormatProperties2 *props, VkResult *r,
+                        vkb_uic_query *q);
+void vkb_uicache_fmt_put(vkb_uic_query *q, VkResult r, const VkImageFormatProperties2 *props);
+void vkb_uicache_drop_physdev(VkPhysicalDevice pd);
+/* 1: *pFd is a dup of the memory's kept fd; 0: ask the server, then vkb_uicache_memfd_put with the same seq */
+int vkb_uicache_memfd_get(VkDevice device, const VkMemoryGetFdInfoKHR *gi, int *pFd, uint64_t *seq);
+void vkb_uicache_memfd_put(VkDevice device, const VkMemoryGetFdInfoKHR *gi, int fd, uint64_t seq);
+void vkb_uicache_memfd_drop(VkDevice device, VkDeviceMemory memory);
+void vkb_uicache_memfd_drop_device(VkDevice device);
 /* Implicit sync for dma-bufs on kernels without dma-buf sync files (dmabuf_sync.c) */
 void vkb_dmabuf_sync_submit(void);
 void vkb_stats_count(uint32_t cmd, int async, size_t bytes);
@@ -271,6 +313,9 @@ void vkb_query_host_reset_note(VkQueryPool pool, uint32_t first, uint32_t count)
 void vkb_query_gpu_reset_note(VkQueryPool pool);
 void vkb_query_pool_gone(VkQueryPool pool);
 int vkb_query_detect_ask(VkQueryPool pool, uint32_t first, uint32_t count); /* query.c */
+/* icd.c: per query of [first, first+n) an upper bound of the seq of its last host vkResetQueryPool (0 = none noted); 0 when host
+ * resets are not noted (VKBRIDGE_QUERY_NOBARRIER=0) */
+int vkb_query_reset_seqs(VkQueryPool pool, uint32_t first, uint32_t n, uint64_t *out);
 void vkb_event_hostop(VkEvent event); /* icd.c */
 void vkb_sm_init_device(vkb_device *d);
 void vkb_sm_destroy_device(vkb_device *d);
@@ -341,6 +386,8 @@ VkResult vkb_qvis_imitate(VkQueryPool pool, uint32_t first, uint32_t count, VkRe
 void vkb_query_wire_answer(vkb_device *d, VkQueryPool pool, uint32_t first, uint32_t count, VkResult r);
 int vkb_query_results(vkb_device *d, VkQueryPool pool, uint32_t first, uint32_t count, size_t size, void *data,
                       VkDeviceSize stride, VkQueryResultFlags flags, VkResult *result);
+int vkb_query_batch_read(vkb_device *d, VkQueryPool pool, uint32_t first, uint32_t count, size_t size, void *data,
+                         VkDeviceSize stride, VkQueryResultFlags flags, VkResult *result);
 
 /* icd.c */
 PFN_vkVoidFunction vkb_lookup_proc(const char *name, int level_max, vkb_device *dev, vkb_instance *inst);
@@ -444,5 +491,13 @@ static inline VkResult vkb_device_lost(const char *call)
     vkb_first_error(call, VK_ERROR_DEVICE_LOST);
     return VK_ERROR_DEVICE_LOST;
 }
+
+/* hudtap.c (frame warp v2 route B, dev only) */
+void vkb_hudtap_server(uint32_t on);
+int vkb_hudtap_on(void);
+void vkb_hudtap_name(VkDevice device, const VkDebugUtilsObjectNameInfoEXT *n);
+void vkb_hudtap_label(VkCommandBuffer commandBuffer, const VkDebugUtilsLabelEXT *l);
+void vkb_hudtap_submit(VkQueue queue, uint32_t n, const VkSubmitInfo *s);
+void vkb_hudtap_submit2(VkQueue queue, uint32_t n, const VkSubmitInfo2 *s);
 
 #endif

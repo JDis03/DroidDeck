@@ -4561,6 +4561,7 @@ void vkb_sv_vkCreateBuffer(vkb_srv_call *c)
     vkb_enc_bytes(e, &r_, sizeof(r_));
     vkb_enc_u8(e, pBuffer != NULL);
     if (pBuffer) vkb_enc_raw(e, pBuffer, sizeof(*pBuffer));
+    vkb_srv_fast_create_reply_buffer(c, device, r_, pBuffer);
 }
 
 void vkb_sv_vkCreateBufferView(vkb_srv_call *c)
@@ -4919,6 +4920,7 @@ void vkb_sv_vkCreateImageView(vkb_srv_call *c)
     VkImageView *pView = has_pView ? &pView_v : NULL;
     if (d->err) { vkb_srv_bad_message(c); return; }
     if (!c->dt->vkCreateImageView) { vkb_srv_missing(c, "vkCreateImageView"); return; }
+    vkb_srv_fast_view_pre(c, pCreateInfo);
     VkResult r_ = c->dt->vkCreateImageView(device, pCreateInfo, NULL, pView);
     vkb_enc_bytes(e, &r_, sizeof(r_));
     vkb_enc_u8(e, pView != NULL);
@@ -6160,6 +6162,7 @@ void vkb_sv_vkGetDeviceQueue(vkb_srv_call *c)
     VkQueue *pQueue = has_pQueue ? &pQueue_v : NULL;
     if (d->err) { vkb_srv_bad_message(c); return; }
     if (!c->dt->vkGetDeviceQueue) { vkb_srv_missing(c, "vkGetDeviceQueue"); return; }
+    device = vkb_srv_test_foreign_device(device); if (!vkb_srv_call_device_ok(c, device, "vkGetDeviceQueue")) { vkb_enc_u8(e, pQueue != NULL); if (pQueue) vkb_enc_u64(e, 0); return; }
     c->dt->vkGetDeviceQueue(device, queueFamilyIndex, queueIndex, pQueue);
     vkb_enc_u8(e, pQueue != NULL);
     if (pQueue) vkb_enc_u64(e, (uint64_t)(uintptr_t)*pQueue);
@@ -6187,6 +6190,7 @@ void vkb_sv_vkGetDeviceQueue2(vkb_srv_call *c)
     VkQueue *pQueue = has_pQueue ? &pQueue_v : NULL;
     if (d->err) { vkb_srv_bad_message(c); return; }
     if (!c->dt->vkGetDeviceQueue2) { vkb_srv_missing(c, "vkGetDeviceQueue2"); return; }
+    device = vkb_srv_test_foreign_device(device); if (!vkb_srv_call_device_ok(c, device, "vkGetDeviceQueue2")) { vkb_enc_u8(e, pQueue != NULL); if (pQueue) vkb_enc_u64(e, 0); return; }
     c->dt->vkGetDeviceQueue2(device, pQueueInfo, pQueue);
     vkb_enc_u8(e, pQueue != NULL);
     if (pQueue) vkb_enc_u64(e, (uint64_t)(uintptr_t)*pQueue);
@@ -8018,4 +8022,7 @@ const vkb_srv_handler vkb_srv_handlers[VKB_CMD_COUNT] = {
     [VKB_CMD_vkWaitForFences] = vkb_sv_vkWaitForFences,
     [VKB_CMD_vkWaitSemaphores] = vkb_sv_vkWaitSemaphores,
     [VKB_CMD_vkbAcquireSignal] = vkb_sv_vkbAcquireSignal,
+    [VKB_CMD_vkbQueryAhead] = vkb_sv_vkbQueryAhead,
+    [VKB_CMD_vkbHudSlot] = vkb_sv_vkbHudSlot,
+    [VKB_CMD_vkbHudTap] = vkb_sv_vkbHudTap,
 };

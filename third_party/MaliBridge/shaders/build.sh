@@ -69,6 +69,19 @@ variant spv_bc1_etc2_tpf -DFMT_BC1 -DENC_ETC2 -DBC_PALETTE -DBC_FAST -DREGION_TA
 # BC7 -> ASTC with less state a thread (BC_FAST, VKBRIDGE_BC_FAST; astc_fast.glsl): the same blocks; _tf with one dispatch a run
 variant spv_bc7_astc_f -DFMT_BC7 -DENC_ASTC -DBC_FAST
 variant spv_bc7_astc_tf -DFMT_BC7 -DENC_ASTC -DBC_FAST -DREGION_TABLE
+# C2a: the BC7 -> ASTC BC_FAST transcoder as a SPIR-V library exporting mb_tx (MB_TX_LIB; mbtx_lib.py on spirv-dis text; linked
+# into No Man's Sky's BC7 encoder on the device, no optimizer after the link; host/mbtx_test.sh). Needs glslc and spirv-dis/-as.
+lib_variant() {
+  local name=$1; shift
+  local g=${glslc:-$(ls "${ANDROID_HOME:-$HOME/Android/Sdk}"/ndk/*/shader-tools/*/glslc 2>/dev/null | tail -1)}
+  local d; d=$(dirname "$g")
+  "$g" -fshader-stage=frag --target-env=vulkan1.1 "$@" -DMB_TX_LIB -o "$tmp/$name.0.spv" bc_decode.comp
+  "$d/spirv-dis" "$tmp/$name.0.spv" -o "$tmp/$name.0.dis"
+  python3 mbtx_lib.py "$tmp/$name.0.dis" "$tmp/$name.dis"
+  "$d/spirv-as" --target-env vulkan1.1 "$tmp/$name.dis" -o "$tmp/$name.spv"
+  { echo "static const uint32_t $name[] = {"; od -An -v -tx4 -w16 "$tmp/$name.spv" | sed -E 's/ ([0-9a-f]{8})/0x\1,/g'; echo "};"; } >> "$out"
+}
+lib_variant spv_bc7_mbtx_lib -DFMT_BC7 -DENC_ASTC -DBC_FAST
 # ASTC 6x6 / 8x8 (VKBRIDGE_BC_ASTC_BLOCK): BC2, BC3, BC7
 for n in 6 8; do
   for f in BC2 BC3 BC7; do

@@ -11,6 +11,7 @@
 
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 static __thread vkb_cmdbuf *tls_encoding;
 
@@ -54,14 +55,72 @@ void vkb_cmd_record_end(VkCommandBuffer commandBuffer)
     memcpy(e->buf + cb->entry - 4, &n, 4);
 }
 
+/* ------------------------------------------------------------------ recordings that may never be submitted
+ * vkd3d's mb_copy_tee records a command list twice and submits one form (The Witcher 3: the other form was picked in 10 of 26,179
+ * submits), yet the server replayed both: +8 ms of its CPU a frame. A recording begun with VKB_CB_USAGE_SPECULATIVE stays in its stream
+ * at vkEndCommandBuffer; a submit that names it sends it first, in order; its next begin, its reset, its pool's reset, its free drop
+ * it. Kept bytes over VKBRIDGE_SPECBUF_MB (default 64) are sent at the end as any other recording's. VKBRIDGE_SPECBUF=0: never kept. */
+static size_t spec_bytes, spec_peak;                  /* kept now / the most kept (atomic) */
+static uint64_t spec_kept, spec_sent, spec_dropped, spec_over; /* recordings (atomic) */
+
+static size_t spec_cap(void)
+{
+    static int64_t cap = -1;
+    int64_t v = __atomic_load_n(&cap, __ATOMIC_RELAXED);
+    if (v < 0) {
+        const char *on = getenv("VKBRIDGE_SPECBUF"), *mb = getenv("VKBRIDGE_SPECBUF_MB");
+        v = on && !strcmp(on, "0") ? 0 : mb && *mb ? atoll(mb) << 20 : 64ll << 20;
+        if (v < 0) v = 0;
+        __atomic_store_n(&cap, v, __ATOMIC_RELAXED);
+    }
+    return (size_t)v;
+}
+
+/* at most every 10 s, as recordings are kept (a submit names one of them hardly ever) */
+static void spec_log(void)
+{
+    static uint64_t last;
+    uint64_t kept = __atomic_load_n(&spec_kept, __ATOMIC_RELAXED);
+    if (!kept) return;
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    uint64_t now = (uint64_t)ts.tv_sec, was = __atomic_load_n(&last, __ATOMIC_RELAXED);
+    if (now < was + 10 || !__atomic_compare_exchange_n(&last, &was, now, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) return;
+    VKB_INFO("recordings kept until a submit names them: %llu so far, %llu sent, %llu dropped, %llu over the limit; kept now %zu KB, at most %zu KB",
+             (unsigned long long)kept, (unsigned long long)__atomic_load_n(&spec_sent, __ATOMIC_RELAXED),
+             (unsigned long long)__atomic_load_n(&spec_dropped, __ATOMIC_RELAXED), (unsigned long long)__atomic_load_n(&spec_over, __ATOMIC_RELAXED),
+             __atomic_load_n(&spec_bytes, __ATOMIC_RELAXED) >> 10, __atomic_load_n(&spec_peak, __ATOMIC_RELAXED) >> 10);
+}
+
+static int spec_keep(vkb_cmdbuf *cb)
+{
+    if (!vkb_async_results()) return 0; /* each end waits for the server's answer then */
+    size_t n = cb->stream.len, now = __atomic_add_fetch(&spec_bytes, n, __ATOMIC_RELAXED);
+    if (!n || now > spec_cap()) {
+        __atomic_sub_fetch(&spec_bytes, n, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&spec_over, 1, __ATOMIC_RELAXED);
+        return 0;
+    }
+    if (now > __atomic_load_n(&spec_peak, __ATOMIC_RELAXED)) __atomic_store_n(&spec_peak, now, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&spec_kept, 1, __ATOMIC_RELAXED);
+    cb->held = n;
+    spec_log();
+    return 1;
+}
+
+/* the kept recording is sent (sent = 1) or dropped */
+static void spec_let_go(vkb_cmdbuf *cb, int sent)
+{
+    if (!cb->held) return;
+    __atomic_sub_fetch(&spec_bytes, cb->held, __ATOMIC_RELAXED);
+    __atomic_add_fetch(sent ? &spec_sent : &spec_dropped, 1, __ATOMIC_RELAXED);
+    cb->held = 0;
+}
+
 static void stream_reset(vkb_cmdbuf *cb)
 {
-    if (cb->stream.cap > (8u << 20)) {
-        vkb_enc_free(&cb->stream);
-        vkb_enc_init(&cb->stream);
-    } else {
-        vkb_enc_reset(&cb->stream);
-    }
+    spec_let_go(cb, 0);
+    vkb_stream_recycle(&cb->stream, &cb->stream_stat);
     cb->recording = 0;
     cb->broken = 0;
     if (cb->bs) vkb_bs_reset(cb);
@@ -82,6 +141,7 @@ static vkb_cmdpool *pool_get(vkb_device *dev, VkCommandPool pool, int create)
 
 static void cmdbuf_free(vkb_cmdbuf *cb)
 {
+    spec_let_go(cb, 0);
     vkb_enc_free(&cb->stream);
     vkb_bs_free(cb);
     free(cb->qops);
@@ -283,7 +343,16 @@ VKAPI_ATTR VkResult VKAPI_CALL vkb_ep_vkBeginCommandBuffer(VkCommandBuffer comma
     vkb_qvis_cb_begin(cb);
     vkb_bs_begin(cb);
     cb->rendering_suspends = 0; /* a reused command buffer: its last recording's rendering is not this one's */
+    cb->hud_tap = 0;            /* hudtap.c: a tap label belongs to one recording */
     cb->recording = 1;
+    cb->spec = 0;
+    VkCommandBufferBeginInfo plain;
+    if (pBeginInfo && (pBeginInfo->flags & VKB_CB_USAGE_SPECULATIVE)) { /* our own bit: the server and the driver never see it */
+        plain = *pBeginInfo;
+        plain.flags &= ~(VkCommandBufferUsageFlags)VKB_CB_USAGE_SPECULATIVE;
+        pBeginInfo = &plain;
+        cb->spec = cb->level == VK_COMMAND_BUFFER_LEVEL_PRIMARY; /* a secondary is named by vkCmdExecuteCommands, not by a submit */
+    }
     vkb_enc *e = vkb_cmd_record_begin(commandBuffer, VKB_CMD_vkBeginCommandBuffer);
     vkb_enc_u64(e, cb->obj.remote);
     tls_encoding = cb;
@@ -303,6 +372,33 @@ VKAPI_ATTR VkResult VKAPI_CALL vkb_ep_vkBeginCommandBuffer(VkCommandBuffer comma
     return cb->broken ? VK_ERROR_OUT_OF_HOST_MEMORY : VK_SUCCESS;
 }
 
+/* an ended recording to the server */
+static VkResult stream_send(vkb_cmdbuf *cb)
+{
+    vkb_call c;
+    vkb_call_begin(&c, VKB_CMD_vkEndCommandBuffer, cb->obj.table);
+    vkb_enc_u64(&c.e, cb->obj.remote);
+    vkb_enc_blob(&c.e, cb->stream.buf ? cb->stream.buf : (const void *)"", cb->stream.len);
+    VkResult r = VK_ERROR_DEVICE_LOST;
+    if (vkb_async_results()) {
+        /* Replayed on the server while the app goes on; ordered before its submit. */
+        r = vkb_call_exec_async(&c) ? VK_SUCCESS : VK_ERROR_DEVICE_LOST;
+    } else if (vkb_call_exec(&c)) {
+        r = (VkResult)vkb_dec_u32(&c.d);
+        vkb_call_end(&c);
+    }
+    spec_let_go(cb, 1);
+    stream_reset(cb);
+    return vkb_note_lost("vkEndCommandBuffer", r);
+}
+
+void vkb_cb_submit(VkCommandBuffer commandBuffer)
+{
+    vkb_cmdbuf *cb = vkb_cb(commandBuffer);
+    if (!cb || !cb->spec) return;
+    if (cb->held) stream_send(cb);
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL vkb_ep_vkEndCommandBuffer(VkCommandBuffer commandBuffer)
 {
     vkb_cmdbuf *cb = vkb_cb(commandBuffer);
@@ -316,20 +412,8 @@ VKAPI_ATTR VkResult VKAPI_CALL vkb_ep_vkEndCommandBuffer(VkCommandBuffer command
         stream_reset(cb);
         return VK_ERROR_OUT_OF_HOST_MEMORY;
     }
-    vkb_call c;
-    vkb_call_begin(&c, VKB_CMD_vkEndCommandBuffer, cb->obj.table);
-    vkb_enc_u64(&c.e, cb->obj.remote);
-    vkb_enc_blob(&c.e, cb->stream.buf ? cb->stream.buf : (const void *)"", cb->stream.len);
-    VkResult r = VK_ERROR_DEVICE_LOST;
-    if (vkb_async_results()) {
-        /* Replayed on the server while the app goes on; ordered before its submit. */
-        r = vkb_call_exec_async(&c) ? VK_SUCCESS : VK_ERROR_DEVICE_LOST;
-    } else if (vkb_call_exec(&c)) {
-        r = (VkResult)vkb_dec_u32(&c.d);
-        vkb_call_end(&c);
-    }
-    stream_reset(cb);
-    return vkb_note_lost("vkEndCommandBuffer", r);
+    if (cb->spec && spec_keep(cb)) return VK_SUCCESS;
+    return stream_send(cb);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL vkb_ep_vkResetCommandBuffer(VkCommandBuffer commandBuffer, VkCommandBufferResetFlags flags)
@@ -366,6 +450,5 @@ VKAPI_ATTR void VKAPI_CALL vkb_ep_vkCmdEndDebugUtilsLabelEXT(VkCommandBuffer com
 
 VKAPI_ATTR void VKAPI_CALL vkb_ep_vkCmdInsertDebugUtilsLabelEXT(VkCommandBuffer commandBuffer, const VkDebugUtilsLabelEXT *pLabelInfo)
 {
-    (void)commandBuffer;
-    (void)pLabelInfo;
+    vkb_hudtap_label(commandBuffer, pLabelInfo); /* hudtap.c: vkd3d's HUD-tap label only, when the server takes it; else nothing */
 }

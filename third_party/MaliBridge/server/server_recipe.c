@@ -17,6 +17,10 @@
  * Records are the wire encoding (vkb_enc_*) of the create info with every handle replaced by its id; the replay decodes
  * them (vkb_dec_*) and puts back the handles of what it made.
  *
+ * Compute pipelines (12-09): VKB_RCP_COMP records, the same way (their stage's module or inline code, their layout). A build
+ * before them stops its scan at a kind it does not know and cuts the file there, so the format version in the fingerprint went
+ * to 2 with them (server_recipe_layer.c RCP_FMT_VERSION: another file name; a version-1 file is taken over at the first start).
+ *
  * File: "VKBRCP01", u64 fingerprint (what the create infos depend on besides the game: the translator build, the bridge's
  * exposed features), then records: u32 kind, u32 length, u64 id, u64 check (hash of the payload), payload, padding to 8.
  * Records are only appended, objects before what names them; a torn tail (a killed process) is cut at the open. A file of
@@ -35,6 +39,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -193,6 +198,16 @@ uint64_t vkb_rcp_gfx_id_raw(const VkGraphicsPipelineCreateInfo *ci, const uint64
     return h | 1;
 }
 
+uint64_t vkb_rcp_comp_id_raw(const VkComputePipelineCreateInfo *ci, uint64_t mod_id, uint64_t layout_id)
+{
+    uint64_t h = hval(H_OFF, 0x636f6d70u);
+    h = hval(h, ci->flags & ~(VkPipelineCreateFlags)VK_PIPELINE_CREATE_DERIVATIVE_BIT);
+    h = hstage(h, &ci->stage, mod_id);
+    h = hval(h, layout_id);
+    h = hchain(h, ci->pNext);
+    return h | 1;
+}
+
 /* ------------------------------------------------------------------ a u64 -> u64 map (open addressing, tombstones) */
 typedef struct umap {
     uint64_t *k, *v;
@@ -276,9 +291,13 @@ struct vkb_rcp {
     umap ids;     /* record ids in the file -> kind (| RCP_LOADED: it was in the file at the open) */
     umap handles; /* live handle -> its content id */
     uint64_t max; /* the file's limit in bytes (0: none) */
+    int hold;     /* vkb_rcp_set_hold: code and pipelines not written (a compile burst), the small objects still are */
     vkb_rcp_stats st;
+    uint8_t *pend; /* read only with vkb_rcp_set_pending: the objects' records (no pipelines), kept for a takeover (vkb_rcp_adopt) */
+    size_t pend_len, pend_cap, pend_max;
 };
 #define RCP_LOADED 0x100u
+#define RCP_PEND 0x200u /* ids: the record is kept in memory only (pend), not in the file */
 #define RCP_INLINE_MARK 0x43504352u /* "RCPC": a stage's inline code stand-in (vkb_rcp_gfx) */
 #define RCP_CHAIN_MAX 4
 #define RCP_STRUCT_MAX 128
@@ -301,6 +320,71 @@ static size_t scan(const uint8_t *buf, size_t len, umap *ids, uint64_t *records)
         off += RCP_RHDR + pad8(n);
     }
     return off;
+}
+
+/* The file read in place with pread, never copied whole onto the heap: RE4's 473 MB recipe read with malloc + fread was +470 MB of
+ * server anon for the whole replay on the G925 (pushed into swap beside the game). Not a mapping either (server_codefile.c): a file
+ * cut or replaced under a mapping is SIGBUS, a short pread is handled (the replay stops). */
+static size_t pread_full(int fd, void *p, size_t n, size_t off)
+{
+    size_t got = 0;
+    for (ssize_t k; got < n && (k = pread(fd, (uint8_t *)p + got, n - got, (off_t)(off + got))) > 0;) got += (size_t)k;
+    return got;
+}
+
+#define RCP_SCAN_CHUNK (1u << 20)
+/* scan() over a file: each record's checksum streamed through one 1 MB buffer */
+static size_t fd_scan(int fd, size_t len, umap *ids, uint64_t *records)
+{
+    size_t off = RCP_HDR;
+    uint8_t *chunk = malloc(RCP_SCAN_CHUNK);
+    if (!chunk) return RCP_HDR;
+    while (off + RCP_RHDR <= len) {
+        uint8_t h[RCP_RHDR];
+        if (pread_full(fd, h, RCP_RHDR, off) != RCP_RHDR) break;
+        uint32_t kind, n;
+        uint64_t id, chk;
+        memcpy(&kind, h, 4), memcpy(&n, h + 4, 4), memcpy(&id, h + 8, 8), memcpy(&chk, h + 16, 8);
+        if (!kind || kind >= VKB_RCP_KINDS || n > RCP_MAX_REC || off + RCP_RHDR + pad8(n) > len) break;
+        uint64_t hh = H_OFF;
+        size_t done = 0;
+        while (done < n) {
+            size_t k = n - done < RCP_SCAN_CHUNK ? n - done : RCP_SCAN_CHUNK;
+            if (pread_full(fd, chunk, k, off + RCP_RHDR + done) != k) break;
+            hh = hmix(hh, chunk, k);
+            done += k;
+        }
+        if (done != n || hh != chk) break;
+        if (ids) um_put(ids, id, kind | RCP_LOADED);
+        if (records) records[kind]++;
+        off += RCP_RHDR + pad8(n);
+    }
+    free(chunk);
+    return off;
+}
+
+/* a recipe file opened for reading: its fd and length when its header names fp (else -1) */
+static int fd_open_fp(const char *path, uint64_t fp, size_t *len, uint64_t *ffp_out)
+{
+    *len = 0;
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    struct stat sb;
+    uint8_t h[RCP_HDR];
+    uint64_t ffp = 0;
+    if (fstat(fd, &sb) != 0 || sb.st_size < (off_t)RCP_HDR || pread_full(fd, h, RCP_HDR, 0) != RCP_HDR || memcmp(h, RCP_MAGIC, 8)) {
+        if (ffp_out) *ffp_out = 0, *len = fstat(fd, &sb) == 0 ? (size_t)sb.st_size : 0;
+        close(fd);
+        return -1;
+    }
+    memcpy(&ffp, h + 8, 8);
+    *len = (size_t)sb.st_size;
+    if (ffp_out) *ffp_out = ffp;
+    if (ffp != fp) {
+        close(fd);
+        return -1;
+    }
+    return fd;
 }
 
 static uint8_t *slurp(const char *path, size_t *len)
@@ -335,17 +419,17 @@ static vkb_rcp *rcp_open(const char *path, uint64_t fp, int ro, char *why, size_
         return NULL;
     }
     size_t len = 0, keep = 0;
-    uint8_t *buf = slurp(path, &len);
     uint64_t ffp = 0;
-    if (buf && header_fp(buf, len, &ffp) && ffp == fp) {
-        keep = scan(buf, len, &r->ids, r->st.records);
+    int fd = fd_open_fp(path, fp, &len, &ffp);
+    if (fd >= 0) {
+        keep = fd_scan(fd, len, &r->ids, r->st.records);
         r->st.dropped_bytes = len - keep;
-    } else if (buf && len && !ro) {
+        close(fd);
+    } else if (len && !ro) { /* a file of another fingerprint, or no recipe at all */
         char old[1024];
         snprintf(old, sizeof(old), "%s.old", path);
         if (rename(path, old) != 0) unlink(path);
     }
-    free(buf);
     if (ro) { /* nothing is written through this one */
         r->st.bytes = keep ? keep : RCP_HDR;
         return r;
@@ -375,6 +459,7 @@ static vkb_rcp *rcp_open(const char *path, uint64_t fp, int ro, char *why, size_
 }
 
 void vkb_rcp_set_max(vkb_rcp *r, uint64_t bytes) { r->max = bytes; }
+void vkb_rcp_set_hold(vkb_rcp *r, int on) { r->hold = on; }
 int vkb_rcp_loaded(const vkb_rcp *r, uint64_t id) { return (um_get(&r->ids, id) & RCP_LOADED) != 0; }
 int vkb_rcp_has(const vkb_rcp *r, uint64_t id) { return um_get(&r->ids, id) != 0; }
 size_t vkb_rcp_count(const vkb_rcp *r, int kind, int (*pred)(void *u, uint64_t id), void *u)
@@ -396,6 +481,7 @@ void vkb_rcp_close(vkb_rcp *r)
     if (!r) return;
     if (r->f) fclose(r->f);
     free(r->vbuf);
+    free(r->pend);
     um_free(&r->ids);
     um_free(&r->handles);
     free(r);
@@ -403,11 +489,66 @@ void vkb_rcp_close(vkb_rcp *r)
 
 void vkb_rcp_get_stats(const vkb_rcp *r, vkb_rcp_stats *s) { *s = r->st; }
 
+/* read only: an object's record kept in memory (pipelines never), within pend_max */
+static int pend_put(vkb_rcp *r, int kind, uint64_t id, const void *payload, size_t n)
+{
+    if (!r->pend_max || kind == VKB_RCP_GFX || kind == VKB_RCP_COMP) return -1;
+    size_t need = RCP_RHDR + pad8(n);
+    if (r->pend_len + need > r->pend_max) return -1;
+    if (r->pend_len + need > r->pend_cap) {
+        size_t nc = r->pend_cap ? r->pend_cap : 64u << 10;
+        while (nc < r->pend_len + need) nc *= 2;
+        uint8_t *nb = realloc(r->pend, nc);
+        if (!nb) return -1;
+        r->pend = nb, r->pend_cap = nc;
+    }
+    uint8_t *o = r->pend + r->pend_len;
+    uint32_t k = (uint32_t)kind, len = (uint32_t)n;
+    uint64_t chk = hmix(H_OFF, payload, n);
+    memcpy(o, &k, 4), memcpy(o + 4, &len, 4), memcpy(o + 8, &id, 8), memcpy(o + 16, &chk, 8);
+    if (n) memcpy(o + RCP_RHDR, payload, n);
+    memset(o + RCP_RHDR + n, 0, pad8(n) - n);
+    r->pend_len += need;
+    um_put(&r->ids, id, (uint64_t)kind | RCP_PEND);
+    return 1;
+}
+
+void vkb_rcp_set_pending(vkb_rcp *r, size_t max_bytes) { r->pend_max = r->f ? 0 : max_bytes; }
+
+void vkb_rcp_to_ro(vkb_rcp *r)
+{
+    if (!r || !r->f) return;
+    fclose(r->f); /* the buffered records go into the file */
+    r->f = NULL;
+    free(r->vbuf);
+    r->vbuf = NULL;
+}
+
+static int put(vkb_rcp *r, int kind, uint64_t id, const void *payload, size_t n);
+
+size_t vkb_rcp_adopt(vkb_rcp *dst, const vkb_rcp *src)
+{
+    size_t got = 0;
+    for (size_t off = 0; off + RCP_RHDR <= src->pend_len;) {
+        uint32_t kind, n;
+        uint64_t id;
+        memcpy(&kind, src->pend + off, 4), memcpy(&n, src->pend + off + 4, 4), memcpy(&id, src->pend + off + 8, 8);
+        if (put(dst, (int)kind, id, src->pend + off + RCP_RHDR, n) > 0) got++;
+        off += RCP_RHDR + pad8(n);
+    }
+    for (size_t i = 0; i < src->handles.cap; i++) { /* a handle names its id only where dst holds the record */
+        uint64_t h = src->handles.k[i], id = src->handles.v[i];
+        if (h != UM_EMPTY && h != UM_TOMB && id && um_get(&dst->ids, id)) um_put(&dst->handles, h, id);
+    }
+    dst->hold = src->hold;
+    return got;
+}
+
 /* one record (once per id) */
 static int put(vkb_rcp *r, int kind, uint64_t id, const void *payload, size_t n)
 {
     if (um_get(&r->ids, id)) return 0;
-    if (!r->f) return -1; /* read only (vkb_rcp_open_ro) */
+    if (!r->f) return pend_put(r, kind, id, payload, n); /* read only (vkb_rcp_open_ro) */
     if (r->max && r->st.bytes + RCP_RHDR + pad8(n) > r->max) { /* at its limit: nothing more is written (said by the caller) */
         r->st.full = 1;
         return -1;
@@ -439,7 +580,9 @@ uint64_t vkb_rcp_module(vkb_rcp *r, uint64_t h, const uint32_t *code, size_t siz
 {
     if (!code || !size) return 0;
     uint64_t id = code_id(code, size);
-    if (put(r, VKB_RCP_CODE, id, code, size) < 0) return 0;
+    /* held (a compile burst): the handle knows its id (the burst's pipelines get their ids for the replay's done list), the code is
+     * not written - a pipeline outside the burst that names it is then not recordable (vkb_rcp_gfx checks the file has it) */
+    if (!r->hold && put(r, VKB_RCP_CODE, id, code, size) < 0) return 0;
     um_put(&r->handles, h, id);
     return id;
 }
@@ -555,6 +698,37 @@ uint64_t vkb_rcp_render_pass(vkb_rcp *r, uint64_t h, const VkRenderPassCreateInf
 
 void vkb_rcp_forget(vkb_rcp *r, uint64_t h) { um_del(&r->handles, h); }
 
+/* Code inline in a stage (VkShaderModuleCreateInfo in its pNext: DXVK with maintenance5) goes in a CODE record of its own,
+ * once per content, and the stage (st, a copy of src) keeps a 16-byte stand-in that names it (the replay puts the code back,
+ * inline as the game had it): otherwise every pipeline would carry its shaders' whole code. -1: not recordable. */
+static int stage_inline(vkb_rcp *r, const VkPipelineShaderStageCreateInfo *src, VkPipelineShaderStageCreateInfo *st,
+                        uint8_t chain[RCP_CHAIN_MAX][RCP_STRUCT_MAX], uint32_t mark[4])
+{
+    if (st->module || !st->pNext) return 0;
+    const void **link = &st->pNext;
+    int k = 0;
+    for (const VkBaseInStructure *b = src->pNext; b; b = b->pNext) {
+        size_t sz = vkb_struct_size(b->sType);
+        if (k == RCP_CHAIN_MAX || !sz || sz > RCP_STRUCT_MAX) return -1;
+        memcpy(chain[k], b, sz);
+        VkBaseOutStructure *cp = (VkBaseOutStructure *)chain[k];
+        if (b->sType == VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO) {
+            VkShaderModuleCreateInfo *m = (VkShaderModuleCreateInfo *)cp;
+            if (m->pCode && m->codeSize) {
+                uint64_t cid = code_id(m->pCode, m->codeSize);
+                if (put(r, VKB_RCP_CODE, cid, m->pCode, m->codeSize) < 0) return -1;
+                mark[0] = RCP_INLINE_MARK, mark[1] = (uint32_t)cid, mark[2] = (uint32_t)(cid >> 32), mark[3] = 0;
+                m->pCode = mark, m->codeSize = 4 * sizeof(uint32_t);
+            }
+        }
+        cp->pNext = NULL;
+        *link = cp;
+        link = (const void **)&cp->pNext;
+        k++;
+    }
+    return 0;
+}
+
 int vkb_rcp_gfx(vkb_rcp *r, const VkGraphicsPipelineCreateInfo *ci, uint64_t *idp)
 {
     if (ci->stageCount > 8 || (ci->stageCount && !ci->pStages)) goto refused;
@@ -577,35 +751,14 @@ int vkb_rcp_gfx(vkb_rcp *r, const VkGraphicsPipelineCreateInfo *ci, uint64_t *id
         r->st.gfx_known++;
         return 0;
     }
-    /* Code inline in a stage (VkShaderModuleCreateInfo in its pNext: DXVK with maintenance5) goes in a CODE record of its own,
-     * once per content, and the stage keeps a 16-byte stand-in that names it (the replay puts the code back, inline as the
-     * game had it): otherwise every pipeline would carry its shaders' whole code. */
+    if (!r->f) return -2; /* read only: a new one, not written */
+    if (r->hold) return 2; /* a compile burst: not written (vkb_rcp_set_hold) */
+    for (uint32_t i = 0; i < ci->stageCount; i++)
+        if (mids[i] && !um_get(&r->ids, mids[i])) goto refused; /* its module's code was held: the replay could not make it */
     uint8_t chain[8][RCP_CHAIN_MAX][RCP_STRUCT_MAX];
     uint32_t mark[8][4];
-    for (uint32_t i = 0; i < ci->stageCount; i++) {
-        if (st[i].module || !st[i].pNext) continue;
-        const void **link = &st[i].pNext;
-        int k = 0;
-        for (const VkBaseInStructure *b = ci->pStages[i].pNext; b; b = b->pNext) {
-            size_t sz = vkb_struct_size(b->sType);
-            if (k == RCP_CHAIN_MAX || !sz || sz > RCP_STRUCT_MAX) goto refused;
-            memcpy(chain[i][k], b, sz);
-            VkBaseOutStructure *cp = (VkBaseOutStructure *)chain[i][k];
-            if (b->sType == VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO) {
-                VkShaderModuleCreateInfo *m = (VkShaderModuleCreateInfo *)cp;
-                if (m->pCode && m->codeSize) {
-                    uint64_t cid = code_id(m->pCode, m->codeSize);
-                    if (put(r, VKB_RCP_CODE, cid, m->pCode, m->codeSize) < 0) goto refused;
-                    mark[i][0] = RCP_INLINE_MARK, mark[i][1] = (uint32_t)cid, mark[i][2] = (uint32_t)(cid >> 32), mark[i][3] = 0;
-                    m->pCode = mark[i], m->codeSize = sizeof(mark[i]);
-                }
-            }
-            cp->pNext = NULL;
-            *link = cp;
-            link = (const void **)&cp->pNext;
-            k++;
-        }
-    }
+    for (uint32_t i = 0; i < ci->stageCount; i++)
+        if (stage_inline(r, &ci->pStages[i], &st[i], chain[i], mark[i]) < 0) goto refused;
     VkGraphicsPipelineCreateInfo c = *ci;
     if (c.stageCount) c.pStages = st;
     c.layout = (VkPipelineLayout)(uintptr_t)lid;
@@ -623,6 +776,44 @@ refused:
     return -1;
 }
 
+int vkb_rcp_comp(vkb_rcp *r, const VkComputePipelineCreateInfo *ci, uint64_t *idp)
+{
+    VkPipelineShaderStageCreateInfo st = ci->stage;
+    uint64_t mid = 0;
+    if (st.module) {
+        if (!(mid = hid(r, (uint64_t)(uintptr_t)st.module))) goto refused;
+        st.module = (VkShaderModule)(uintptr_t)mid;
+    }
+    uint64_t lid = hid(r, (uint64_t)(uintptr_t)ci->layout);
+    if (ci->layout && !lid) goto refused;
+    uint64_t id = vkb_rcp_comp_id_raw(ci, mid, lid);
+    if (idp) *idp = id;
+    if (um_get(&r->ids, id)) {
+        r->st.comp_known++;
+        return 0;
+    }
+    if (!r->f) return -2; /* read only: a new one, not written */
+    if (r->hold) return 2;
+    if (mid && !um_get(&r->ids, mid)) goto refused;
+    uint8_t chain[RCP_CHAIN_MAX][RCP_STRUCT_MAX];
+    uint32_t mark[4];
+    if (stage_inline(r, &ci->stage, &st, chain, mark) < 0) goto refused;
+    VkComputePipelineCreateInfo c = *ci;
+    c.stage = st;
+    c.layout = (VkPipelineLayout)(uintptr_t)lid;
+    c.flags &= ~(VkPipelineCreateFlags)VK_PIPELINE_CREATE_DERIVATIVE_BIT;
+    c.basePipelineHandle = VK_NULL_HANDLE, c.basePipelineIndex = -1;
+    vkb_enc e;
+    vkb_enc_init(&e);
+    vkb_enc_VkComputePipelineCreateInfo(&e, &c);
+    if (put_enc(r, VKB_RCP_COMP, id, &e) < 0) goto refused;
+    r->st.comp_new++;
+    return 1;
+refused:
+    r->st.comp_refused++;
+    return -1;
+}
+
 /* ------------------------------------------------------------------ the replay's rebuild
  * The file is indexed first (id -> record); then its graphics records are taken in file order (the order the game first needed
  * them) and each one's objects are made only when it is wanted (ops->want): a recipe whose pipelines the cache already holds
@@ -634,7 +825,8 @@ typedef struct made_obj {
 } made_obj;
 
 typedef struct rp_ctx {
-    const uint8_t *buf;
+    const uint8_t *buf; /* the file in memory (vkb_rcp_replay_buf), or NULL: read from fd */
+    int fd;
     umap idx;  /* id -> record offset + 1 */
     umap made; /* id -> handle */
     made_obj *objs;
@@ -651,6 +843,25 @@ static void rp_drop_all(rp_ctx *c)
     um_free(&c->made);
 }
 
+static int rec_head(const rp_ctx *c, size_t off, uint32_t *kind, uint32_t *n, uint64_t *id)
+{
+    uint8_t h[16];
+    const uint8_t *p = c->buf ? c->buf + off : h;
+    if (!c->buf && pread_full(c->fd, h, sizeof(h), off) != sizeof(h)) return 0;
+    memcpy(kind, p, 4), memcpy(n, p + 4, 4);
+    if (id) memcpy(id, p + 8, 8);
+    return 1;
+}
+
+/* a record's payload: in place, or read into ar (lives until ar's reset); NULL: the file was cut under the replay */
+static const uint8_t *rec_body(const rp_ctx *c, size_t off, uint32_t n, vkb_arena *ar)
+{
+    if (c->buf) return c->buf + off + RCP_RHDR;
+    uint8_t *p = vkb_arena_alloc(ar, n ? n : 1);
+    if (!p || pread_full(c->fd, p, n, off + RCP_RHDR) != n) return NULL;
+    return p;
+}
+
 static uint64_t rp_obtain(rp_ctx *c, uint64_t id, int depth)
 {
     if (!id) return 0;
@@ -660,8 +871,9 @@ static uint64_t rp_obtain(rp_ctx *c, uint64_t id, int depth)
     if (!off1 || depth > 4) return 0;
     size_t off = (size_t)(off1 - 1);
     uint32_t kind, n;
-    memcpy(&kind, c->buf + off, 4), memcpy(&n, c->buf + off + 4, 4);
-    const uint8_t *pl = c->buf + off + RCP_RHDR;
+    if (!rec_head(c, off, &kind, &n, NULL)) return 0;
+    const uint8_t *pl = rec_body(c, off, n, &c->ar);
+    if (!pl) return 0;
     vkb_dec d;
     vkb_dec_init(&d, pl, n, &c->ar, NULL, 0);
     int missing = 0;
@@ -728,40 +940,90 @@ static uint64_t rp_obtain(rp_ctx *c, uint64_t id, int depth)
     return h;
 }
 
+/* a stage's inline code stand-ins: the code back from its record (0: the record is not in the file) */
+static int rp_inline(rp_ctx *c, VkPipelineShaderStageCreateInfo *stg)
+{
+    for (const VkBaseInStructure *b = stg->pNext; b; b = b->pNext) {
+        if (b->sType != VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO) continue;
+        VkShaderModuleCreateInfo *m = (VkShaderModuleCreateInfo *)b;
+        if (m->codeSize != 16 || !m->pCode || m->pCode[0] != RCP_INLINE_MARK) continue;
+        uint64_t cid = (uint64_t)m->pCode[1] | (uint64_t)m->pCode[2] << 32, off1 = um_get(&c->idx, cid);
+        if (!off1) return 0;
+        uint32_t ck, cn;
+        if (!rec_head(c, off1 - 1, &ck, &cn, NULL)) return 0;
+        const uint8_t *code = rec_body(c, off1 - 1, cn, &c->ar);
+        if (!code) return 0;
+        m->pCode = (const uint32_t *)code, m->codeSize = cn;
+    }
+    return 1;
+}
+
+uint8_t *vkb_rcp_load(const char *path, uint64_t fp, size_t *len)
+{
+    *len = 0;
+    uint8_t *buf = slurp(path, len);
+    uint64_t ffp = 0;
+    if (!buf || !header_fp(buf, *len, &ffp) || ffp != fp) {
+        free(buf);
+        *len = 0;
+        return NULL;
+    }
+    return buf;
+}
+
+static long replay_core(const uint8_t *buf, int fd, size_t len, const vkb_rcp_replay_ops *ops, void *u, vkb_rcp_replay_stats *st);
+
 long vkb_rcp_replay2(const char *path, uint64_t fp, const vkb_rcp_replay_ops *ops, void *u, vkb_rcp_replay_stats *st)
+{
+    size_t len = 0;
+    int fd = fd_open_fp(path, fp, &len, NULL);
+    if (fd < 0) {
+        if (st) memset(st, 0, sizeof(*st));
+        return -1;
+    }
+    long r = replay_core(NULL, fd, len, ops, u, st);
+    close(fd);
+    return r;
+}
+
+long vkb_rcp_replay_buf(const uint8_t *buf, size_t len, const vkb_rcp_replay_ops *ops, void *u, vkb_rcp_replay_stats *st)
+{
+    return replay_core(buf, -1, len, ops, u, st);
+}
+
+static long replay_core(const uint8_t *buf, int fd, size_t len, const vkb_rcp_replay_ops *ops, void *u, vkb_rcp_replay_stats *st)
 {
     vkb_rcp_replay_stats z;
     if (!st) st = &z;
     memset(st, 0, sizeof(*st));
-    size_t len = 0;
-    uint8_t *buf = slurp(path, &len);
-    uint64_t ffp = 0;
-    if (!buf || !header_fp(buf, len, &ffp) || ffp != fp) {
-        free(buf);
-        return -1;
-    }
     rp_ctx c;
     memset(&c, 0, sizeof(c));
-    c.buf = buf, c.ops = ops, c.u = u;
-    size_t end = scan(buf, len, NULL, NULL);
+    c.buf = buf, c.fd = fd, c.ops = ops, c.u = u;
+    size_t end = buf ? scan(buf, len, NULL, NULL) : fd_scan(fd, len, NULL, NULL);
     for (size_t off = RCP_HDR; off < end;) {
         uint32_t kind, n;
         uint64_t id;
-        memcpy(&kind, buf + off, 4), memcpy(&n, buf + off + 4, 4), memcpy(&id, buf + off + 8, 8);
+        if (!rec_head(&c, off, &kind, &n, &id)) break;
         if (kind == VKB_RCP_GFX) st->gfx++;
+        else if (kind == VKB_RCP_COMP) st->comp++;
         else um_put(&c.idx, id, (uint64_t)off + 1);
         off += RCP_RHDR + pad8(n);
     }
     vkb_arena gar; /* the graphics record's decode */
     memset(&gar, 0, sizeof(gar));
     long made = 0;
+    uint64_t pidx = 0; /* the pipeline record's index in the file (W4: the threads' split) */
     for (size_t off = RCP_HDR; off < end && !st->stopped;) {
         uint32_t kind, n;
         uint64_t id;
-        memcpy(&kind, buf + off, 4), memcpy(&n, buf + off + 4, 4), memcpy(&id, buf + off + 8, 8);
-        const uint8_t *pl = buf + off + RCP_RHDR;
+        const size_t roff = off;
+        if (!rec_head(&c, off, &kind, &n, &id)) {
+            st->cut = 1;
+            break;
+        }
         off += RCP_RHDR + pad8(n);
-        if (kind != VKB_RCP_GFX) continue;
+        if (kind != VKB_RCP_GFX && kind != VKB_RCP_COMP) continue;
+        if (ops->nparts > 1 && pidx++ % ops->nparts != ops->part) continue;
         if (ops->want) {
             int w = ops->want(u, id);
             if (w < 0) {
@@ -774,8 +1036,43 @@ long vkb_rcp_replay2(const char *path, uint64_t fp, const vkb_rcp_replay_ops *op
             }
         }
         vkb_arena_reset(&gar);
+        const uint8_t *pl = rec_body(&c, roff, n, &gar);
+        if (!pl) { /* the file was cut under the replay: what is left is not there */
+            st->cut = 1;
+            break;
+        }
         vkb_dec d;
         vkb_dec_init(&d, pl, n, &gar, NULL, 0);
+        if (kind == VKB_RCP_COMP) {
+            VkComputePipelineCreateInfo cc;
+            vkb_dec_VkComputePipelineCreateInfo(&d, &cc);
+            int missing = d.err != 0;
+            if (!missing && cc.stage.module) {
+                uint64_t m = rp_obtain(&c, (uint64_t)(uintptr_t)cc.stage.module, 0);
+                if (!m) missing = 1;
+                cc.stage.module = (VkShaderModule)(uintptr_t)m;
+            }
+            if (!missing && !rp_inline(&c, &cc.stage)) missing = 1;
+            if (!missing && cc.layout) {
+                uint64_t m = rp_obtain(&c, (uint64_t)(uintptr_t)cc.layout, 0);
+                if (!m) missing = 1;
+                cc.layout = (VkPipelineLayout)(uintptr_t)m;
+            }
+            if (missing) {
+                st->missing++;
+            } else {
+                uint64_t r = ops->make(u, VKB_RCP_COMP, id, &cc, NULL, 0);
+                if (r == VKB_RCP_STOP) st->stopped = 1;
+                else if (r) made++;
+                else st->failed++;
+            }
+            vkb_arena_reset(&c.ar);
+            if (ops->keep_max && c.nobj > ops->keep_max) {
+                rp_drop_all(&c);
+                st->drops++;
+            }
+            continue;
+        }
         VkGraphicsPipelineCreateInfo ci;
         vkb_dec_VkGraphicsPipelineCreateInfo(&d, &ci);
         if (d.err || ci.stageCount > 8) {
@@ -793,20 +1090,8 @@ long vkb_rcp_replay2(const char *path, uint64_t fp, const vkb_rcp_replay_ops *op
                 stg[i].module = (VkShaderModule)(uintptr_t)m;
             }
         }
-        for (uint32_t i = 0; stg && !missing && i < ci.stageCount; i++) /* inline code stand-ins: the code back from its record */
-            for (const VkBaseInStructure *b = stg[i].pNext; b; b = b->pNext) {
-                if (b->sType != VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO) continue;
-                VkShaderModuleCreateInfo *m = (VkShaderModuleCreateInfo *)b;
-                if (m->codeSize != 16 || !m->pCode || m->pCode[0] != RCP_INLINE_MARK) continue;
-                uint64_t cid = (uint64_t)m->pCode[1] | (uint64_t)m->pCode[2] << 32, off1 = um_get(&c.idx, cid);
-                if (!off1) {
-                    missing = 1;
-                    break;
-                }
-                uint32_t cn;
-                memcpy(&cn, buf + off1 - 1 + 4, 4);
-                m->pCode = (const uint32_t *)(buf + off1 - 1 + RCP_RHDR), m->codeSize = cn;
-            }
+        for (uint32_t i = 0; stg && !missing && i < ci.stageCount; i++)
+            if (!rp_inline(&c, &stg[i])) missing = 1;
         ci.pStages = stg;
         if (ci.layout) {
             uint64_t m = rp_obtain(&c, (uint64_t)(uintptr_t)ci.layout, 0);
@@ -838,7 +1123,6 @@ long vkb_rcp_replay2(const char *path, uint64_t fp, const vkb_rcp_replay_ops *op
     vkb_arena_free(&c.ar);
     free(c.objs);
     um_free(&c.idx);
-    free(buf);
     st->made = (uint64_t)made;
     return made;
 }

@@ -44,13 +44,13 @@
 #include <time.h>
 
 #define DBITS 17 /* descriptor entries */
-#define VBITS 16 /* views */
+#define VBITS 18 /* views (fcap: RE4 makes more than 2^16) */
 #define PROBE 8
 #define ARRAYS 64
 #define HEAPS 64      /* sets made with a variable descriptor count (vkd3d-proton's heaps): kept dense, never evicted */
 #define DARRS 128     /* dense arrays (heap set, binding) */
 #define PAGE_BITS 12  /* 4096 elements a page, allocated at its first write */
-#define PAGES 256     /* elements below 2^20 */
+#define PAGES 512     /* elements below 2^21 (fcap: vkd3d mb_heap_clamp heaps are 2^20 + 1) */
 #define REFL 8192     /* modules' declared (set, binding) pairs */
 #define REFL_PAIRS 12
 #define PC_WORDS 16
@@ -806,10 +806,11 @@ void vkb_cprobe_device_init(vkb_srv_table *t)
     const char *pr = vkb_srv_env("VKBRIDGE_CHAIN_PROBE"), *tr = vkb_srv_env("VKBRIDGE_DESC_TRACK"), *db = vkb_srv_env("VKBRIDGE_DISPATCH_BARRIER");
     const char *pn = vkb_srv_env("VKBRIDGE_DISPATCH_BARRIER_PROC");
     int probe = pr && *pr && strcmp(pr, "0");
-    int track = probe || (tr && *tr && strcmp(tr, "0")) || (db && (!strcmp(db, "7") || !strcmp(db, "13") || !strcmp(db, "14")));
+    int track = probe || (tr && *tr && strcmp(tr, "0")) || (db && (!strcmp(db, "7") || !strcmp(db, "13") || !strcmp(db, "14"))) ||
+                vkb_fcap_wanted(t); /* the frame capture (server_fcap.c) resolves heap indices through these tables */
     int m15 = db && !strcmp(db, "15");
     if (!track && !m15) return;
-    if (pn && *pn && !(t->proc && !strcmp(t->proc->comm, pn))) return;
+    if (pn && *pn && !(t->proc && !strcmp(t->proc->comm, pn)) && !vkb_fcap_wanted(t)) return;
     if (m15 && !track) {
         /* the repeat family's GPU gate (server_conn.c dispbar_gate): no learning (no tracking) where mode 15 adds nothing */
         const char *g = vkb_srv_env("VKBRIDGE_DISPATCH_BARRIER_GPUS");
@@ -1200,4 +1201,55 @@ void vkb_cprobe_chain_end(const char *why, unsigned clen)
              tl.log_dev, (unsigned long long)tl.log_h, (unsigned long long)tl.log_k, why, clen, tl.e_haz, tl.e_raw, tl.e_war, tl.e_waw,
              tl.e_clean, tl.e_unk, tl.nimg, tl.nbuf);
     tl.log_left = 0;
+}
+
+/* fcap (server_fcap.c): what push words name in the bound sets. Each word below 2^22 is a heap index: elements [v, v + span) of every
+ * array (set, binding) seen written whose set is bound (narrowed to the pairs the modules declare, when known); the newest entry of an
+ * element is the live one. Sets that are not heaps: their elements 0-7 (word 0xffff). */
+uint32_t vkb_cprobe_lookup(const uint64_t *mods, uint32_t nmods, const uint64_t *sets, const uint32_t *words, const uint8_t *widx, uint32_t nw,
+                           uint32_t span, vkb_cprobe_hit *out, uint32_t max)
+{
+    if (!__atomic_load_n(&track_global, __ATOMIC_ACQUIRE) || !dtab || !sets) return 0;
+    uint32_t na = __atomic_load_n(&narr, __ATOMIC_ACQUIRE), n = 0;
+    pthread_mutex_lock(&dlk);
+    const refl *rf[4] = {NULL, NULL, NULL, NULL};
+    int known = 0;
+    for (uint32_t m = 0; m < nmods && m < 4; m++) rf[m] = refl_of(mods[m]), known |= rf[m] != NULL;
+    for (uint32_t a = 0; a < na && n < max; a++) {
+        uint32_t si = 0;
+        while (si < 8 && sets[si] != arr[a].set) si++;
+        if (si == 8 || !arr[a].set) continue;
+        uint32_t pr = si << 16 | (arr[a].binding & 0xffff);
+        uint8_t acc = 0;
+        int decl = !known;
+        for (uint32_t m = 0; m < nmods && m < 4; m++)
+            if (rf[m])
+                for (uint32_t q = 0; q < rf[m]->n; q++)
+                    if (rf[m]->pair[q] == pr) decl = 1, acc |= rf[m]->acc[q];
+        if (!decl) continue;
+        int heap = is_heap(arr[a].set);
+        for (uint32_t w = 0; w < (heap ? nw : 1) && n < max; w++) {
+            uint32_t v = heap ? words[w] : 0, cnt = heap ? span : 8;
+            if (heap && v >= (1u << 22)) continue;
+            for (uint32_t e = v; e < v + cnt && n < max; e++) {
+                const dent *d = dfind(arr[a].set, arr[a].binding, e, 0);
+                if (!d) continue;
+                vkb_cprobe_hit *h = &out[n++];
+                memset(h, 0, sizeof(*h));
+                h->word = heap ? widx[w] : 0xffff, h->elem = e, h->set_idx = si, h->binding = arr[a].binding, h->type = d->type;
+                h->absent = d->absent, h->obj = d->obj, h->acc = acc;
+                res r;
+                if (!d->absent && to_res(d, &r)) {
+                    h->kind = r.kind;
+                    if (r.kind == 1 || r.kind == 3) h->obj2 = r.obj, h->a0 = r.a0, h->a1 = r.a1, h->l0 = r.l0, h->l1 = r.l1;
+                    if (r.kind == 2) h->obj2 = d->type >= 6 ? d->obj : r.obj, h->a0 = d->type >= 6 ? d->off : r.a0,
+                                     h->a1 = d->type >= 6 ? (d->range == VK_WHOLE_SIZE ? ~0ull : d->off + d->range) : r.a1;
+                    const vent *vv = d->type <= 5 || d->type == 10 ? vfind(d->obj, 0) : NULL;
+                    if (vv) h->fmt = vv->fmt;
+                }
+            }
+        }
+    }
+    pthread_mutex_unlock(&dlk);
+    return n;
 }

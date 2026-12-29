@@ -456,7 +456,7 @@ int vkb_syncfd_device_destroy(vkb_srv_table *t)
  * to Stray, ~115 next to Portal on a Mali-G925 tablet, each one a GPU context's submit with the sync mirror's
  * batches, server requests, gamescope's second plane and the app compositor's commit, for numbers that change
  * twice a second (MangoHud's fps_sampling_period, 500 ms). Stray on the G925 tablet: 50 fps with the overlay shown
- * vs 57 with no mangoapp (ULTRA-HEAT54, 2026-11-12). Here an acquire of mangoapp's next image is signalled no
+ * vs 57 with no mangoapp (, 2026-11-12). Here an acquire of mangoapp's next image is signalled no
  * sooner than 1/N s after its previous one: its thread waits in this request (mangoapp's own ordered stream,
  * no other process's), its next fence wait or present waits for it, so it draws at most N frames a second.
  * Nothing it shows is lost or wrong: MangoHud takes gamescope's frame times on a thread of its own and each
@@ -527,6 +527,7 @@ void vkb_sv_vkbAcquireSignal(vkb_srv_call *c)
         return;
     }
     hud_pace(c->conn ? c->conn->proc : NULL);
+    if (__builtin_expect(vkb_fcap_any, 0)) vkb_fcap_tick(t, 0); /* DIAG frame capture: an acquire = a frame (server_fcap.c) */
     const vkb_dispatch *dt = c->dt;
     static int said_sem, said_fence, said_fail, refuse = -1;
     int no_import = __atomic_load_n(&refuse, __ATOMIC_RELAXED);

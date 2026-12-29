@@ -28,9 +28,11 @@
  * bc_n does not show), scaled by what the conversions' GPU timestamps measured against the estimate
  * (server_emu_bcn.c cv_harvest; once 20 ms of estimate were read, the factor in the process's summary). cause= does not use it.
  *
+ * bc_gpu_meas_ms is bc_gpu_est_ms scaled by that same measured factor (the estimate itself until the factor is read).
+ *
  * cause= is the largest of compile, bc (the conversions' recording, or, when the waits are the
  * largest, the GPU time of the textures converted in this frame or the one before - only when that
- * estimate reaches a fifth of the wait), alloc, pcache and wait (the longer of the app's and the
+ * time reaches a fifth of the wait: bc_gpu_meas_ms, so the measured factor once read, else the estimate), alloc, pcache and wait (the longer of the app's and the
  * swapchain's waits; GPU-bound frames and a server busy elsewhere land here); other when none
  * reaches a fifth of the frame - the game's own work, FEX translating, CPU clocks (S6-S8 in the
  * stutter plan). Each class is capped at the frame's length: compiles on several threads can sum
@@ -79,6 +81,7 @@
 #define _GNU_SOURCE
 #include "vkb_server.h"
 #include "server_cpuprof.h"
+#include "server_emu.h"
 
 #include <pthread.h>
 #include <stdio.h>
@@ -214,6 +217,7 @@ typedef struct win_acc {
 
 struct vkb_hitch {
     uint32_t th_lines;      /* "hitch threads:" lines said (atomic) */
+    uint32_t th_long;       /* ... after those, of frames of VKB_HITCH_TH_LONG_MS and longer (atomic) */
     pthread_mutex_t lock;
     hev ev[HITCH_RING];
     uint64_t written;  /* entries ever written (ring index: written % HITCH_RING) */
@@ -567,6 +571,7 @@ static void window(vkb_srv_proc *p, struct vkb_hitch *h, const vkb_hitch_msg *m)
                        w.wns[VKB_HITCH_W_PRESENT] / 1e6, m->present_rt_ns / 1e6, w.cms, w.bms, w.ams, m->ft_p50_us, m->ft_p90_us};
     for (int i = 0; i < C_COUNT && i < VKB_PERF_CAUSES; i++) pw.causes[i] = w.causes[i];
     vkb_perf_window(p, &pw);
+    vkb_emu_bcn_learn_low(p); /* the learned ASTC block: low memory seen while this game runs */
     if (have1) VKB_INFO("%s", l1);
     if (have2) VKB_INFO("%s", l2);
     if (have3) VKB_INFO("%s", l3);
@@ -578,9 +583,18 @@ static void window(vkb_srv_proc *p, struct vkb_hitch *h, const vkb_hitch_msg *m)
 #define TH_LINES VKB_HITCH_TH_LINES /* common/vkb_proto.h: the client stops sampling after TH_LINES + 1 windows */
 static void threads_line(struct vkb_hitch *h, const vkb_hitch_msg *m)
 {
-    uint32_t k = __atomic_fetch_add(&h->th_lines, 1, __ATOMIC_RELAXED);
-    if (k == TH_LINES) VKB_INFO("hitch threads: %u lines said; the rest not (one a long frame)", TH_LINES);
-    if (k >= TH_LINES) return;
+    uint32_t k = __atomic_load_n(&h->th_lines, __ATOMIC_RELAXED) <= TH_LINES ? __atomic_fetch_add(&h->th_lines, 1, __ATOMIC_RELAXED) : TH_LINES + 1;
+    if (k == TH_LINES)
+        VKB_INFO("hitch threads: %u lines said; the rest not (one a long frame), except frames of %u ms and longer (up to %u more)", TH_LINES,
+                 VKB_HITCH_TH_LONG_MS, VKB_HITCH_TH_LONG_LINES);
+    if (k >= TH_LINES) {
+        /* a frame of 1 s and longer (the window's threshold is the mark it waited for, the frame that plus the time sampled) */
+        if ((uint64_t)m->threshold_ms + m->th_ms < VKB_HITCH_TH_LONG_MS) return;
+        uint32_t j = __atomic_fetch_add(&h->th_long, 1, __ATOMIC_RELAXED);
+        if (j == VKB_HITCH_TH_LONG_LINES)
+            VKB_INFO("hitch threads: %u lines of frames of %u ms and longer said too; the rest not", VKB_HITCH_TH_LONG_LINES, VKB_HITCH_TH_LONG_MS);
+        if (j >= VKB_HITCH_TH_LONG_LINES) return;
+    }
     char list[1024];
     size_t o = 0;
     list[0] = 0;
@@ -599,8 +613,27 @@ static void threads_line(struct vkb_hitch *h, const vkb_hitch_msg *m)
     char io[64] = "";
     if (m->th_io == 1) snprintf(io, sizeof(io), "; process storage reads %u KB", m->th_read_kb);
     else if (m->th_io == 2) snprintf(io, sizeof(io), "; process storage reads not readable");
-    VKB_INFO("hitch threads: frame=%llu sampled the last %u ms (%u samples, %u threads): ran %u ms in all, major faults %u; threads: %s%s",
-             (unsigned long long)m->frame, m->th_ms, m->th_samples, m->th_threads, m->th_ran_ms, m->th_majflt, list[0] ? list : "none read", io);
+    /* the hitch's cause from this sample (the 'hitch:' line's cause=other/outside only says the bridge was not busy): io when the
+     * process faulted pages in (>= 20 major faults) or a named thread sat in disk sleep for a quarter of its samples;
+     * game-cpu:<thread> when the thread that ran longest was on a core for >= 60 % of its samples (bridge-cpu:<thread> for our
+     * own vkb- threads); else asleep (with the wait class of that thread's sleeping samples when known) */
+    char cause[48] = "asleep";
+    int disk = m->th_majflt >= 20;
+    for (int i = 0; i < 4; i++) {
+        unsigned ns = m->th[i].run + m->th[i].sleep + m->th[i].disk;
+        if (m->th[i].tid && ns && m->th[i].disk * 4 >= ns) disk = 1;
+    }
+    unsigned n0 = m->th[0].run + m->th[0].sleep + m->th[0].disk;
+    char name0[17];
+    memcpy(name0, m->th[0].name, 16);
+    name0[16] = 0;
+    if (disk) snprintf(cause, sizeof(cause), "io");
+    else if (m->th[0].tid && n0 && m->th[0].run * 10 >= n0 * 6)
+        snprintf(cause, sizeof(cause), "%s:%s", strncmp(name0, "vkb-", 4) ? "game-cpu" : "bridge-cpu", name0[0] ? name0 : "?");
+    else if (m->th[0].tid && m->th[0].wc && m->th[0].wc < CPUPROF_WC_COUNT)
+        snprintf(cause, sizeof(cause), "asleep:%s", cpuprof_wc_name[m->th[0].wc]);
+    VKB_INFO("hitch threads: frame=%llu cause=%s sampled the last %u ms (%u samples, %u threads): ran %u ms in all, major faults %u; threads: %s%s",
+             (unsigned long long)m->frame, cause, m->th_ms, m->th_samples, m->th_threads, m->th_ran_ms, m->th_majflt, list[0] ? list : "none read", io);
 }
 
 void vkb_sv_vkbHitch(vkb_srv_call *c)
@@ -671,9 +704,12 @@ void vkb_sv_vkbHitch(vkb_srv_call *c)
         if (v[i] > v[top]) top = i;
     /* the GPU converting textures is what was waited for - when their GPU time can be a fifth of the
      * wait (the most they can take on this GPU); a wait after a few small ones stays a wait */
+    /* with the timestamps' factor read (cal_scale), the measured time decides, not the model: an owner's Elden Ring
+     * session had bc hitches modelled at 108 ms (median) whose conversions measured 8 ms */
+    double rgpu_meas_ms = in_scale > 0 ? rgpu_ms * in_scale : rgpu_ms;
     int small_bc = 0;
     if (top == C_WAIT && rtex) {
-        if (rgpu_ms * 5 >= v[C_WAIT]) top = C_BC;
+        if (rgpu_meas_ms * 5 >= v[C_WAIT]) top = C_BC;
         else small_bc = 1;
     }
     double topv = top == C_BC ? (v[C_BC] > v[C_WAIT] ? v[C_BC] : v[C_WAIT]) : v[top];
@@ -714,11 +750,11 @@ void vkb_sv_vkbHitch(vkb_srv_call *c)
     const vkb_hitch_wait *lw = wa->max_ns >= wp->max_ns ? wa : wp;
     if (lw->max_ns) snprintf(wmax, sizeof(wmax), "%s@%s", wait_name(lw->max_cmd), lw->max_thread[0] ? lw->max_thread : "?");
     VKB_INFO("hitch: frame=%llu ms=%.0f cause=%s compile_ms=%.0f compiles=%llu bc_ms=%.0f bc_mtex=%.1f bc_recent_mtex=%.1f bc_n=%llu "
-             "bc_recent_n=%llu bc_gpu_est_ms=%.0f bc_inflight_est_ms=%.1f alloc_ms=%.0f "
+             "bc_recent_n=%llu bc_gpu_est_ms=%.0f bc_inflight_est_ms=%.1f bc_gpu_meas_ms=%.1f alloc_ms=%.0f "
              "allocs=%llu alloc_mb=%llu pcache_ms=%.0f wait_ms=%.0f wait_n=%llu wait_max_ms=%.0f wait_max=%s present_ms=%.0f "
              "rt_ms=%.0f rt_n=%llu pid=%d comm=%s%s%s",
              (unsigned long long)m.frame, frame_ms, outside ? "outside" : cause_name[top], cms, (unsigned long long)cn, bms, btex / 1e6, rtex / 1e6,
-             (unsigned long long)bn, (unsigned long long)rn, rgpu_ms, inflight_ms, ams,
+             (unsigned long long)bn, (unsigned long long)rn, rgpu_ms, inflight_ms, rgpu_meas_ms, ams,
              (unsigned long long)an, (unsigned long long)(abytes >> 20), pms, wait_ms, (unsigned long long)wa->n,
              (lw->max_ns) / 1e6, wmax, present_ms, wr->ns / 1e6, (unsigned long long)wr->n, p->pid, p->comm[0] ? p->comm : "?",
              lost ? " lost=1" : "", sus);

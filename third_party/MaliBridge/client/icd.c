@@ -57,7 +57,15 @@ static int any_listed(const char *list, int (*has)(const void *, const char *), 
     return 0;
 }
 
-static int dev_has(const void *d, const char *name) { return vkb_device_ext_enabled(d, name); }
+static int dev_has(const void *d, const char *name)
+{
+    const vkb_device *dev = d;
+    /* VK_EXT_debug_utils is an instance extension with device commands (object names, labels). They resolve ONLY when the server
+     * takes the HUD tap (frame warp v2 route B, dev lw = 5: hudtap.c needs vkd3d's names and labels) and the instance enabled the
+     * extension; otherwise exactly as before (a device never lists it: NULL) */
+    if (!strcmp(name, "VK_EXT_debug_utils")) return vkb_hudtap_on() && dev->instance && dev->instance->ext_debug_utils;
+    return vkb_device_ext_enabled(d, name);
+}
 
 static int pd_has(const void *o, const char *name)
 {
@@ -398,6 +406,7 @@ VKAPI_ATTR void VKAPI_CALL vkb_ep_vkDestroyInstance(VkInstance instance, const V
     vkb_physdev *pd = inst->pds;
     while (pd) {
         vkb_physdev *n = pd->list_next;
+        vkb_uicache_drop_physdev((VkPhysicalDevice)pd);
         free(pd->exts);
         pthread_mutex_destroy(&pd->lock);
         free(pd);
@@ -611,6 +620,7 @@ VKAPI_ATTR void VKAPI_CALL vkb_ep_vkDestroyDevice(VkDevice device, const VkAlloc
     (void)pAllocator;
     if (!device) return;
     vkb_device *dev = vkb_dev(device);
+    vkb_uicache_memfd_drop_device(device);
     vkb_wsi_pool_drop_device(dev);
     vkb_bufview_destroy_device(dev);
     vkb_query_destroy_device(dev);
@@ -681,19 +691,27 @@ VKAPI_ATTR void VKAPI_CALL vkb_ep_vkGetDeviceQueue2(VkDevice device, const VkDev
 VKAPI_ATTR VkResult VKAPI_CALL vkb_ep_vkQueueSubmit(VkQueue queue, uint32_t submitCount, const VkSubmitInfo *pSubmits, VkFence fence)
 {
     vkb_dmabuf_sync_submit(); /* a sync-file export before this is not a dma-buf handover (dmabuf_sync.c) */
+    for (uint32_t i = 0; i < submitCount; i++)
+        for (uint32_t k = 0; k < pSubmits[i].commandBufferCount; k++) vkb_cb_submit(pSubmits[i].pCommandBuffers[k]); /* a recording kept at its end (cmdbuf.c) */
     if (vkb_qvis_on())
         for (uint32_t i = 0; i < submitCount; i++)
             for (uint32_t k = 0; k < pSubmits[i].commandBufferCount; k++) vkb_qvis_submit(pSubmits[i].pCommandBuffers[k]);
-    return vkb_note_fail("vkQueueSubmit", vkb_sm_queue_submit(queue, submitCount, pSubmits, fence));
+    VkResult r = vkb_note_fail("vkQueueSubmit", vkb_sm_queue_submit(queue, submitCount, pSubmits, fence));
+    if (r == VK_SUCCESS) vkb_hudtap_submit(queue, submitCount, pSubmits); /* hudtap.c: after the submit on the wire */
+    return r;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL vkb_ep_vkQueueSubmit2(VkQueue queue, uint32_t submitCount, const VkSubmitInfo2 *pSubmits, VkFence fence)
 {
     vkb_dmabuf_sync_submit(); /* a sync-file export before this is not a dma-buf handover (dmabuf_sync.c) */
+    for (uint32_t i = 0; i < submitCount; i++)
+        for (uint32_t k = 0; k < pSubmits[i].commandBufferInfoCount; k++) vkb_cb_submit(pSubmits[i].pCommandBufferInfos[k].commandBuffer); /* a recording kept at its end (cmdbuf.c) */
     if (vkb_qvis_on())
         for (uint32_t i = 0; i < submitCount; i++)
             for (uint32_t k = 0; k < pSubmits[i].commandBufferInfoCount; k++) vkb_qvis_submit(pSubmits[i].pCommandBufferInfos[k].commandBuffer);
-    return vkb_note_fail("vkQueueSubmit2", vkb_sm_queue_submit2(queue, submitCount, pSubmits, fence));
+    VkResult r = vkb_note_fail("vkQueueSubmit2", vkb_sm_queue_submit2(queue, submitCount, pSubmits, fence));
+    if (r == VK_SUCCESS) vkb_hudtap_submit2(queue, submitCount, pSubmits); /* hudtap.c: after the submit on the wire */
+    return r;
 }
 
 /* A wait that saw GPU work done ends the poll quiet windows (below): the app may now rely on what
@@ -882,6 +900,23 @@ void vkb_query_host_reset_note(VkQueryPool pool, uint32_t first, uint32_t count)
     pthread_mutex_unlock(&qreset_lock);
 }
 
+int vkb_query_reset_seqs(VkQueryPool pool, uint32_t first, uint32_t n, uint64_t *out)
+{
+    if (!query_nobarrier()) return 0;
+    pthread_mutex_lock(&qreset_lock);
+    uint64_t base = qreset_spilled; /* an evicted note not yet run: its seq covers every query */
+    hostop_slot *h = qreset_find(qreset_key(pool, UINT32_MAX));
+    if (h->key == qreset_key(pool, UINT32_MAX) && h->seq > base) base = h->seq;
+    for (uint32_t i = 0; i < n; i++) {
+        uint64_t k = qreset_key(pool, first + i), s = base;
+        h = qreset_find(k);
+        if (h->key == k && h->seq > s) s = h->seq;
+        out[i] = s;
+    }
+    pthread_mutex_unlock(&qreset_lock);
+    return 1;
+}
+
 /* query.c, when a command buffer records vkCmdResetQueryPool. */
 void vkb_query_gpu_reset_note(VkQueryPool pool)
 {
@@ -1017,7 +1052,10 @@ VKAPI_ATTR VkResult VKAPI_CALL vkb_ep_vkGetQueryPoolResults(VkDevice device, VkQ
     uint64_t gen = quiet_gen_now();
     query_poll_free(queryPool, firstQuery, queryCount, flags);
     uint64_t t0 = vkb_query_stat_clock();
-    VkResult r = vkb_wire_vkGetQueryPoolResults(device, queryPool, firstQuery, queryCount, dataSize, pData, stride, flags);
+    VkResult r;
+    /* a late pool: one read for every ready query of the block (query.c) */
+    if (!vkb_query_batch_read(vkb_dev(device), queryPool, firstQuery, queryCount, dataSize, pData, stride, flags, &r))
+        r = vkb_wire_vkGetQueryPoolResults(device, queryPool, firstQuery, queryCount, dataSize, pData, stride, flags);
     if (t0) vkb_query_stat_server(vkb_query_stat_clock() - t0);
     r = vkb_qvis_imitate(queryPool, firstQuery, queryCount, r); /* host tests only */
     vkb_query_wire_answer(vkb_dev(device), queryPool, firstQuery, queryCount, r); /* a query stuck in the mirror (query.c) */

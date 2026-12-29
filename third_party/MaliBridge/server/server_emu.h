@@ -12,7 +12,7 @@
                              VKB_EMU_DESC_LIMITS | VKB_EMU_OPAQUE_FD | VKB_EMU_MULTI_DRAW | VKB_EMU_ROBUST2_ACCESS | \
                              VKB_EMU_DYN_RENDER | VKB_EMU_BGR10_VTX | VKB_EMU_UF11_VTX | VKB_EMU_TIMELINE | \
                              VKB_EMU_DMABUF_AHB | VKB_EMU_IMAGELESS | VKB_EMU_MEM_BUDGET | VKB_EMU_DRM_MOD_LINEAR | \
-                             VKB_EMU_DEPTH_CLAMP)
+                             VKB_EMU_DEPTH_CLAMP | VKB_EMU_INT64)
 
 #define VKB_EMU_BUCKETS 1024
 
@@ -34,7 +34,9 @@ typedef struct vkb_emu_image {
     int64_t bc_fallback;      /* BC decoded over VKBRIDGE_BC_TX_BUDGET: the bytes that costs over transcoding it */
     int bc_fast;              /* BC transcoded with the fast search at every level (the auto budget, short of texels) */
     int64_t bc_small;         /* BC decoded by the small-image rule (VKBRIDGE_BC_SMALL_DECODE): the bytes that costs over transcoding it */
-    VkImageUsageFlags client_usage; /* BC: the usage the app asked for (the transcoded image has no COLOR_ATTACHMENT) */
+    VkImageUsageFlags client_usage; /* the usage the app asked for (BC: the transcoded image has no COLOR_ATTACHMENT) */
+    uint8_t enc_src;          /* blocks were copied from it into a BC image (an encoder target; 'encoder targets', log only) */
+    uint8_t desc_seen;        /* a view of it was named in a descriptor before it became an encoder target (log only) */
     struct bc_sink *sinks;    /* BC transcoded: stand-ins for uncompressed views the app may render to (server_emu_bcn.c) */
     struct vkb_emu_image *next;
 } vkb_emu_image;
@@ -62,6 +64,7 @@ typedef struct vkb_emu_device {
     void *dual;      /* server_emu_dualsrc.c */
     void *texcap;    /* server_texcap.c */
     void *bcsink;    /* server_emu_bcn.c: blocks drawn into uncompressed views of BC images; freed with the device */
+    void *dclamp;    /* server_emu_depthclamp.c */
 } vkb_emu_device;
 
 /* command buffer state (server_emu_cmdstate.c) */
@@ -77,6 +80,22 @@ void *vkb_emu_cb_poly(vkb_emu_device *e, VkCommandBuffer cb, size_t size);
 void *vkb_emu_cb_dynrend(vkb_emu_device *e, VkCommandBuffer cb, size_t size);
 void *vkb_emu_cb_dual(vkb_emu_device *e, VkCommandBuffer cb, size_t size);
 void *vkb_emu_cb_push(vkb_emu_device *e, VkCommandBuffer cb, size_t size); /* emulated push descriptors' last sets (server_emu_push.c) */
+void *vkb_emu_cb_dclamp(vkb_emu_device *e, VkCommandBuffer cb, size_t size); /* made when size is not 0 */
+/* depthClamp in the last pre-rasterization stage (server_emu_depthclamp.c, VKB_EMU_DEPTH_CLAMP) */
+typedef struct vkb_dclamp_info {
+    int dynamic;           /* depthClampEnable set at record time: a clamping variant is made */
+    uint32_t stage;        /* the pStages index the variant's module replaces */
+    VkShaderModule module; /* the clamped module (one of the call's temporaries) */
+} vkb_dclamp_info;
+void vkb_emu_shader_depth_clamp(vkb_emu_device *e, VkDevice device, VkGraphicsPipelineCreateInfo *ci, VkShaderModule *mods,
+                                uint32_t *nmods, uint32_t cap, vkb_dclamp_info *out);
+void vkb_emu_shader_depth_clamp_counts(uint64_t *clamped, uint64_t *dynamic);
+void vkb_emu_depth_clamp_created(vkb_emu_device *e, VkDevice device, VkPipelineCache cache, const VkGraphicsPipelineCreateInfo *ci,
+                                 VkPipeline p, const vkb_dclamp_info *info);
+void vkb_emu_depth_clamp_install(vkb_srv_table *dev);
+void vkb_emu_depth_clamp_uninstall(vkb_srv_table *dev);
+void vkb_emu_depth_clamp_cb_reset(void *c);
+void vkb_emu_depth_clamp_imitate_init(vkb_srv_table *t); /* VKBRIDGE_FAKE_MISSING=depthclamp, at the driver boundary */
 /* dynamic rendering as render passes (server_emu_dynrend.c) */
 void vkb_emu_dynrend_install(vkb_srv_table *dev);
 void vkb_emu_dynrend_uninstall(vkb_srv_table *dev);
@@ -129,10 +148,30 @@ void vkb_emu_gfx_free(void *gfx);
 /* BCn (server_emu_bcn.c) */
 void vkb_emu_bcn_install(vkb_srv_table *dev);
 void vkb_emu_bcn_uninstall(vkb_srv_table *dev);
+/* The learned ASTC block: the process's peak BC textures recorded in <cache dir>/astc/learned/<app id> when they grew by 256 MB
+ * (final: at its device's end, any growth). Called after a BC image is accounted (server_emu_layer.c). */
+void vkb_emu_bcn_learn_note(vkb_srv_proc *p, int final);
+void vkb_emu_bcn_learn_low(vkb_srv_proc *p); /* each second: MemAvailable under 1 GB -> the learned file's mem_low=1 (once) */
 void vkb_emu_bcn_quiesce(vkb_srv_table *dev);
 VkFormat vkb_emu_bcn_view_format(vkb_emu_device *e, VkImage image, VkFormat requested);
 void vkb_emu_bcn_buffer_usage(vkb_emu_device *e, VkBufferCreateInfo *ci);
 int vkb_emu_bcn_blocks_readback(vkb_emu_device *e, VkImage img);
+/* a use of src other than a copy into a BC image (kind: 0 copy to an image, 1 blit, 2 resolve, 3 copy to a buffer), counted when
+ * src is an encoder target ('encoder targets' on the 'BC conversions by source' line; log only) */
+void vkb_emu_bcn_encsrc_use(vkb_emu_device *e, VkImage src, VkImage dst, int kind);
+/* TEXCOMPRESS (server_texcompress.c): RGBA8 / BGRA8 textures held as ASTC 4x4, written and read through the BC encoder (server_emu_bcn.c) */
+const char *vkb_emu_tc_ready(vkb_emu_device *e);
+void vkb_emu_tc_image(vkb_emu_device *e, VkImage image);
+int vkb_emu_tc_upload(vkb_emu_device *e, VkCommandBuffer cb, VkBuffer src, VkImage dst, VkImageLayout l, uint32_t n, const VkBufferImageCopy *rg);
+int vkb_emu_tc_clear(vkb_emu_device *e, VkCommandBuffer cb, VkImage image, VkImageLayout l, uint32_t rgba, uint32_t n,
+                     const VkImageSubresourceRange *rr);
+int vkb_emu_tc_read(vkb_emu_device *e, VkCommandBuffer cb, VkImage image, VkImageLayout sl, VkBuffer dst, uint32_t n, const VkBufferImageCopy *rg);
+int vkb_emu_tc_copy_out(vkb_emu_device *e, VkCommandBuffer cb, VkImage src, VkImageLayout sl, VkImage dst, VkImageLayout dl, uint32_t n,
+                        const VkImageCopy *c);
+int vkb_emu_tc_copy_in(vkb_emu_device *e, VkCommandBuffer cb, VkImage src, VkImageLayout sl, VkImage dst, VkImageLayout dl, uint32_t n,
+                       const VkImageCopy *c);
+int vkb_emu_tc_blit_out(vkb_emu_device *e, VkCommandBuffer cb, VkImage src, VkImageLayout sl, VkImage dst, VkImageLayout dl, uint32_t n,
+                        const VkImageBlit *b, VkFilter filter, int bgra);
 /* The command buffer's decode scratch goes back to the device (the buffer is begun again, reset or freed). */
 void vkb_emu_bcn_cb_release(vkb_emu_device *e, void *cb_scratch);
 /* 1: the bridge's BC converter dispatches were recorded into cb since its begin (VKBRIDGE_BC_SPLIT_SUBMIT, server_qlock.c) */
@@ -209,6 +248,9 @@ VkShaderModule vkb_emu_shader_second_output_first(vkb_emu_device *e, VkDevice de
                                                   VkShaderModule *mods, uint32_t *nmods, uint32_t cap);
 int vkb_emu_bgr10_for(const vkb_srv_table *inst, VkPhysicalDevice pd); /* VKB_EMU_BGR10_VTX for this instance's clients */
 int vkb_emu_membudget_for(const vkb_srv_table *t); /* VKB_EMU_MEM_BUDGET for this client: DXVK and vkd3d-proton */
+int vkb_emu_int64_for(const vkb_srv_table *t);     /* VKB_EMU_INT64 for this client: DXVK only */
+int vkb_emu_r2_forced(void); /* VKBRIDGE_EMU_ROBUSTNESS2=force for this client (server_emu.c) */
+void vkb_emu_r2_forced_say(const vkb_dispatch *idt, VkPhysicalDevice pd, const char *where);
 int vkb_emu_driver_vi_dyn(const vkb_dispatch *d, VkPhysicalDevice pd); /* the driver has VK_EXT_vertex_input_dynamic_state */
 int vkb_emu_driver_eds(const vkb_dispatch *d, VkPhysicalDevice pd); /* the driver has usable extended dynamic state 1 and 2 */
 void vkb_emu_shader_call_end(void); /* frees the stages rewritten during this vkCreateGraphicsPipelines */
@@ -253,6 +295,11 @@ typedef struct vkb_dab_note {
 const char *const *vkb_dab_selftest_exts(uint32_t *n); /* what the start's check needs on the self-test device */
 void vkb_dab_selfcheck(const vkb_dispatch *idt, VkPhysicalDevice pd, VkDevice dev, const vkb_dispatch *dt, VkQueue q, uint32_t qf);
 const char *vkb_dab_check_text(void);
+/* the probe's export failure (server_probe.c): the check run where the self-test did not; the path
+ * ready to stand in; switched on in the driver's export's place */
+const char *vkb_dab_check_on_demand(const vkb_dispatch *idt, VkInstance inst, VkPhysicalDevice pd);
+int vkb_dab_ready(void);
+void vkb_dab_take_over(void);
 int vkb_dab_wanted(const vkb_dispatch *idt, VkPhysicalDevice pd); /* the self-test's decision (vkb_emu_detect) */
 int vkb_dab_on(void);
 int vkb_dab_linear_modifier(void); /* the LINEAR modifier offered (LINEAR passed the start's check) */
@@ -277,6 +324,12 @@ void vkb_dab_image_destroyed(vkb_emu_device *e, VkImage image);
 int vkb_dab_allocate(vkb_srv_table *t, VkMemoryAllocateInfo *ai, vkb_srv_mem *m, VkResult *res);
 void vkb_dab_mem_release(vkb_srv_mem *m);
 void vkb_timeline_device_init(vkb_srv_table *t, uint32_t emu);
+void vkb_semshare_instance_install(vkb_srv_table *t); /* server_semshare.c: OPAQUE_FD timelines shared within a device */
+void vkb_semshare_device_init(vkb_srv_table *t);
+void vkb_semshare_device_destroy(vkb_srv_table *t);
+void vkb_vmawatch_device_init(vkb_srv_table *t); /* server_vmawatch.c: mappings named, refusals near the limit */
+long vkb_vmawatch_count(void); /* server_vmawatch.c: the server's memory mappings at the last read (0: none yet) */
+void vkb_vmawatch_probe(vkb_srv_table *t);       /* VKBRIDGE_VMA_PROBE=1: which driver objects add mappings (off by default) */
 void vkb_timeline_device_quiesce(vkb_srv_table *t); /* its queues' workers stopped: first thing when a device goes */
 void vkb_timeline_device_destroy(vkb_srv_table *t); /* VKBRIDGE_FAKE_MISSING / VKBRIDGE_SERVER_HIDE_EXTS */
 int vkb_emu_ext_hidden_for(const vkb_srv_table *t, const char *name); /* the same, as this client sees it (vkb_emu_a1_for) */

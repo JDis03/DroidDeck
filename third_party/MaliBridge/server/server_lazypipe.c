@@ -11,8 +11,10 @@
  *     their variants while a command buffer is replayed, and bind them at once);
  *   - no library, derivative, fail-on-compile-required, early-return or capture flags, no library / creation-feedback structure;
  *   - its key is in a cache of the device (vkb_pcache_lazy_verdict: a make later is a find, no compile);
- *   - its pipeline layout is known here and holds no immutable sampler (a driver may refuse such a layout: Mali and the Xclipse
- *     refuse immutable YCbCr samplers in compute layouts, ycbcr_swap_test), and
+ *   - its pipeline layout is known here and holds no immutable sampler made with a YCbCr conversion (a driver may refuse such a
+ *     layout: Mali and the Xclipse refuse immutable YCbCr samplers in compute layouts, ycbcr_swap_test). Plain immutable samplers
+ *     do not stop it (vkd3d-proton makes a root signature's static samplers immutable samplers: RE3 DX12 on a Mali-G720, 2359 of 2395
+ *     creates kept eager by them before 12-07, none deferrable); the made-good gate below still holds for them, and
  *   - its key + its layout's fingerprint (set layouts' binding types / counts / stages / flags, immutable samplers, push ranges:
  *     the pcache key leaves layouts out) was MADE by the driver with VK_SUCCESS in an earlier session (<cache file>.good, the
  *     made-good set; a guard fallback does not count): a deferred create can then not turn a refusal into VK_SUCCESS now and a
@@ -39,6 +41,29 @@
  *    W waited on the replay thread, longest replay wait, replay waits in all; K compiled = slow, now eager next time);
  *    G destroyed never made; records R KB"
  * VKBRIDGE_LAZY_IMITATE_MS=<ms> (host tests): every make waits that long first (a slow find).
+ *
+ * LAZYNEW (VKBRIDGE_LAZY_NEW, with deferral on; default off): creates whose key no cache of the device lists ('new' in the line) are
+ * deferred too, under the same rules otherwise (layout known, no YCbCr immutable sampler, never bound before, a bind history, keepable).
+ * Resident Evil 4 on a Mali-G925 tablet (one session): 31,454 creates, 7,897 'new' made at once, ~735 pipelines bound in a run.
+ *   =1: only when the driver made the key + layout before (made-good): no list names it, yet the driver likely holds it (a find);
+ *   =2: every new GRAPHICS create, compute ones only when made-good: a graphics first bind may be a compile (RE4, another session: logged
+ *       graphics compiles p50 88 ms / p90 146 ms; compute ones p50 827 ms / p90 1.3 s, so they stay behind the made-good gate);
+ *   =3: every new create, compute too. Never-bound ones are never compiled.
+ * A first bind of one learns its key (bind history): the next session makes it at its create. Its own stall guard: 3 replay waits
+ * >= 300 ms on such makes within 60 s = new creates made at once for the rest of the session. The line gets "; new deferred ..."
+ * only while the switch is on.
+ *
+ * LAZYAUTO (VKBRIDGE_LAZY_PIPES unset or empty, VKBRIDGE_LAZY_AUTO=0 off): on by itself where it pays. RE Village on an
+ * 11 GB G925 phone: 34,895 creates, 18,673 keys, 794 bound (2.3 %), 1,905 MB of live pipelines, the server swapping (fps 62 ->
+ * 15-22), and the count mode never wrote a bind history. On when ALL hold at the device's start: RAM (MemTotal) under 12800 MB; its cache
+ * file named >= 8000 pipelines (vkb_pcache_listed); no earlier session of the program was stopped for stalls (<name>.lazyoff); and no
+ * bind history yet (the session learns: nothing deferred, .bound / .good written) or the keys bound before are under 10 % of those listed.
+ * Lines: "lazy pipelines, device N: on (auto: RAM M MB < 12800, K pipelines listed, bound before B = P %)" or "... auto off (bound
+ * before B of K = P % >= 10 %)". The stall guard (auto only; Lies of P on a 12 GB device, first-bind
+ * stalls p99 178 ms, max 1.4 s at a new place): 3 replay waits on first-bind makes of >= 300 ms within 60 s = creates from then on are
+ * made at once, and <name>.lazyoff keeps auto off for the program's next sessions (VKBRIDGE_LAZY_PIPES=1 still turns it on). The
+ * device's line names the replay waits of >= 300 ms (count and the first 8 times). Test-only (getenv, host): VKBRIDGE_TEST_LAZY_AUTO_KEYS,
+ * VKBRIDGE_TEST_LAZY_AUTO_PCT.
  *
  * PIPEEVICT (VKBRIDGE_PIPE_EVICT=1, default off; with or without VKBRIDGE_LAZY_PIPES=1): while memory is low (vkb_mem_low) the driver
  * pipelines the app made and never bound are destroyed and made again at their first bind. Lies of P (G720 tablet, 12 GB, 11-26): 23.3k pipelines made in 14 minutes,
@@ -81,9 +106,15 @@
 #define LP_DEAD (~0ull)
 
 enum { LS_UNMADE, LS_QUEUED, LS_MAKING, LS_MADE, LS_FAILED };
-enum { E_BOUND, E_NEW, E_APP, E_FLAGS, E_REPLAY, E_NOHIST, E_OTHER, E_IMM, E_NOTGOOD, E_N };
+enum { E_BOUND, E_NEW, E_APP, E_FLAGS, E_REPLAY, E_NOHIST, E_OTHER, E_IMM, E_NOTGOOD, E_AUTOOFF, E_N };
+#define LP_AUTO_RAM_MB 12800
+#define LP_AUTO_KEYS 8000
+#define LP_AUTO_PCT 10
+#define LP_STALL_MS 300.0
+#define LP_STALL_N 3
+#define LP_STALL_WINDOW_NS 60000000000ull
 #define LP_GOOD_MAGIC "VKBLZGD1"
-#define LP_FP_IMM 1ull   /* a layout fingerprint's low bit: it holds an immutable sampler */
+#define LP_FP_IMM 1ull   /* a layout fingerprint's low bit: it holds an immutable sampler made with a YCbCr conversion */
 #define LP_FP_KNOWN 2ull /* set on every fingerprint (0: not known) */
 
 typedef struct lp_rec {
@@ -92,6 +123,7 @@ typedef struct lp_rec {
     VkPipeline real;
     size_t bytes;  /* held for it (the line's records) */
     uint8_t compute, state, destroyed, bound;
+    uint8_t isnew;  /* LAZYNEW: deferred though no cache listed its key (its make may be a compile) */
     uint8_t cand, evicted; /* PIPEEVICT: cand = a made, never-bound pipeline kept for eviction (real = its driver pipeline); evicted = a stand-in of one */
     uint32_t waiters;
     uint64_t born_ns;
@@ -123,10 +155,17 @@ typedef struct vkb_lazypipe {
     lp_map bad;   /* ... whose make failed in this session (out of the file at the next write) -> 1 */
     lp_map mine;  /* ... made by the driver in THIS session: a repeat create of one is deferred even before a bind history exists */
     lp_map dsl, pl; /* descriptor set / pipeline layout -> its fingerprint (LP_FP_*) */
+    lp_map ycs;     /* samplers made with a VkSamplerYcbcrConversionInfo -> 1 */
     int history;  /* a bind history was there at the device's start */
     int dirty, gdirty; /* bound keys / made-good entries changed since the last write */
     uint64_t gdropped; /* made-good entries dropped after a failed make */
     uint64_t d_rep;    /* deferred as in-session repeats (key + layout made by the driver earlier in this session) */
+    /* LAZYNEW (VKBRIDGE_LAZY_NEW, default off): 1 = creates no cache lists are deferred too when their key + layout was made by the
+     * driver in an earlier session (made-good); 2 = graphics ones without that gate; 3 = all without it. new_off: its stall guard stopped it for this session (atomic) */
+    int lazy_new, new_off;
+    uint64_t d_new, f_new, k_new, x_new, w_new, n_new_good; /* deferred / made at first bind / of them slow (compiles) / failed / waits >= 300 ms / new creates with a made-good entry */
+    uint64_t wn_ns[LP_STALL_N];
+    vkb_codefile *cf;  /* VKBRIDGE_LAZY_CODEFILE=1: deferred creates' shader code in <name>.code (server_codefile.c) */
     char path[600], gpath[600], vkpc[560];
     lp_rec *qh, *qt;
     int nthreads, stop;
@@ -134,7 +173,14 @@ typedef struct vkb_lazypipe {
     double imitate_ms, slow_ms;
     int imitate_fail;
     uint64_t c, d, e[E_N], f, s_scan, w_replay, k_slow, g_never, failed, unmade;
+    uint64_t k_save; /* : slow makes a cache save spanned (not learned) */
+    int gate_strict;  /* VKBRIDGE_LAZY_GATE=1: first-bind makes go through the compile gate as before */
     double wait_max_ms, wait_total_ms, make_max_ms, make_total_ms;
+    /* LAZYAUTO: auto_mode = on by LAZYAUTO; auto_off = the stall guard stopped deferring (atomic: read at creates) */
+    int auto_mode, auto_off;
+    uint64_t w300, w300_ns[LP_STALL_N];
+    float w300_ms[8];
+    char offpath[600];
     uint32_t hist[LP_HB];
     uint64_t rec_bytes;
     uint64_t told, told_ns;
@@ -286,6 +332,7 @@ static int cmp_u64(const void *a, const void *b)
 static void file_write(vkb_lazypipe *L, const char *path, const char *magic, lp_map *ours, lp_map *minus, int *dirty, const char *when);
 static void hist_write(vkb_lazypipe *L, const char *when)
 {
+    vkb_codefile_sync(L->cf); /* the code appended since the last write made durable */
     if (L->dirty) file_write(L, L->path, LP_BOUND_MAGIC, &L->bound, NULL, &L->dirty, when);
     if (L->gdirty) file_write(L, L->gpath, LP_GOOD_MAGIC, &L->good, &L->bad, &L->gdirty, when);
 }
@@ -355,20 +402,40 @@ static void line(vkb_lazypipe *L, int end) /* lk held */
     if (!L->c) return;
     uint64_t eg = 0;
     for (int i = 0; i < E_N; i++) eg += L->e[i];
-    char fl[64] = "";
-    if (L->failed) snprintf(fl, sizeof(fl), ", %llu failed (their draws left out)", (unsigned long long)L->failed);
+    char fl[160] = "";
+    int fo = 0;
+    if (L->failed) fo = snprintf(fl, sizeof(fl), ", %llu failed (their draws left out)", (unsigned long long)L->failed);
+    if (L->k_save && fo >= 0 && fo < (int)sizeof(fl))
+        snprintf(fl + fo, sizeof(fl) - fo, "; %llu slow while a cache save ran (not learned)", (unsigned long long)L->k_save);
+    char st[200] = ""; /* the replay waits of >= 300 ms: the first-bind stalls a player feels */
+    int so = 0;
+    for (uint64_t i = 0; i < L->w300 && i < 8 && so >= 0 && so < (int)sizeof(st); i++)
+        so += snprintf(st + so, sizeof(st) - so, "%s%.0f", i ? ", " : " (", L->w300_ms[i]);
+    if (so > 0 && so < (int)sizeof(st)) snprintf(st + so, sizeof(st) - so, "%s ms)", L->w300 > 8 ? ", ..." : "");
+    char nw[360] = ""; /* LAZYNEW: only while its switch is on (the line as before without it) */
+    if (L->lazy_new)
+        snprintf(nw, sizeof(nw), "; new deferred %llu (VKBRIDGE_LAZY_NEW=%d%s; new creates made by the driver before %llu): %llu made at first bind, "
+                 "%llu of them compiled (slow), %llu failed, replay waits >= 300 ms on them %llu%s", (unsigned long long)L->d_new, L->lazy_new,
+                 L->lazy_new >= 3 ? ", all" : L->lazy_new == 2 ? ", graphics + made-good compute" : ", made-good only", (unsigned long long)__atomic_load_n(&L->n_new_good, __ATOMIC_RELAXED),
+                 (unsigned long long)L->f_new, (unsigned long long)L->k_new, (unsigned long long)L->x_new, (unsigned long long)L->w_new,
+                 __atomic_load_n(&L->new_off, __ATOMIC_RELAXED) ? ", off for new creates after first-bind stalls" : "");
+    char au[160] = "";
+    if (L->auto_mode)
+        snprintf(au, sizeof(au), "; auto (VKBRIDGE_LAZY_PIPES unset)%s", __atomic_load_n(&L->auto_off, __ATOMIC_RELAXED)
+                 ? ", off for new creates after first-bind stalls" : "");
     VKB_INFO("lazy pipelines, device %u: %llu creates (%llu deferred; %llu eager: bound before %llu, new %llu, app cache %llu, flags/structures %llu, "
-             "replay thread %llu, no bind history yet %llu, other %llu, immutable samplers %llu, not made with this layout before %llu); %llu made at first bind (p50 %.2f/p99 %.2f/max %.2f ms, %.1f ms in all; %llu made by the "
-             "scan's threads, %llu waited on the replay thread, longest replay wait %.1f ms, replay waits %.1f ms in all; %llu compiled = slow, "
-             "now eager next time%s); %llu destroyed never made; records %llu KB; made-good set %u (%llu dropped after a failed make); %llu in-session repeats deferred%s",
+             "replay thread %llu, no bind history yet %llu, other %llu, immutable YCbCr samplers %llu, not made with this layout before %llu); %llu made at first bind (p50 %.2f/p99 %.2f/max %.2f ms, %.1f ms in all; %llu made by the "
+             "scan's threads, %llu waited on the replay thread, longest replay wait %.1f ms, replay waits %.1f ms in all, replay waits >= 300 ms %llu%s; %llu compiled = slow, "
+             "now eager next time%s); %llu destroyed never made; records %llu KB; made-good set %u (%llu dropped after a failed make); %llu in-session repeats deferred; "
+             "made at once after the stall guard %llu%s%s%s",
              L->t->id, (unsigned long long)L->c, (unsigned long long)L->d, (unsigned long long)eg, (unsigned long long)L->e[E_BOUND],
              (unsigned long long)L->e[E_NEW], (unsigned long long)L->e[E_APP], (unsigned long long)L->e[E_FLAGS],
              (unsigned long long)L->e[E_REPLAY], (unsigned long long)L->e[E_NOHIST], (unsigned long long)L->e[E_OTHER],
              (unsigned long long)L->e[E_IMM], (unsigned long long)L->e[E_NOTGOOD],
              (unsigned long long)L->f, pct(L, 0.5), pct(L, 0.99), L->make_max_ms, L->make_total_ms, (unsigned long long)L->s_scan,
-             (unsigned long long)L->w_replay, L->wait_max_ms, L->wait_total_ms, (unsigned long long)L->k_slow, fl,
+             (unsigned long long)L->w_replay, L->wait_max_ms, L->wait_total_ms, (unsigned long long)L->w300, st, (unsigned long long)L->k_slow, fl,
              (unsigned long long)L->g_never, (unsigned long long)((L->rec_bytes + 1023) >> 10), L->good.live, (unsigned long long)L->gdropped,
-             (unsigned long long)L->d_rep, end ? " (device end)" : "");
+             (unsigned long long)L->d_rep, (unsigned long long)L->e[E_AUTOOFF], au, nw, end ? " (device end)" : "");
 }
 
 /* ------------------------------------------------------------------ making a stand-in's pipeline */
@@ -386,6 +453,8 @@ static void make(vkb_lazypipe *L, lp_rec *r, int who)
     vkb_srv_current_cmd = r->compute ? "vkCreateComputePipelines (a lazy pipeline at its first bind)"
                                      : "vkCreateGraphicsPipelines (a lazy pipeline at its first bind)";
     vkb_pcache_lazy_making = 1;
+    if (!r->evicted && !L->gate_strict) vkb_compile_gate_pass(1); /* LAZYGATE: a find, not a compile (VKBRIDGE_LAZY_GATE=1: gated as before) */
+    unsigned sq0 = __atomic_load_n(&vkb_pcache_save_seq, __ATOMIC_ACQUIRE);
     uint64_t t0 = now_ns(); /* an imitated slow find counts as the make's time */
     if (L->imitate_ms > 0) {
         struct timespec ts = {(time_t)(L->imitate_ms / 1000), (long)((L->imitate_ms - (time_t)(L->imitate_ms / 1000) * 1000.0) * 1e6)};
@@ -397,6 +466,9 @@ static void make(vkb_lazypipe *L, lp_rec *r, int who)
                    : r->compute ? vkb_pk_make_compute(L->pk, r->k, &real) : vkb_pk_make(L->pk, r->k, NULL, NULL, &real);
     int by_driver = vkb_guard_fallbacks == fb0;
     double ms = (now_ns() - t0) / 1e6;
+    if (!r->evicted && !L->gate_strict) vkb_compile_gate_pass(0);
+    unsigned sq1 = __atomic_load_n(&vkb_pcache_save_seq, __ATOMIC_ACQUIRE);
+    int in_save = (sq0 & 1) || sq1 != sq0; /* a background cache save ran during it: a wait in the driver, not a compile */
     vkb_pcache_lazy_making = 0;
     if (res != VK_SUCCESS) real = VK_NULL_HANDLE;
     vkb_pk_ci *k = r->k;
@@ -416,11 +488,17 @@ static void make(vkb_lazypipe *L, lp_rec *r, int who)
     L->f++;
     if (who == WHO_SCAN) L->s_scan++;
     if (!real) L->failed++;
+    if (r->isnew) {
+        L->f_new++;
+        if (!real) L->x_new++;
+        else if (ms >= L->slow_ms && !in_save) L->k_new++;
+    }
     uint32_t b = ms < 10 ? (uint32_t)(ms * 20) : ms < 1000 ? 200 + (uint32_t)(ms - 10) : LP_HB - 1;
     L->hist[b < LP_HB ? b : LP_HB - 1]++;
     if (ms > L->make_max_ms) L->make_max_ms = ms;
     L->make_total_ms += ms;
-    if (real && ms >= L->slow_ms) {
+    if (real && ms >= L->slow_ms && in_save) L->k_save++; /* LAZYGATE: not learned as a compile */
+    else if (real && ms >= L->slow_ms) {
         L->k_slow++;
         bound_add(L, r->key); /* a compile after all: made at its create next time */
     }
@@ -474,6 +552,45 @@ static int gone(vkb_lazypipe *L, lp_rec *r)
     return 1;
 }
 
+/* LAZYAUTO's stall guard (lk held): a replay waited >= 300 ms on a first-bind make. Auto mode: the 3rd within 60 s stops deferring
+ * new creates and marks the program (<name>.lazyoff, one small file, once) */
+static void stall(vkb_lazypipe *L, double ms)
+{
+    uint64_t now = now_ns();
+    if (L->w300 < 8) L->w300_ms[L->w300] = (float)ms;
+    L->w300_ns[L->w300 % LP_STALL_N] = now;
+    L->w300++;
+    if (!L->auto_mode || L->auto_off || L->w300 < LP_STALL_N) return;
+    if (now - L->w300_ns[L->w300 % LP_STALL_N] > LP_STALL_WINDOW_NS) return; /* the oldest of the last 3 */
+    __atomic_store_n(&L->auto_off, 1, __ATOMIC_RELAXED);
+    int fd = open(L->offpath, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd >= 0) {
+        char b[96];
+        int n = snprintf(b, sizeof(b), "%d first-bind waits >= %.0f ms within %llu s, the last %.0f ms\n", LP_STALL_N, LP_STALL_MS,
+                         (unsigned long long)(LP_STALL_WINDOW_NS / 1000000000ull), ms);
+        if (n > 0 && write(fd, b, (size_t)n) != (ssize_t)n) { /* the line says it all the same */ }
+        close(fd);
+    }
+    VKB_INFO("lazy pipelines, device %u: auto off for new creates (%d first-bind waits >= %.0f ms within %llu s, the last %.0f ms): "
+             "creates from now on are made at once; the next sessions of the program keep auto off (%s%s; VKBRIDGE_LAZY_PIPES=1 turns it on)",
+             L->t->id, LP_STALL_N, LP_STALL_MS, (unsigned long long)(LP_STALL_WINDOW_NS / 1000000000ull), ms, L->offpath,
+             fd < 0 ? ": not written" : "");
+}
+
+/* LAZYNEW's stall guard (lk held): a replay waited >= 300 ms on a first-bind make of a deferred NEW create (a compile at the bind). The 3rd
+ * within 60 s: new creates are made at their create again for the rest of the session (nothing written: the next session tries again) */
+static void new_stall(vkb_lazypipe *L, double ms)
+{
+    uint64_t now = now_ns();
+    L->wn_ns[L->w_new % LP_STALL_N] = now;
+    L->w_new++;
+    if (__atomic_load_n(&L->new_off, __ATOMIC_RELAXED) || L->w_new < LP_STALL_N) return;
+    if (now - L->wn_ns[L->w_new % LP_STALL_N] > LP_STALL_WINDOW_NS) return; /* the oldest of the last 3 */
+    __atomic_store_n(&L->new_off, 1, __ATOMIC_RELAXED);
+    VKB_INFO("lazy pipelines, device %u: new creates made at once again (VKBRIDGE_LAZY_NEW: %d first-bind waits >= %.0f ms on them within %llu s, "
+             "the last %.0f ms)", L->t->id, LP_STALL_N, LP_STALL_MS, (unsigned long long)(LP_STALL_WINDOW_NS / 1000000000ull), ms);
+}
+
 /* r's pipeline, made here if it is not yet (lk held, and held again on return; NULL: its make failed) */
 static VkPipeline ensure(vkb_lazypipe *L, lp_rec *r, int who)
 {
@@ -512,6 +629,8 @@ static VkPipeline ensure(vkb_lazypipe *L, lp_rec *r, int who)
         L->w_replay++;
         L->wait_total_ms += ms;
         if (ms > L->wait_max_ms) L->wait_max_ms = ms;
+        if (ms >= LP_STALL_MS) stall(L, ms);
+        if (ms >= LP_STALL_MS && r->isnew) new_stall(L, ms);
     }
     return r->state == LS_MADE ? r->real : VK_NULL_HANDLE;
 }
@@ -547,6 +666,7 @@ static void *worker(void *arg)
             int dirty = L->dirty || L->gdirty;
             pthread_mutex_unlock(&L->lk);
             if (dirty) hist_write(L, "in the background");
+            else vkb_codefile_sync(L->cf); /* code appended without a new key: made durable all the same */
             pthread_mutex_lock(&L->lk);
         }
     }
@@ -701,7 +821,8 @@ static uint64_t fmix(uint64_t h, uint64_t v)
     return h;
 }
 
-static uint64_t fp_dsl(const VkDescriptorSetLayoutCreateInfo *ci)
+/* lk held */
+static uint64_t fp_dsl(vkb_lazypipe *L, const VkDescriptorSetLayoutCreateInfo *ci)
 {
     uint64_t h = fmix(0xcbf29ce484222325ull, 0x64736cu), imm = 0;
     h = fmix(h, ci->flags);
@@ -720,7 +841,8 @@ static uint64_t fp_dsl(const VkDescriptorSetLayoutCreateInfo *ci)
         int has = x->pImmutableSamplers && x->descriptorCount &&
                   (x->descriptorType == VK_DESCRIPTOR_TYPE_SAMPLER || x->descriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         h = fmix(h, (uint64_t)has);
-        imm |= (uint64_t)has;
+        for (uint32_t k = 0; has && k < x->descriptorCount; k++) /* only a YCbCr one keeps a create eager */
+            if (x->pImmutableSamplers[k] && map_get(&L->ycs, (uint64_t)(uintptr_t)x->pImmutableSamplers[k])) imm = 1;
         h = fmix(h, bf && i < bf->bindingCount && bf->pBindingFlags ? bf->pBindingFlags[i] : 0);
     }
     return (h & ~3ull) | LP_FP_KNOWN | (imm ? LP_FP_IMM : 0);
@@ -796,7 +918,7 @@ static VkResult create(vkb_lazypipe *L, int compute, VkDevice device, VkPipeline
                        const VkAllocationCallbacks *a, VkPipeline *out)
 {
     size_t sz = compute ? sizeof(VkComputePipelineCreateInfo) : sizeof(VkGraphicsPipelineCreateInfo);
-    int why = -1, rep = 0;
+    int why = -1, rep = 0, isnew = 0;
     uint64_t key = 0, good = 0;
     if (cache) why = E_APP;
     else if (vkb_srv_replay_cb) why = E_REPLAY;
@@ -812,8 +934,15 @@ static VkResult create(vkb_lazypipe *L, int compute, VkDevice device, VkPipeline
         rep = good && map_get(&L->mine, good);
         pthread_mutex_unlock(&L->lk);
         if (v < 0) why = E_OTHER;
-        else if (!v) why = E_NEW;
-        else {
+        else if (!v) {
+            why = E_NEW;
+            /* LAZYNEW: deferred too, under the found ones' rules (layout known, no YCbCr immutable sampler, never bound, a bind history),
+             * and with =1 only when the driver made this key + layout before (made-good: likely in the cache file though no list names it) */
+            if (made && L->defer_on) __atomic_add_fetch(&L->n_new_good, 1, __ATOMIC_RELAXED);
+            if (L->lazy_new && L->defer_on && fp && !(fp & LP_FP_IMM) && !was && L->history && (made || L->lazy_new >= 3 || (L->lazy_new == 2 && !compute)) &&
+                !__atomic_load_n(&L->new_off, __ATOMIC_RELAXED) && !__atomic_load_n(&L->auto_off, __ATOMIC_RELAXED) && keepable(compute, ci))
+                why = -1, isnew = 1;
+        } else {
             if (!fp) why = E_OTHER;
             else if (fp & LP_FP_IMM) why = E_IMM;
             else if (was) why = E_BOUND;
@@ -822,18 +951,21 @@ static VkResult create(vkb_lazypipe *L, int compute, VkDevice device, VkPipeline
             else if (!keepable(compute, ci)) why = E_OTHER;
         }
         if (why < 0 && !L->defer_on) why = E_OTHER; /* VKBRIDGE_PIPE_EVICT alone: nothing deferred */
+        if (why < 0 && __atomic_load_n(&L->auto_off, __ATOMIC_RELAXED)) why = E_AUTOOFF; /* LAZYAUTO's stall guard */
     }
     if (why < 0) {
         lp_rec *r = calloc(1, sizeof(*r));
         vkb_pk_ci *k = !r ? NULL : compute ? vkb_pk_keep_compute(L->pk, device, ci) : vkb_pk_keep(L->pk, device, ci);
-        if (k && vkb_pcache_lazy_take(L->t, key, (uint64_t)(uintptr_t)r)) {
-            r->key = key, r->good = good, r->k = k, r->compute = (uint8_t)compute, r->state = LS_UNMADE;
+        if (k && L->cf) vkb_pk_spill(L->pk, k, L->cf); /* its code to the file: read back only if it is made */
+        if (k && (isnew ? vkb_pcache_lazy_take_new(L->t, key, (uint64_t)(uintptr_t)r) : vkb_pcache_lazy_take(L->t, key, (uint64_t)(uintptr_t)r))) {
+            r->key = key, r->good = good, r->k = k, r->compute = (uint8_t)compute, r->state = LS_UNMADE, r->isnew = (uint8_t)isnew;
             r->bytes = sizeof(*r) + vkb_pk_size(k);
             pthread_mutex_lock(&L->lk);
             map_put(&L->recs, (uint64_t)(uintptr_t)r, (uint64_t)(uintptr_t)r);
             if (map_get(&L->recs, (uint64_t)(uintptr_t)r)) {
                 L->c++, L->d++, L->unmade++;
                 if (rep) L->d_rep++;
+                if (isnew) L->d_new++;
                 L->rec_bytes += r->bytes;
                 line(L, 0);
                 pthread_mutex_unlock(&L->lk);
@@ -845,7 +977,7 @@ static VkResult create(vkb_lazypipe *L, int compute, VkDevice device, VkPipeline
         }
         vkb_pk_release(L->pk, k);
         free(r);
-        why = E_OTHER;
+        why = isnew ? E_NEW : E_OTHER;
     }
     /* made now; a base that is a stand-in is made first (its real pipeline is the base: the create stays the app's own) */
     void *copy = NULL;
@@ -1048,12 +1180,38 @@ static VkResult VKAPI_CALL lp_CreateDescriptorSetLayout(VkDevice device, const V
     vkb_lazypipe *L = cur();
     VkResult r = L->next.vkCreateDescriptorSetLayout(device, ci, a, out);
     if (r == VK_SUCCESS && *out) {
-        uint64_t f = fp_dsl(ci);
         pthread_mutex_lock(&L->lk);
+        uint64_t f = fp_dsl(L, ci);
         map_put(&L->dsl, (uint64_t)(uintptr_t)*out, f);
         pthread_mutex_unlock(&L->lk);
     }
     return r;
+}
+
+static VkResult VKAPI_CALL lp_CreateSampler(VkDevice device, const VkSamplerCreateInfo *ci, const VkAllocationCallbacks *a, VkSampler *out)
+{
+    vkb_lazypipe *L = cur();
+    VkResult r = L->next.vkCreateSampler(device, ci, a, out);
+    int ycbcr = 0;
+    for (const VkBaseInStructure *b = ci ? ci->pNext : NULL; b; b = b->pNext)
+        if (b->sType == VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_INFO) ycbcr = 1;
+    if (r == VK_SUCCESS && *out && ycbcr) {
+        pthread_mutex_lock(&L->lk);
+        map_put(&L->ycs, (uint64_t)(uintptr_t)*out, 1);
+        pthread_mutex_unlock(&L->lk);
+    }
+    return r;
+}
+
+static void VKAPI_CALL lp_DestroySampler(VkDevice device, VkSampler s, const VkAllocationCallbacks *a)
+{
+    vkb_lazypipe *L = cur();
+    if (s) {
+        pthread_mutex_lock(&L->lk);
+        map_del(&L->ycs, (uint64_t)(uintptr_t)s);
+        pthread_mutex_unlock(&L->lk);
+    }
+    L->next.vkDestroySampler(device, s, a);
 }
 
 static void VKAPI_CALL lp_DestroyDescriptorSetLayout(VkDevice device, VkDescriptorSetLayout l, const VkAllocationCallbacks *a)
@@ -1142,10 +1300,70 @@ static const char *evict_blocker(const VkDeviceCreateInfo *ci)
     return NULL;
 }
 
+/* <name><ext> beside the device's cache file <name>.vkpc */
+static void beside(char *out, size_t cap, const char *vkpc, const char *ext)
+{
+    size_t fl = strlen(vkpc);
+    snprintf(out, cap, "%.*s%s", (int)(fl > 5 && !strcmp(vkpc + fl - 5, ".vkpc") ? fl - 5 : fl), vkpc, ext);
+}
+
+static uint64_t test_num(const char *name, uint64_t dflt) /* host tests only (getenv: not read on a phone) */
+{
+    const char *s = getenv(name);
+    return s && *s >= '0' && *s <= '9' ? strtoull(s, NULL, 10) : dflt;
+}
+
+/* LAZYAUTO (VKBRIDGE_LAZY_PIPES unset or empty): 1 = defer for this device, `why` the on line's reason. The bind history's key count
+ * is read from its header (validated as hist_read_m does) before anything is allocated. */
+static int lazy_auto(vkb_srv_table *t, const char *file, char *why, size_t cap)
+{
+    const char *a = vkb_srv_env("VKBRIDGE_LAZY_AUTO");
+    if (a && !strcmp(a, "0")) return 0;
+    if (!t->pcache || !file) return 0;
+    uint64_t ram = vkb_memtotal_mb();
+    if (!ram || ram >= LP_AUTO_RAM_MB) return 0;
+    uint64_t listed = vkb_pcache_listed(t), want = test_num("VKBRIDGE_TEST_LAZY_AUTO_KEYS", LP_AUTO_KEYS);
+    if (listed < want || !listed) return 0;
+    char p[600];
+    beside(p, sizeof(p), file, ".lazyoff");
+    if (access(p, F_OK) == 0) {
+        VKB_INFO("lazy pipelines, device %u: auto off (first-bind stalls in an earlier session: %s; VKBRIDGE_LAZY_PIPES=1 turns it on)", t->id, p);
+        return 0;
+    }
+    beside(p, sizeof(p), file, ".bound");
+    uint64_t nb = 0;
+    int fd = open(p, O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        lp_hdr h;
+        struct stat st;
+        if (pread(fd, &h, sizeof(h), 0) == (ssize_t)sizeof(h) && !memcmp(h.magic, LP_BOUND_MAGIC, 8) && h.version == 1 &&
+            fstat(fd, &st) == 0 && (uint64_t)st.st_size == sizeof(h) + h.n * 8)
+            nb = h.n;
+        close(fd);
+    }
+    uint64_t pctl = test_num("VKBRIDGE_TEST_LAZY_AUTO_PCT", LP_AUTO_PCT);
+    double share = 100.0 * (double)nb / (double)listed;
+    if (nb && nb * 100 >= listed * pctl) {
+        VKB_INFO("lazy pipelines, device %u: auto off (bound before %llu of %llu = %.1f %% >= %llu %%): RAM %llu MB", t->id,
+                 (unsigned long long)nb, (unsigned long long)listed, share, (unsigned long long)pctl, (unsigned long long)ram);
+        return 0;
+    }
+    if (nb)
+        snprintf(why, cap, "auto: RAM %llu MB < %d, %llu pipelines listed, bound before %llu = %.1f %%", (unsigned long long)ram,
+                 LP_AUTO_RAM_MB, (unsigned long long)listed, (unsigned long long)nb, share);
+    else
+        snprintf(why, cap, "auto: RAM %llu MB < %d, %llu pipelines listed, no bind history yet: this session learns", (unsigned long long)ram,
+                 LP_AUTO_RAM_MB, (unsigned long long)listed);
+    return 1;
+}
+
 void vkb_lazypipe_device_init(vkb_srv_table *t, const VkDeviceCreateInfo *dci)
 {
     const char *v = vkb_srv_env("VKBRIDGE_LAZY_PIPES"), *ev = vkb_srv_env("VKBRIDGE_PIPE_EVICT");
     int defer_on = v && (!strcmp(v, "1") || !strcmp(v, "defer")); /* count (the default) and 0: nothing deferred */
+    char autow[240] = "";
+    int auto_on = !v || !*v ? lazy_auto(t, vkb_pcache_file(t), autow, sizeof(autow)) : 0;
+    if (auto_on) defer_on = 1;
     int evict_on = ev && !strcmp(ev, "1");
     const char *blocker = evict_on ? evict_blocker(dci) : NULL;
     if (blocker) {
@@ -1165,6 +1383,8 @@ void vkb_lazypipe_device_init(vkb_srv_table *t, const VkDeviceCreateInfo *dci)
     if (!L) return;
     L->t = t;
     L->defer_on = defer_on, L->evict_on = evict_on;
+    L->auto_mode = auto_on;
+    beside(L->offpath, sizeof(L->offpath), file, ".lazyoff");
     L->next = *dt;
     if (!(L->pk = vkb_pk_create(&L->next))) {
         free(L);
@@ -1180,11 +1400,23 @@ void vkb_lazypipe_device_init(vkb_srv_table *t, const VkDeviceCreateInfo *dci)
     L->history = hist_read(L->path, &L->bound) && L->bound.live > 0; /* a 0-key file (older builds' probe devices) = none yet */
     snprintf(L->gpath, sizeof(L->gpath), "%.*s.good", (int)(fl > 5 && !strcmp(L->vkpc + fl - 5, ".vkpc") ? fl - 5 : fl), L->vkpc);
     hist_read_m(L->gpath, LP_GOOD_MAGIC, &L->good);
+    const char *cfs = vkb_srv_env("VKBRIDGE_LAZY_CODEFILE");
+    if (defer_on && !(cfs && !strcmp(cfs, "0"))) L->cf = vkb_codefile_open(L->vkpc); /* on by default (12-08); =0 keeps the code in RAM */
     const char *imf = vkb_srv_env("VKBRIDGE_LAZY_IMITATE_FAIL");
     L->imitate_fail = imf && *imf && strcmp(imf, "0");
     const char *im = vkb_srv_env("VKBRIDGE_LAZY_IMITATE_MS"), *sl = vkb_srv_env("VKBRIDGE_PCACHE_SLOW_MS"), *th = vkb_srv_env("VKBRIDGE_LAZY_THREADS");
     L->imitate_ms = im && *im ? atof(im) : 0;
     L->slow_ms = sl && *sl ? atof(sl) : LP_SLOW_MS_DEFAULT;
+    { const char *g = vkb_srv_env("VKBRIDGE_LAZY_GATE"); L->gate_strict = g && *g == '1'; }
+    { /* LAZYNEW: 1 made-good only, 2 every new create (a compile at its first bind possible); off by default */
+        const char *ln = vkb_srv_env("VKBRIDGE_LAZY_NEW");
+        L->lazy_new = defer_on && ln && *ln >= '1' && *ln <= '3' && !ln[1] ? *ln - '0' : 0;
+        if (L->lazy_new)
+            VKB_INFO("lazy pipelines, device %u: new creates deferred too (VKBRIDGE_LAZY_NEW=%d: %s)", t->id, L->lazy_new,
+                     L->lazy_new == 1 ? "only those the driver made with this layout before"
+                     : L->lazy_new == 2 ? "graphics ones, compute ones made before; a graphics first bind may compile"
+                                        : "all of them; a first bind may compile");
+    }
     int nt = th && *th ? atoi(th) : LP_THREADS_DEFAULT;
     nt = nt < 1 ? 1 : nt > LP_THREADS_MAX ? LP_THREADS_MAX : nt;
     if (evict_on) {
@@ -1217,6 +1449,7 @@ void vkb_lazypipe_device_init(vkb_srv_table *t, const VkDeviceCreateInfo *dci)
     }
     pthread_mutex_unlock(&L->lk);
     t->lazypipe = L;
+    if (auto_on) vkb_pcache_lazy_defer_on(t); /* a partial list's keys kept for the verdicts, as with VKBRIDGE_LAZY_PIPES=1 */
     dt->vkCreateGraphicsPipelines = lp_CreateGraphicsPipelines;
     dt->vkCreateComputePipelines = lp_CreateComputePipelines;
     dt->vkDestroyPipeline = lp_DestroyPipeline;
@@ -1228,9 +1461,11 @@ void vkb_lazypipe_device_init(vkb_srv_table *t, const VkDeviceCreateInfo *dci)
     dt->vkCreateDescriptorSetLayout = lp_CreateDescriptorSetLayout;
     dt->vkDestroyDescriptorSetLayout = lp_DestroyDescriptorSetLayout;
     dt->vkCreatePipelineLayout = lp_CreatePipelineLayout;
+    dt->vkCreateSampler = lp_CreateSampler;
+    dt->vkDestroySampler = lp_DestroySampler;
     if (defer_on)
-        VKB_INFO("lazy pipelines, device %u: on (VKBRIDGE_LAZY_PIPES=1): found pipelines never bound before are made at their first bind; "
-                 "bind history %s (%s, %u keys), made-good set %u; %d threads for the scans%s", t->id, L->path,
+        VKB_INFO("lazy pipelines, device %u: on (%s): found pipelines never bound before are made at their first bind; "
+                 "bind history %s (%s, %u keys), made-good set %u; %d threads for the scans%s", t->id, auto_on ? autow : "VKBRIDGE_LAZY_PIPES=1", L->path,
                  L->history ? "there" : "none yet: this session learns", L->bound.live, L->good.live, L->nthreads,
                  L->imitate_fail ? " (VKBRIDGE_LAZY_IMITATE_FAIL: every make fails)" : "");
     if (evict_on)
@@ -1282,6 +1517,11 @@ void vkb_lazypipe_device_destroy(vkb_srv_table *t)
      * and never learn (G925 tablet learn-try2 srv.log:2212-2353) */
     pthread_mutex_unlock(&L->lk);
     hist_write(L, "at the device's end");
+    if (L->cf) { /* every kept create info is released above: nothing reads it any more */
+        vkb_codefile_line(L->cf, t->id, "device end");
+        vkb_codefile_close(L->cf);
+        L->cf = NULL;
+    }
     vkb_dispatch *dt = &t->dt;
 #define UNHOOK(f, w) if (dt->f == w) dt->f = L->next.f
     UNHOOK(vkCreateGraphicsPipelines, lp_CreateGraphicsPipelines);
@@ -1295,11 +1535,13 @@ void vkb_lazypipe_device_destroy(vkb_srv_table *t)
     UNHOOK(vkCreateDescriptorSetLayout, lp_CreateDescriptorSetLayout);
     UNHOOK(vkDestroyDescriptorSetLayout, lp_DestroyDescriptorSetLayout);
     UNHOOK(vkCreatePipelineLayout, lp_CreatePipelineLayout);
+    UNHOOK(vkCreateSampler, lp_CreateSampler);
+    UNHOOK(vkDestroySampler, lp_DestroySampler);
 #undef UNHOOK
     vkb_srv_set_current_table(saved);
     t->lazypipe = NULL;
     vkb_pk_destroy(L->pk);
-    map_free(&L->recs), map_free(&L->eager), map_free(&L->bound), map_free(&L->good), map_free(&L->bad), map_free(&L->mine), map_free(&L->dsl), map_free(&L->pl);
+    map_free(&L->recs), map_free(&L->eager), map_free(&L->bound), map_free(&L->good), map_free(&L->bad), map_free(&L->mine), map_free(&L->dsl), map_free(&L->pl), map_free(&L->ycs);
     pthread_cond_destroy(&L->work_cv);
     pthread_cond_destroy(&L->done_cv);
     pthread_cond_destroy(&L->ev_cv);

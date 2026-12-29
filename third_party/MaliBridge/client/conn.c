@@ -640,13 +640,26 @@ static uint64_t make_token(void)
     return t ? t : 1;
 }
 
+/* Where the socket and the memfd fallback go without XDG_RUNTIME_DIR: /tmp (glibc, unchanged). Android has no
+ * /tmp; the DroidDeck-Bionic launcher sets TMPDIR (the guest root's tmp), so that comes first there. */
+#ifdef __ANDROID__
+static const char *vkb_fallback_dir(void)
+{
+    const char *t = getenv("TMPDIR");
+    return t && *t ? t : "/data/local/tmp";
+}
+#define VKB_FALLBACK_DIR() vkb_fallback_dir()
+#else
+#define VKB_FALLBACK_DIR() "/tmp"
+#endif
+
 static const char *socket_path(void)
 {
     const char *p = getenv(VKB_DEFAULT_SOCKET_ENV);
     if (p && *p) return p;
     static char buf[256];
     const char *rd = getenv("XDG_RUNTIME_DIR");
-    snprintf(buf, sizeof(buf), "%s/vkbridge.sock", rd && *rd ? rd : "/tmp");
+    snprintf(buf, sizeof(buf), "%s/vkbridge.sock", rd && *rd ? rd : VKB_FALLBACK_DIR());
     return buf;
 }
 
@@ -910,6 +923,7 @@ int vkb_connected(void)
 static __thread int poll_next;
 static __thread uint64_t last_async_seq;
 static uint64_t synced_seq;
+static __thread uint64_t last_call_barrier; /* vkb_call_last_barrier */
 
 void vkb_call_poll_next(void) { poll_next = 1; }
 
@@ -924,6 +938,7 @@ void vkb_fast_reqs_take(vkb_fast_reqs *q)
     fast_got.have = 0;
 }
 uint64_t vkb_async_seq_last(void) { return last_async_seq; } /* with VKBRIDGE_AQ_RING: the ring position after the thread's last entry */
+uint64_t vkb_call_last_barrier(void) { return last_call_barrier; } /* in vkb_async_seq_last's units (ring position with the ring) */
 int vkb_async_ran(uint64_t seq)
 {
     if (ring_active()) return __atomic_load_n(&synced_pos, __ATOMIC_ACQUIRE) >= seq;
@@ -1887,6 +1902,7 @@ static int exec(vkb_call *c)
         return 0;
     }
     /* (a fast create's barrier proves nothing: the server may have run it ahead of the queue) */
+    last_call_barrier = (c->flags & VKB_F_FAST_CREATE) ? 0 : rmode ? ((c->flags & VKB_CALL_POLL) ? 0 : rtarget) : h.barrier;
     for (uint64_t o = __atomic_load_n(&synced_seq, __ATOMIC_RELAXED);
          !(c->flags & VKB_F_FAST_CREATE) && o < h.barrier && !__atomic_compare_exchange_n(&synced_seq, &o, h.barrier, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED);) {}
     for (uint64_t o = __atomic_load_n(&synced_pos, __ATOMIC_RELAXED);
@@ -1909,7 +1925,7 @@ static int exec(vkb_call *c)
 void vkb_call_end(vkb_call *c)
 {
     if (!c->conn) return;
-    if ((c->flags & VKB_F_CREATE_REQS) && c->cmd == VKB_CMD_vkCreateImage) {
+    if ((c->flags & VKB_F_CREATE_REQS) && (c->cmd == VKB_CMD_vkCreateImage || c->cmd == VKB_CMD_vkCreateBuffer)) {
         /* the reply's tail after the generated outputs (server_conn.c vkb_srv_fast_create_reply) */
         fast_got.have = 0;
         if (vkb_dec_u8(&c->d)) {
@@ -2001,6 +2017,22 @@ int vkb_fast_create(void)
                                      : k == 1 ? "off (the guest's VKBRIDGE_FAST_CREATE=0)" : k == 0 ? "off (the server's VKBRIDGE_FAST_CREATE=0)"
                                                                                                : "off (the server does not take it)",
              on == 1 ? "; BC images as before (a BC rule weighing bytes alive is on)" : on == 7 ? "; VKBRIDGE_TEST_FAST_CREATE_ALL" : "");
+    return on;
+}
+
+/* VKB_KNOB_BUF_REQS_SHIFT: the server puts a buffer's requirements in its create's reply (VKBRIDGE_BUF_REQS=0 in the guest: not
+ * asked). 0 until the server said so: an older server never does, and then vkCreateBuffer is sent as before. */
+int vkb_buf_reqs(void)
+{
+    static int v = -1;
+    int c = __atomic_load_n(&v, __ATOMIC_RELAXED);
+    if (c >= 0) return c;
+    int known, k = knob(VKB_KNOB_BUF_REQS_SHIFT, &known);
+    if (!known) return 0;
+    const char *e = getenv("VKBRIDGE_BUF_REQS");
+    int on = k == 1 && !(e && !strcmp(e, "0"));
+    __atomic_store_n(&v, on, __ATOMIC_RELAXED);
+    VKB_INFO("buffer requirements with the create: %s", on ? "on" : k == 1 ? "off (the guest's VKBRIDGE_BUF_REQS=0)" : k == 0 ? "off (the server's VKBRIDGE_BUF_REQS=0)" : "off (the server does not add them)");
     return on;
 }
 
@@ -2210,7 +2242,7 @@ int vkb_memfd(const char *name, size_t size)
         /* No memfd (old kernel or a filter): an unlinked file in the runtime dir. */
         char path[256];
         const char *rd = getenv("XDG_RUNTIME_DIR");
-        snprintf(path, sizeof(path), "%s/vkbridge-XXXXXX", rd && *rd ? rd : "/tmp");
+        snprintf(path, sizeof(path), "%s/vkbridge-XXXXXX", rd && *rd ? rd : VKB_FALLBACK_DIR());
         fd = mkostemp(path, O_CLOEXEC);
         if (fd < 0) return -1;
         unlink(path);

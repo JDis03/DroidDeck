@@ -100,6 +100,10 @@ int vkb_wl_load(void)
     pthread_mutex_lock(&lock);
     if (!state) {
         wl.lib = dlopen("libwayland-client.so.0", RTLD_NOW | RTLD_LOCAL);
+#ifdef __ANDROID__
+        /* The DroidDeck-Bionic pack ships it as plain libwayland-client.so (its SONAME); glibc builds are unchanged. */
+        if (!wl.lib) wl.lib = dlopen("libwayland-client.so", RTLD_NOW | RTLD_LOCAL);
+#endif
         state = -1;
         if (wl.lib) {
 #define L(f, n) (*(void **)&wl.f = dlsym(wl.lib, n))

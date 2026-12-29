@@ -199,7 +199,7 @@ if __name__ == "__main__":
     script_dir = os.path.dirname(os.path.abspath(__file__))
     root_dir = os.path.abspath(os.path.join(script_dir, ".."))
     default_xml = os.path.join(root_dir, "third_party/Vulkan-Headers-1.4.341/registry/vk.xml")
-    default_out = os.path.join(root_dir, "layer/gen/layer_dispatch_gen.h")
+    default_out = os.path.join(root_dir, "layer_dispatch_gen.h")
 
     xml_file = sys.argv[1] if len(sys.argv) > 1 else default_xml
     out_file = sys.argv[2] if len(sys.argv) > 2 else default_out

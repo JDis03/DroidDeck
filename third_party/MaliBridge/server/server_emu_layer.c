@@ -434,6 +434,8 @@ static void image_account(vkb_emu_device *e, VkDevice device, VkImage img, const
         r->stat_pid = wp ? wp->pid : 0;
         r->stat_okind = client_format || vkb_is_bc(app->format) ? VKB_OW_IMG_BC : app->usage & otgt ? VKB_OW_IMG_TARGET : VKB_OW_IMG_OTHER;
         vkb_memstat_owner_image(r->stat_pid, r->stat_okind, r->stat_bytes);
+        if (src) vkb_memstat_owner_bcsrc(r->stat_pid, src);
+        if (r->stat_okind == VKB_OW_IMG_BC && wp) vkb_emu_bcn_learn_note(wp, 0); /* the learned ASTC block: this game's BC textures */
     }
     if (!client_format && !vkb_is_bc(app->format) && r->stat_bytes) {
         const VkImageUsageFlags tgt = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
@@ -457,6 +459,7 @@ static void image_unaccount(const vkb_emu_image *r)
         vkb_memstat_image(r->stat_bc_src ? r->client_format : 0, -r->stat_bytes, -r->stat_bc_src, -r->stat_ideal);
     if (r->stat_shape & 8) vkb_memstat_image_shape(r->format, r->stat_shape & 7, -r->stat_bytes);
     vkb_memstat_owner_image(r->stat_pid, r->stat_okind, -r->stat_bytes);
+    if (r->stat_bc_src) vkb_memstat_owner_bcsrc(r->stat_pid, -r->stat_bc_src);
 }
 
 /* Mali r44 makes dma-buf images only at DRM-modifier tiling: VkExternalMemoryImageCreateInfo with
@@ -1025,6 +1028,7 @@ void vkb_emu_driver_imitate_init(vkb_srv_table *t)
 {
     imi_pad_init(t);
     imi_modpitch_init(t);
+    vkb_emu_depth_clamp_imitate_init(t);
     if (!vkb_emu_faked("maint5") || !t->real.vkCmdBindVertexBuffers2 || t->real.vkCmdBindVertexBuffers2 == imi_CmdBindVertexBuffers2)
         return;
     for (int i = 0; i < 16; i++)
@@ -1158,7 +1162,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL emu_CreateImage(VkDevice device, const VkI
     if (r == VK_SUCCESS) {
         vkb_emu_track_image(e, *pImage, ci, client_format);
         vkb_emu_bcn_image_made(e, vkb_is_bc(client_format) ? vkb_emu_find_image(e, *pImage) : NULL);
-        if (vkb_is_bc(client_format)) {
+        {   /* every image (read for BC images' views; for others by the encoder-target count only) */
             vkb_emu_image *bi = vkb_emu_find_image(e, *pImage);
             if (bi) bi->client_usage = app.usage;
         }
@@ -1173,6 +1177,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL emu_CreateImage(VkDevice device, const VkI
             if (b->sType == VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO &&
                 (((const VkExternalMemoryImageCreateInfo *)b)->handleTypes & VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT)) {
                 vkb_srv_table *t = vkb_srv_current_table();
+                if (t && t->proc) vkb_ssbo_presentable(t->proc->pid); /* Performance Plus: a start is judged from its first presentable image */
                 VKB_INFO("dma-buf image %llx (pid %d): format %d %ux%u tiling %d usage 0x%x flags 0x%x", (unsigned long long)(uintptr_t)*pImage,
                          t && t->proc ? t->proc->pid : 0, ci->format, ci->extent.width, ci->extent.height, ci->tiling, ci->usage, ci->flags);
                 break;
@@ -1238,6 +1243,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL emu_CreateGraphicsPipelines(VkDevice devic
     uint32_t nmods = 0;
     size_t dsz = vkb_emu_divisor_info_size(), psz = vkb_emu_polygon_info_size(), qsz = vkb_emu_dual_info_size();
     uint8_t *divs = calloc(n ? n : 1, dsz), *polys = calloc(n ? n : 1, psz), *duals = calloc(n ? n : 1, qsz);
+    vkb_dclamp_info *dcs = calloc(n ? n : 1, sizeof(*dcs));
     for (uint32_t i = 0; i < n; i++) {
         VkGraphicsPipelineCreateInfo *ci = (VkGraphicsPipelineCreateInfo *)&infos[i];
         vkb_emu_divisor_pipeline(e, device, ci, (div_info *)(divs + i * dsz));
@@ -1253,6 +1259,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL emu_CreateGraphicsPipelines(VkDevice devic
         /* Last of the shader rewrites: it builds on what the others made of the vertex stage. */
         vkb_emu_shader_bgr10(e, device, ci, mods, &nmods, 64);
         vkb_emu_shader_uf11(e, device, ci, mods, &nmods, 64);
+        /* After every rewrite of the last pre-rasterization stage: it clamps what they made. */
+        vkb_emu_shader_depth_clamp(e, device, ci, mods, &nmods, 64, &dcs[i]);
         if (e->flags & VKB_EMU_MAINT5) {
             VkPipelineCreateFlags2CreateInfo *f2 = vkb_emu_chain_take(ci, VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO);
             if (f2) ci->flags = (VkPipelineCreateFlags)f2->flags;
@@ -1305,12 +1313,14 @@ static VKAPI_ATTR VkResult VKAPI_CALL emu_CreateGraphicsPipelines(VkDevice devic
         vkb_emu_divisor_created(e, device, cache, &infos[i], p, (div_info *)(divs + i * dsz));
         vkb_emu_polygon_created(e, device, cache, &infos[i], p, (poly_info *)(polys + i * psz));
         vkb_emu_dual_created(e, device, cache, &infos[i], p, (dual_info *)(duals + i * qsz));
+        vkb_emu_depth_clamp_created(e, device, cache, &infos[i], p, &dcs[i]);
     }
     for (uint32_t i = 0; i < nmods; i++) vkb_emu_real()->vkDestroyShaderModule(device, mods[i], NULL);
     vkb_emu_shader_call_end();
     free(divs);
     free(polys);
     free(duals);
+    free(dcs);
     return r;
 }
 
@@ -1413,6 +1423,7 @@ static VKAPI_ATTR void VKAPI_CALL emu_CmdCopyImage(VkCommandBuffer cb, VkImage s
         fix_layers(e, dst, (VkImageSubresourceLayers *)&regions[i].dstSubresource);
     }
     if (!(n = vkb_texcap_image_copy(e, src, dst, (VkImageCopy *)regions, n))) return;
+    vkb_emu_bcn_encsrc_use(e, src, dst, 0);
     if (vkb_emu_copy_image(e, cb, src, sl, dst, dl, n, regions)) return;
     vkb_emu_real()->vkCmdCopyImage(cb, src, sl, dst, dl, n, regions);
 }
@@ -1426,6 +1437,7 @@ static VKAPI_ATTR void VKAPI_CALL emu_CmdCopyImage2(VkCommandBuffer cb, const Vk
     }
     VkCopyImageInfo2 *w = (VkCopyImageInfo2 *)info;
     if (!(w->regionCount = vkb_texcap_image_copy2(e, info->srcImage, info->dstImage, (VkImageCopy2 *)info->pRegions, info->regionCount))) return;
+    vkb_emu_bcn_encsrc_use(e, info->srcImage, info->dstImage, 0);
     if (vkb_emu_copy_image2(e, cb, info)) return;
     vkb_emu_real()->vkCmdCopyImage2(cb, info);
 }
@@ -1439,6 +1451,7 @@ static VKAPI_ATTR void VKAPI_CALL emu_CmdBlitImage(VkCommandBuffer cb, VkImage s
         fix_layers(e, dst, (VkImageSubresourceLayers *)&regions[i].dstSubresource);
     }
     if (!(n = vkb_texcap_blit(e, src, dst, (VkImageBlit *)regions, n))) return;
+    vkb_emu_bcn_encsrc_use(e, src, dst, 1);
     vkb_emu_real()->vkCmdBlitImage(cb, src, sl, dst, dl, n, regions, filter);
 }
 
@@ -1451,6 +1464,7 @@ static VKAPI_ATTR void VKAPI_CALL emu_CmdBlitImage2(VkCommandBuffer cb, const Vk
     }
     VkBlitImageInfo2 *w = (VkBlitImageInfo2 *)info;
     if (!(w->regionCount = vkb_texcap_blit2(e, info->srcImage, info->dstImage, (VkImageBlit2 *)info->pRegions, info->regionCount))) return;
+    vkb_emu_bcn_encsrc_use(e, info->srcImage, info->dstImage, 1);
     vkb_emu_real()->vkCmdBlitImage2(cb, info);
 }
 
@@ -1463,6 +1477,7 @@ static VKAPI_ATTR void VKAPI_CALL emu_CmdResolveImage(VkCommandBuffer cb, VkImag
         fix_layers(e, dst, (VkImageSubresourceLayers *)&regions[i].dstSubresource);
     }
     if (!(n = vkb_texcap_resolve(e, dst, (VkImageResolve *)regions, n))) return;
+    vkb_emu_bcn_encsrc_use(e, src, dst, 2);
     vkb_emu_real()->vkCmdResolveImage(cb, src, sl, dst, dl, n, regions);
 }
 
@@ -1475,6 +1490,7 @@ static VKAPI_ATTR void VKAPI_CALL emu_CmdResolveImage2(VkCommandBuffer cb, const
     }
     VkResolveImageInfo2 *w = (VkResolveImageInfo2 *)info;
     if (!(w->regionCount = vkb_texcap_resolve2(e, info->dstImage, (VkImageResolve2 *)info->pRegions, info->regionCount))) return;
+    vkb_emu_bcn_encsrc_use(e, info->srcImage, info->dstImage, 2);
     vkb_emu_real()->vkCmdResolveImage2(cb, info);
 }
 
@@ -1505,6 +1521,7 @@ static VKAPI_ATTR void VKAPI_CALL emu_CmdCopyImageToBuffer(VkCommandBuffer cb, V
     vkb_emu_device *e = vkb_emu_cur();
     for (uint32_t i = 0; i < n; i++) fix_layers(e, src, (VkImageSubresourceLayers *)&regions[i].imageSubresource);
     if (vkb_emu_bcn_blocks_readback(e, src)) return;
+    vkb_emu_bcn_encsrc_use(e, src, VK_NULL_HANDLE, 3);
     if (!(n = vkb_texcap_buffer_image(e, src, 1, (VkBufferImageCopy *)regions, n))) return;
     vkb_emu_real()->vkCmdCopyImageToBuffer(cb, src, sl, dst, n, regions);
 }
@@ -1515,6 +1532,7 @@ static VKAPI_ATTR void VKAPI_CALL emu_CmdCopyImageToBuffer2(VkCommandBuffer cb, 
     for (uint32_t i = 0; i < info->regionCount; i++)
         fix_layers(e, info->srcImage, (VkImageSubresourceLayers *)&info->pRegions[i].imageSubresource);
     if (vkb_emu_bcn_blocks_readback(e, info->srcImage)) return;
+    vkb_emu_bcn_encsrc_use(e, info->srcImage, VK_NULL_HANDLE, 3);
     VkCopyImageToBufferInfo2 *w = (VkCopyImageToBufferInfo2 *)info;
     if (!(w->regionCount = vkb_texcap_buffer_image2(e, info->srcImage, 1, (VkBufferImageCopy2 *)info->pRegions, info->regionCount))) return;
     vkb_emu_real()->vkCmdCopyImageToBuffer2(cb, info);

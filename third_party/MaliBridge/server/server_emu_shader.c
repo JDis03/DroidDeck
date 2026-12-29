@@ -23,6 +23,7 @@
 #include "server_emu.h"
 #include "spirv_clip.h"
 #include "spirv_effects.h"
+#include "spirv_depthclamp.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -38,6 +39,24 @@ static int clip_discard_wanted(void)
     const char *v = vkb_srv_env("VKBRIDGE_CLIP_DISCARD");
     if (v && !strcmp(v, "0")) {
         VKB_ONCE(VKB_LOG_WARN, "emulation: clip distances not applied (VKBRIDGE_CLIP_DISCARD=0, a measurement switch)");
+        return 0;
+    }
+    return 1;
+}
+
+/* VKBRIDGE_CLIP_DEPTH=0 (a measurement switch): clip distances in a pipeline without a fragment
+ * shader are not applied, and an early-tests fragment shader keeps its early tests under the clip
+ * discard - as before 12-03. Otherwise a depth-only draw (pre-pass, shadow) gets a fragment shader
+ * that only discards, and the discard comes before the depth write: the hardware clipper never
+ * rasterizes what it cuts, so no depth is written there either. Watch Dogs on a Mali-G720
+ * (): 'clip distances in a pipeline without a fragment shader are not applied', the player
+ * drawn headless or not at all (tests/clip_depth.c: depth was written where draw 1 was clipped). */
+static int clip_depth_wanted(void)
+{
+    const char *v = vkb_srv_env("VKBRIDGE_CLIP_DEPTH");
+    if (v && !strcmp(v, "0")) {
+        VKB_ONCE(VKB_LOG_WARN, "emulation: clip distances of depth-only and early-tests pipelines not applied (VKBRIDGE_CLIP_DEPTH=0, "
+                               "a measurement switch)");
         return 0;
     }
     return 1;
@@ -59,7 +78,7 @@ typedef struct shader_state {
 
 #define SHADER_EMU (VKB_EMU_CLIP_DISTANCE | VKB_EMU_CULL_DISTANCE | VKB_EMU_POINT_SIZE)
 /* Emulations that need the shader modules' SPIR-V kept. */
-#define SHADER_STORE (SHADER_EMU | VKB_EMU_DIVISOR | VKB_EMU_DUAL_SRC | VKB_EMU_BGR10_VTX | VKB_EMU_UF11_VTX)
+#define SHADER_STORE (SHADER_EMU | VKB_EMU_DIVISOR | VKB_EMU_DUAL_SRC | VKB_EMU_BGR10_VTX | VKB_EMU_UF11_VTX | VKB_EMU_DEPTH_CLAMP)
 
 static unsigned mh(VkShaderModule m)
 {
@@ -231,6 +250,7 @@ static VkResult make_module(VkDevice device, const spv_mod *m, VkShaderModule *o
 /* Before the clip/cull check's parse: 0 when the code cannot need it (vkb_spv_clip_needed would answer 0) - no ClipDistance /
  * CullDistance / point-size capability and no ClipDistance / CullDistance built-in decoration anywhere, for what `what` asks;
  * 1 when it may (or the stream is not well formed: the parse decides, as before). One pass over the instruction headers. */
+static uint64_t g_clip_creates, g_clip_parses; /* the memo-off path: module creates checked, full parses done */
 static int clip_maybe(const uint32_t *w, size_t bytes, unsigned what)
 {
     size_t n = bytes / 4;
@@ -261,10 +281,21 @@ static VKAPI_ATTR VkResult VKAPI_CALL emu_CreateShaderModule(VkDevice device, co
     unsigned what = clip_what(e->flags);
     VkResult r;
     if (!vkb_spvmemo_on()) {
-        /* VKBRIDGE_SPV_MEMO=0: exactly as before the memo (the full parse on every create) */
+        /* the memo off (its default): the full parse only where the header pre-scan finds what the check looks for (clip_maybe
+         * answers 1 for anything it cannot rule out, so the parse decides those as before); counted, a line at the 256th,
+         * 512th... create */
         spv_mod m;
-        int needs = 0;
-        if (spv_parse(&m, ci->pCode, ci->codeSize) == 0) needs = vkb_spv_clip_needed(&m, what);
+        int needs = 0, parsed = 0;
+        uint64_t nc = what ? __atomic_add_fetch(&g_clip_creates, 1, __ATOMIC_RELAXED) : 0;
+        memset(&m, 0, sizeof(m));
+        if (clip_maybe(ci->pCode, ci->codeSize, what)) {
+            parsed = 1;
+            __atomic_add_fetch(&g_clip_parses, 1, __ATOMIC_RELAXED);
+            if (spv_parse(&m, ci->pCode, ci->codeSize) == 0) needs = vkb_spv_clip_needed(&m, what);
+        }
+        if (nc >= 256 && !(nc & (nc - 1)))
+            VKB_INFO("clip check: %llu module creates, %llu full SPIR-V parses (the rest ruled out by the header pre-scan)",
+                     (unsigned long long)nc, (unsigned long long)__atomic_load_n(&g_clip_parses, __ATOMIC_RELAXED));
         if (needs) {
             vkb_spv_clip_info info;
             if (vkb_spv_clip_demote(&m, what, (uint32_t)(vkb_spv_clip_max_location(&m) + 1), NULL, &info) < 0) clip_left(&info);
@@ -272,7 +303,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL emu_CreateShaderModule(VkDevice device, co
         } else {
             r = vkb_emu_driver_module(device, ci, pModule);
         }
-        spv_free(&m);
+        if (parsed) spv_free(&m);
     } else {
         /* the shader code memo (server_spvmemo.c): the check's answer for this code, and the demoted code when it needed one */
         vkb_spv_memo *mm = vkb_spv_memo_at(ci->pCode, ci->codeSize);
@@ -359,10 +390,17 @@ static __thread struct {
 } rewritten[REWRITTEN_MAX];
 static __thread int nrewritten;
 
+/* Stage arrays made in this call for a pipeline given a fragment stage it lacked: freed with it. */
+#define ADDED_MAX 64
+static __thread VkPipelineShaderStageCreateInfo *added[ADDED_MAX];
+static __thread int nadded;
+
 void vkb_emu_shader_call_end(void)
 {
     for (int i = 0; i < nrewritten; i++) free(rewritten[i].code);
     nrewritten = 0;
+    for (int i = 0; i < nadded; i++) free(added[i]);
+    nadded = 0;
 }
 
 /* The SPIR-V of a stage: its module's (kept here, or rewritten in this call) or the inline
@@ -406,6 +444,49 @@ static void set_stage_module(VkDevice device, VkPipelineShaderStageCreateInfo *s
         if (size) rewritten[nrewritten].module = mod, rewritten[nrewritten].code = code, rewritten[nrewritten++].size = size;
     }
     vkb_emu_chain_take(st, VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO);
+}
+
+/* A pipeline whose primitives reach the rasterizer (no static rasterizer discard) and that is
+ * whole (not a pipeline library part) can take a fragment stage of the bridge's. */
+static int can_add_fragment(const VkGraphicsPipelineCreateInfo *ci)
+{
+    if (ci->flags & VK_PIPELINE_CREATE_LIBRARY_BIT_KHR) return 0;
+    const VkPipelineRasterizationStateCreateInfo *rs = ci->pRasterizationState;
+    if (!rs || !rs->rasterizerDiscardEnable) return 1;
+    const VkPipelineDynamicStateCreateInfo *dy = ci->pDynamicState;
+    for (uint32_t i = 0; dy && i < dy->dynamicStateCount; i++)
+        if (dy->pDynamicStates[i] == VK_DYNAMIC_STATE_RASTERIZER_DISCARD_ENABLE) return 1;
+    return 0;
+}
+
+/* The discard-only fragment shader appended to the pipeline's stages (a new array, freed after
+ * the call). 0 when it went in. */
+static int add_clip_fragment(VkDevice device, VkGraphicsPipelineCreateInfo *ci, uint32_t loc, uint32_t n, VkShaderModule *mods,
+                             uint32_t *nmods, uint32_t cap)
+{
+    if (nadded >= ADDED_MAX) return -1;
+    spv_mod fs;
+    if (vkb_spv_clip_fs(&fs, loc, n) != 0) return -1;
+    VkPipelineShaderStageCreateInfo *st = calloc(ci->stageCount + 1, sizeof(*st));
+    if (!st) {
+        spv_free(&fs);
+        return -1;
+    }
+    memcpy(st, ci->pStages, ci->stageCount * sizeof(*st));
+    VkPipelineShaderStageCreateInfo *f = &st[ci->stageCount];
+    f->sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    f->stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+    f->pName = "main";
+    set_stage_module(device, f, &fs, mods, nmods, cap);
+    spv_free(&fs);
+    if (!f->module) {
+        free(st);
+        return -1;
+    }
+    added[nadded++] = st;
+    ci->pStages = st;
+    ci->stageCount++;
+    return 0;
 }
 
 /* Every stage's clip/cull built-ins become Location variables at one base past every location the
@@ -458,11 +539,26 @@ void vkb_emu_shader_pipeline(vkb_emu_device *e, VkDevice device, VkGraphicsPipel
                 first = 0;
             } else if (clip && clip_discard_wanted() && vkb_spv_clip_discard(&sm[k], base, clip, info.clip_in_var) == 0) {
                 changed = 1;
+                int late = clip_depth_wanted() ? vkb_spv_clip_late_tests(&sm[k]) : 0;
+                if (late > 0)
+                    VKB_ONCE(VKB_LOG_INFO, "emulation: a fragment shader with early fragment tests and clip distances tests depth after the "
+                                           "clip discard (logged once)");
+                else if (late < 0)
+                    VKB_ONCE(VKB_LOG_WARN, "emulation: a fragment shader with early fragment tests, clip distances and storage writes keeps "
+                                           "its early tests: depth is written where clipped (logged once)");
             }
             if (changed) set_stage_module(device, st[k], &sm[k], mods, nmods, cap);
         }
-        if (clip && !have[4])
+        if (clip && !st[4] && can_add_fragment(ci) && clip_discard_wanted() && clip_depth_wanted()) {
+            if (add_clip_fragment(device, ci, base, clip, mods, nmods, cap) == 0)
+                VKB_ONCE(VKB_LOG_INFO, "emulation: clip distances in a pipeline without a fragment shader: a fragment shader that only "
+                                       "discards added (logged once)");
+            else
+                VKB_ONCE(VKB_LOG_WARN, "emulation: clip distances in a pipeline without a fragment shader are not applied (the discard-only "
+                                       "fragment shader could not be made; logged once)");
+        } else if (clip && !have[4] && (st[4] || can_add_fragment(ci))) {
             VKB_ONCE(VKB_LOG_WARN, "emulation: clip distances in a pipeline without a fragment shader are not applied (logged once)");
+        }
         if (approx)
             VKB_ONCE(VKB_LOG_WARN, "emulation: clip/cull distance inputs differ from the previous stage's outputs; clipping approximated (logged once)");
         VKB_DBG("emulation: pipeline with %u clip distance(s) rewritten at location %u", clip, base);
@@ -1090,6 +1186,133 @@ void vkb_emu_shader_uf11(vkb_emu_device *e, VkDevice device, VkGraphicsPipelineC
     }
     if (nv) set_stage_module(device, st, &m, mods, nmods, cap);
     VKB_ONCE(VKB_LOG_INFO, "emulation: B10G11R11 float vertex input fetched as R32_UINT, unpacked in the vertex shader");
+    spv_free(&m);
+}
+
+/* ------------------------------------------------------------------ depth clamp */
+
+static int dyn_state(const VkGraphicsPipelineCreateInfo *ci, VkDynamicState d)
+{
+    if (!ci->pDynamicState) return 0;
+    for (uint32_t i = 0; i < ci->pDynamicState->dynamicStateCount; i++)
+        if (ci->pDynamicState->pDynamicStates[i] == d) return 1;
+    return 0;
+}
+
+static const char *stage_name(VkShaderStageFlagBits s)
+{
+    return s == VK_SHADER_STAGE_GEOMETRY_BIT ? "geometry" : s == VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT ? "tessellation evaluation" : "vertex";
+}
+
+static uint64_t n_clamped, n_dynamic;
+
+void vkb_emu_shader_depth_clamp_counts(uint64_t *clamped, uint64_t *dynamic)
+{
+    *clamped = __atomic_load_n(&n_clamped, __ATOMIC_RELAXED);
+    *dynamic = __atomic_load_n(&n_dynamic, __ATOMIC_RELAXED);
+}
+
+/* VKB_EMU_DEPTH_CLAMP (server_emu_depthclamp.c): the driver never sees depthClampEnable on; a
+ * pipeline that clamps gets its last pre-rasterization stage clamping gl_Position.z instead
+ * (spirv_depthclamp.c). Runs after every other rewrite of the stage (bgr10, uf11 and the clip
+ * demotion included), and after the depth clip emulation has turned a depth clip state into
+ * depthClampEnable. With depthClampEnable set at record time (VK_DYNAMIC_STATE_DEPTH_CLAMP_ENABLE_EXT)
+ * the stage stays as it is and *out gets the clamped module: the pipeline gets a clamping variant
+ * (vkb_emu_depth_clamp_created). */
+void vkb_emu_shader_depth_clamp(vkb_emu_device *e, VkDevice device, VkGraphicsPipelineCreateInfo *ci, VkShaderModule *mods,
+                                uint32_t *nmods, uint32_t cap, vkb_dclamp_info *out)
+{
+    memset(out, 0, sizeof(*out));
+    if (!(e->flags & VKB_EMU_DEPTH_CLAMP) || !ci->pRasterizationState) return;
+    VkPipelineRasterizationStateCreateInfo *rs = (VkPipelineRasterizationStateCreateInfo *)ci->pRasterizationState;
+    int dyn = dyn_state(ci, VK_DYNAMIC_STATE_DEPTH_CLAMP_ENABLE_EXT);
+    VkBool32 clamp = rs->depthClampEnable;
+    rs->depthClampEnable = VK_FALSE; /* the driver has no depth clamp */
+    if ((!clamp && !dyn) || !e->shaders) return;
+    /* The driver's own depth clip state with clipping on: clipped and clamped is clipped (the
+     * clamp only moves fragments the clip has removed). Clipping set at record time is taken as
+     * following the clamp, as it does without the extension. */
+    for (const VkBaseInStructure *b = rs->pNext; b; b = b->pNext)
+        if (b->sType == VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_DEPTH_CLIP_STATE_CREATE_INFO_EXT &&
+            ((const VkPipelineRasterizationDepthClipStateCreateInfoEXT *)b)->depthClipEnable && !dyn_state(ci, VK_DYNAMIC_STATE_DEPTH_CLIP_ENABLE_EXT))
+            return;
+    if (dyn_state(ci, VK_DYNAMIC_STATE_DEPTH_CLIP_ENABLE_EXT))
+        VKB_ONCE(VKB_LOG_INFO, "emulation: depthClamp: depth clip set at record time is taken as off where the clamp is on (logged once)");
+    if (rs->rasterizerDiscardEnable && !dyn_state(ci, VK_DYNAMIC_STATE_RASTERIZER_DISCARD_ENABLE)) return;
+    VkPipelineShaderStageCreateInfo *st = NULL;
+    uint32_t si = 0;
+    int rank = -1;
+    for (uint32_t i = 0; ci->pStages && i < ci->stageCount; i++) {
+        VkShaderStageFlagBits s = ci->pStages[i].stage;
+        int r = s == VK_SHADER_STAGE_GEOMETRY_BIT ? 2 : s == VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT ? 1 : s == VK_SHADER_STAGE_VERTEX_BIT ? 0 : -1;
+        if (s & (VK_SHADER_STAGE_MESH_BIT_EXT | VK_SHADER_STAGE_TASK_BIT_EXT)) {
+            VKB_ONCE(VKB_LOG_WARN, "emulation: depthClamp: a mesh shading pipeline is clipped, not clamped (logged once)");
+            return;
+        }
+        if (r > rank) rank = r, st = (VkPipelineShaderStageCreateInfo *)&ci->pStages[i], si = i;
+    }
+    if (!st) return; /* a library without the pre-rasterization stages: nothing to clamp here */
+    if (dyn && (ci->flags & VK_PIPELINE_CREATE_LIBRARY_BIT_KHR)) {
+        VKB_ONCE(VKB_LOG_WARN, "emulation: depthClamp: a pipeline library with depth clamp set at record time is clipped, not clamped "
+                               "(logged once)");
+        return;
+    }
+    const uint32_t *code;
+    size_t size;
+    if (!stage_code(e, st, &code, &size)) {
+        VKB_ONCE(VKB_LOG_WARN, "emulation: depthClamp: a %s shader not at hand: clipped, not clamped (logged once)", stage_name(st->stage));
+        return;
+    }
+    uint32_t model = st->stage == VK_SHADER_STAGE_GEOMETRY_BIT ? SpvExecutionModelGeometry
+                     : st->stage == VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT ? SpvExecutionModelTessellationEvaluation
+                                                                                : SpvExecutionModelVertex;
+    uint32_t *clamped = NULL;
+    size_t csize = 0;
+    unsigned sites = 0;
+    const char *why = NULL;
+    /* OpenGL's depth range (VK_EXT_depth_clip_control, Zink): z_ndc in [-1, 1], clamped to [-w, w] */
+    int neg_one = 0;
+    for (const VkBaseInStructure *b = ci->pViewportState ? ci->pViewportState->pNext : NULL; b; b = b->pNext)
+        if (b->sType == VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_DEPTH_CLIP_CONTROL_CREATE_INFO_EXT)
+            neg_one = ((const VkPipelineViewportDepthClipControlCreateInfoEXT *)b)->negativeOneToOne != VK_FALSE;
+    int r = vkb_spv_depth_clamp(code, size, model, st->pName, neg_one, &clamped, &csize, &sites, &why);
+    if (r < 0) {
+        VKB_ONCE(VKB_LOG_WARN, "emulation: depthClamp: a %s shader could not be rewritten (%s): clipped, not clamped (logged once)",
+                 stage_name(st->stage), why ? why : "?");
+        return;
+    }
+    if (r == 0) return; /* no gl_Position: nothing is rasterized from it */
+    spv_mod m;
+    if (spv_parse(&m, clamped, csize) != 0) {
+        spv_free(&m);
+        free(clamped);
+        return;
+    }
+    free(clamped);
+    if (!dyn) {
+        set_stage_module(device, st, &m, mods, nmods, cap);
+        __atomic_add_fetch(&n_clamped, 1, __ATOMIC_RELAXED);
+        VKB_ONCE(VKB_LOG_INFO, "emulation: depthClamp: depth clamped in the %s shader (%u site(s)), the driver's depthClampEnable off "
+                               "(first pipeline; logged once)", stage_name(st->stage), sites);
+    } else {
+        /* The app's pipeline keeps the stage as it is (an inline one becomes a module first, so the
+         * variant can name its own); the variant gets the clamped one. */
+        if (!st->module) {
+            spv_mod orig;
+            if (spv_parse(&orig, code, size) == 0) set_stage_module(device, st, &orig, mods, nmods, cap);
+            spv_free(&orig);
+        }
+        VkShaderModule mod;
+        if (st->module && *nmods < cap && make_module(device, &m, &mod) == VK_SUCCESS) {
+            mods[(*nmods)++] = mod;
+            out->dynamic = 1;
+            out->stage = si;
+            out->module = mod;
+            __atomic_add_fetch(&n_dynamic, 1, __ATOMIC_RELAXED);
+            VKB_ONCE(VKB_LOG_INFO, "emulation: depthClamp set at record time: the pipeline gets a variant clamping in its %s shader "
+                                   "(first pipeline; logged once)", stage_name(st->stage));
+        }
+    }
     spv_free(&m);
 }
 

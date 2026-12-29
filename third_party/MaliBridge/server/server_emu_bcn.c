@@ -37,16 +37,22 @@
  * need a BC encoder), and copies between transcoded images of different block sizes.
  */
 #define _GNU_SOURCE
+#include "server_astc_learn.h"
 #include "server_bc_auto.h"
 #include "server_bc_small.h"
+#include "server_c2a.h"
+#include "server_nmsenc.h"
 #include "server_cores.h"
 #include "server_emu.h"
+#include "server_bxdst.h"
 #include "vkb_emu_formats.h"
 #include "vkb_lostlog.h"
 #include "bc_spv.h"
 #include "spirv_consttab.h"
+#include "spirv_lsize.h"
 
 #include <errno.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -76,10 +82,14 @@ enum { FAM_BC1, FAM_BC2, FAM_BC3, FAM_BC4, FAM_BC5, FAM_BC6H, FAM_BC7, FAM_BC1_1
  * game's level long loaded. (OWMEM row 4): Overwatch on the G720 tablet (12 GB) sits at 1.4-1.6 GB free, tight but not low,
  * and held 30-32 MB of scratch idle 80 s and more, freed only when memory went low; GPU pages, not swappable, so they
  * pushed the game's own memory to zram. VKBRIDGE_BC_SCRATCH_TRIM: 0 keeps them, 1 frees them only while memory is low
- * (before the tight level), unset/2 while it is tight. With memory not tight nothing changes. */
+ * (before the tight level), 2 while it is tight, unset/3 also with memory fine once idle VKBRIDGE_BC_SCRATCH_IDLE_ANY_S (30 s):
+ * Lies of P on the Ultra (12-07, memory fine) held 35-38 MB of scratch ~3 min after its load, GPU pages that never go to
+ * zram, and a 59 MB peak; an upload after it makes them again (a few ms). */
 #define SCRATCH_IDLE_DEFAULT_S 10
+#define SCRATCH_IDLE_ANY_DEFAULT_S 30
 #define CHUNK_MIN ((VkDeviceSize)1 << 20)
 #define CHUNK_MAX ((VkDeviceSize)16 << 20)
+#define PVR_CAP_MTEX 2.0 /* PVRCONV: bcn_state pvr_cap's default on PowerVR */
 #define CB_MAX ((VkDeviceSize)16 << 20)
 #define IDLE_MAX ((VkDeviceSize)32 << 20)
 #define LIVE_MAX ((VkDeviceSize)96 << 20)
@@ -162,6 +172,7 @@ typedef struct bcn_cb {      /* a command buffer's scratch */
 #define WARM_THREADS 2
 
 typedef struct bcn_state {
+    struct enc_hooks *enc;   /* encoder targets named in descriptors (log only) */
     VkDescriptorSetLayout dsl;
     VkPipelineLayout layout;
     VkPipeline pipes[3][FAM_COUNT]; /* per BC_QUALITY (decoders: [1] only) */
@@ -169,6 +180,22 @@ typedef struct bcn_state {
     int push;                /* VK_KHR_push_descriptor; else per-command-buffer sets */
     int consttab;            /* PV-10: converters' constant tables in Private storage (PowerVR; vkb_spv_consttab) */
     unsigned ct_vars, ct_mods; /* PV-10 totals over the converters built */
+    /* PVRCONV (Pixel 10 Pro XL, No Man's Sky: our BC conversions ~3x Mali's GPU time a texel): on PowerVR only, and only with
+     * VKBRIDGE_PVR_BCWIDE=1 / VKBRIDGE_PVR_BCFAST=1 (a lead: default off; host tests imitate PowerVR) the converters are built with 16x8 workgroups (pvr_wide: the
+     * driver's subgroups are 128 wide, an 8x8 workgroup fills half of one; dispatch() halves the workgroups across), and the
+     * 'less state a thread' variants (BC7 -> ASTC BC_FAST, BC1 -> ETC2 palette BC_FAST, BC4 / BC5 -> EAC palette: the same
+     * blocks, tests/bcn_check.c) are used at both searches without the startup probe, which does not run on PowerVR (pvr_fast).
+     * Neither with one dispatch a run (its probe check hung that GPU). wide_mods: converters built wide. */
+    int pvr_wide, pvr_fast;
+    unsigned wide_mods;
+    /* PVRCONV: BC7 -> ASTC's BC_FAST variant keeps 8x8 workgroups while the rest is 16x8 (pvr_bc7w 0): with both on, the host
+     * suite's one-command-buffer BC7 chain came out with runs of 4 black blocks in ~1 of 10 whole runs (RADV; not with 16x8
+     * alone, nor with the fast variants alone, nor in 360 repeats of that test alone; cause not found). Those pipelines
+     * (narrowp, atomic as fastp) are dispatched 8x8. VKBRIDGE_PVR_BC7FAST_WIDE=1: 16x8 too (tests). */
+    int pvr_bc7w;
+    VkPipeline narrowp[8];
+    uint32_t nnarrowp;
+    uint64_t pvr_cap;        /* PVRCONV: texels a dispatch at most on PowerVR (VKBRIDGE_PVR_BCCAP_MTEX, default PVR_CAP_MTEX; 0: none) */
     VkPhysicalDeviceMemoryProperties mp;
     int packed_ok[2];        /* R5G6B5, A1R5G5B5 can hold BC1 UNORM */
     VkFormat tx[16];         /* per BC format (BC_INDEX): what it is transcoded to, UNDEFINED: decoded */
@@ -306,6 +333,7 @@ typedef struct bc_qpool {
 
 typedef struct bc_stamp {
     uint64_t tex, ktex[ST_KEYS], over; /* texels: all, per converter, of converters past ST_KEYS */
+    double wsrc[2];                    /* texels x the converter's weight, by source: 0 an upload from a buffer, 1 a copy from an image */
     uint32_t key[ST_KEYS], nk, copies;
 } bc_stamp;
 
@@ -318,6 +346,290 @@ static const char *const fam_name[FAM_COUNT] = {
 static inline uint32_t cv_key(int fam, uint32_t q) { return (uint32_t)fam * 3u + (fam < TX_BC1 ? 1u : q > 2 ? 1u : q); }
 static inline void cv_add(uint32_t key, int what, uint64_t n) { __atomic_add_fetch(&g_cv[key][what], n, __ATOMIC_RELAXED); }
 static inline void cg_add(int what, uint64_t n) { __atomic_add_fetch(&g_cg[what], n, __ATOMIC_RELAXED); }
+
+/* Converted texels and their GPU time by where the BC blocks came from (the 'BC conversions by source' line): 0 the app's uploads
+ * from buffers (vkCmdCopyBufferToImage: textures from disk), 1 copies into BC images from other images (vkCmdCopyImage of blocks
+ * a GPU pass wrote: No Man's Sky's own runtime encoders, whose output this emulation then converts a second time). Counted as the
+ * regions are recorded (texels) and as the batches' timestamps are read (GPU time, split in a batch by the converters' weights). */
+enum { SRC_TEX, SRC_NS, SRC_REGIONS, SRC_N };
+static uint64_t g_src[2][SRC_N], g_src_told[2][SRC_N];
+/* Encoder targets (Design C v2 gate 3, log only): uncompressed images blocks are copied from into a BC image (No Man's Sky's
+ * runtime encoders draw BC blocks into R32G32(B32A32)_UINT images and copy them in). Marked at their first copy-in; counted: such
+ * sources, those whose usage lets a shader read them, and their other uses after that (copy to a non-BC image, blit, resolve, copy
+ * to a buffer). Uses before an image's first copy-in are not seen; shader reads are judged by the usage flags, not observed. */
+static uint64_t g_enc_src, g_enc_read, g_enc_other[4];
+/* Descriptors naming them (observed): views of images of 8- or 16-byte texels (what an encoder target is) are remembered at their
+ * creation (view -> image, any view made after or before the first copy-in); a descriptor write of such a view counts by type when
+ * its image is an encoder target, or marks the image (desc_seen) when it is not one yet. Covered: vkUpdateDescriptorSets, update
+ * templates, vkCmdPushDescriptorSet; not: descriptor buffers, push templates. */
+static uint64_t g_enc_desc[3], g_enc_before;
+/* The descriptor census (log only) wraps every descriptor write on every device with BC emulation (a global lock per image
+ * descriptor, two per template update) and remembers every image view: off unless VKBRIDGE_ENC_CENSUS=1 or C2a is wanted
+ * (VKBRIDGE_NMSENC_FUSE=1: its guard turns C2a off when a descriptor names a target holding native blocks). Set at the first
+ * device with BC emulation that asks; never turned off in a process (views kept stay valid). */
+static int g_enc_on;
+static int enc_census_wanted(void)
+{
+    const char *v = vkb_srv_env("VKBRIDGE_ENC_CENSUS");
+    return (v && *v && strcmp(v, "0") != 0) || vkb_nmsenc_fuse_wanted();
+}
+static uint64_t g_desc_img, g_desc_vm; /* the census's own reach: image descriptors seen, those naming a view kept (8/16-byte texels) */
+static const char *const enc_dkind[3] = {"sampled", "storage", "input attachment"};
+static const char *const enc_kind[4] = {"copy to an image", "blit", "resolve", "to buffer"};
+
+static void encsrc_mark(vkb_emu_image *s)
+{
+    if (__atomic_exchange_n(&s->enc_src, 1, __ATOMIC_RELAXED)) return;
+    const VkImageUsageFlags rd = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
+    int can = (s->client_usage & rd) != 0;
+    __atomic_add_fetch(&g_enc_src, 1, __ATOMIC_RELAXED);
+    if (can) __atomic_add_fetch(&g_enc_read, 1, __ATOMIC_RELAXED);
+    if (__atomic_load_n(&s->desc_seen, __ATOMIC_RELAXED)) __atomic_add_fetch(&g_enc_before, 1, __ATOMIC_RELAXED);
+    static pthread_mutex_t lk = PTHREAD_MUTEX_INITIALIZER;
+    static struct { VkFormat f; VkImageUsageFlags u; } seen[16];
+    static int nseen;
+    int fresh = 1;
+    pthread_mutex_lock(&lk);
+    for (int i = 0; i < nseen; i++)
+        if (seen[i].f == s->format && seen[i].u == s->client_usage) fresh = 0;
+    if (fresh && nseen < 16) seen[nseen++] = (typeof(seen[0])){s->format, s->client_usage};
+    else fresh = 0;
+    pthread_mutex_unlock(&lk);
+    if (fresh)
+        VKB_INFO("BC emulation: copy into a BC image from format %d: its source's usage 0x%x (a shader %s read it; logged once per format "
+                 "and usage)", s->format, (unsigned)s->client_usage, can ? "can" : "cannot");
+}
+
+void vkb_emu_bcn_encsrc_use(vkb_emu_device *e, VkImage src, VkImage dst, int kind)
+{
+    if (kind >= 0 && kind <= 3 && !vkb_c2a_is_off() && vkb_c2a_any_marked(src)) { /* C2a: native blocks seen as BC ones elsewhere */
+        vkb_emu_image *dd = kind == 0 && dst ? vkb_emu_find_image(e, dst) : NULL;
+        if (!dd || !vkb_is_bc(dd->client_format)) vkb_c2a_off("an encoder target holding native blocks was used other than copied into a BC image");
+    }
+    if (!__atomic_load_n(&g_enc_src, __ATOMIC_RELAXED) || kind < 0 || kind > 3) return; /* no encoder target yet: nothing to look up */
+    vkb_emu_image *s = vkb_emu_find_image(e, src);
+    if (!s || !__atomic_load_n(&s->enc_src, __ATOMIC_RELAXED)) return;
+    vkb_emu_image *d = dst ? vkb_emu_find_image(e, dst) : NULL;
+    if (kind == 0 && d && vkb_is_bc(d->client_format)) return; /* a copy into a BC image: the encoder's own use */
+    if (__atomic_fetch_add(&g_enc_other[kind], 1, __ATOMIC_RELAXED) == 0)
+        VKB_INFO("BC emulation: an encoder target (format %d, %ux%u, usage 0x%x) used other than copied into a BC image: %s%s%d "
+                 "(the first; logged once per kind)", s->format, s->extent.width, s->extent.height, (unsigned)s->client_usage, enc_kind[kind],
+                 d ? ", destination format " : "", d ? (int)d->client_format : 0);
+}
+
+/* ---- encoder targets named in descriptors (log only) */
+#define VM_BUCKETS 4096
+typedef struct vm_node { VkImageView v; VkImage img; struct vm_node *next; } vm_node;
+static vm_node *g_vm[VM_BUCKETS];
+static uint64_t g_vm_n;
+static pthread_mutex_t g_vm_lock = PTHREAD_MUTEX_INITIALIZER;
+static unsigned vm_h(uint64_t x) { x ^= x >> 33; x *= 0xff51afd7ed558ccdull; x ^= x >> 33; return (unsigned)(x & (VM_BUCKETS - 1)); }
+
+/* A view made (img = its image if it is one of 8/16-byte texels, else VK_NULL_HANDLE: a handle reused by another view is forgotten) */
+static void vm_put(VkImageView v, VkImage img)
+{
+    if (!v) return;
+    unsigned h = vm_h((uint64_t)v);
+    pthread_mutex_lock(&g_vm_lock);
+    vm_node **pp = &g_vm[h];
+    while (*pp && (*pp)->v != v) pp = &(*pp)->next;
+    if (*pp) {
+        if (img) (*pp)->img = img;
+        else {
+            vm_node *d = *pp;
+            *pp = d->next;
+            free(d);
+            g_vm_n--;
+        }
+    } else if (img) {
+        vm_node *n = malloc(sizeof(*n));
+        if (n) {
+            *n = (vm_node){v, img, g_vm[h]};
+            g_vm[h] = n;
+            g_vm_n++;
+        }
+    }
+    pthread_mutex_unlock(&g_vm_lock);
+}
+
+static VkImage vm_get(VkImageView v)
+{
+    VkImage img = VK_NULL_HANDLE;
+    pthread_mutex_lock(&g_vm_lock);
+    for (vm_node *n = g_vm[vm_h((uint64_t)v)]; n; n = n->next)
+        if (n->v == v) {
+            img = n->img;
+            break;
+        }
+    pthread_mutex_unlock(&g_vm_lock);
+    return img;
+}
+
+static int enc_dtype(VkDescriptorType t)
+{
+    switch (t) {
+    case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE: case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER: return 0;
+    case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE: return 1;
+    case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT: return 2;
+    default: return -1;
+    }
+}
+
+static void enc_desc_view(vkb_emu_device *e, int kind, VkImageView v)
+{
+    __atomic_add_fetch(&g_desc_img, 1, __ATOMIC_RELAXED);
+    if (!v) return;
+    VkImage img = vm_get(v);
+    if (!img) return;
+    __atomic_add_fetch(&g_desc_vm, 1, __ATOMIC_RELAXED);
+    vkb_emu_image *r = vkb_emu_find_image(e, img);
+    if (!r) return;
+    if (!__atomic_load_n(&r->enc_src, __ATOMIC_RELAXED)) {
+        __atomic_store_n(&r->desc_seen, 1, __ATOMIC_RELAXED);
+        return;
+    }
+    if (!vkb_c2a_is_off() && vkb_c2a_any_marked(img)) vkb_c2a_off("an encoder target holding native blocks was named in a descriptor");
+    if (__atomic_fetch_add(&g_enc_desc[kind], 1, __ATOMIC_RELAXED) == 0)
+        VKB_INFO("BC emulation: an encoder target (format %d, %ux%u, usage 0x%x) named in a descriptor: %s (the first; logged once per "
+                 "type)", r->format, r->extent.width, r->extent.height, (unsigned)r->client_usage, enc_dkind[kind]);
+}
+
+static void enc_desc_writes(vkb_emu_device *e, uint32_t nw, const VkWriteDescriptorSet *w)
+{
+    for (uint32_t i = 0; i < nw; i++) {
+        int k = enc_dtype(w[i].descriptorType);
+        if (k < 0 || !w[i].pImageInfo) continue;
+        for (uint32_t j = 0; j < w[i].descriptorCount; j++) enc_desc_view(e, k, w[i].pImageInfo[j].imageView);
+    }
+}
+
+/* update templates: their image entries, by template */
+typedef struct tm_node { VkDescriptorUpdateTemplate t; uint32_t n; VkDescriptorUpdateTemplateEntry *ent; struct tm_node *next; } tm_node;
+static tm_node *g_tm[256];
+static pthread_mutex_t g_tm_lock = PTHREAD_MUTEX_INITIALIZER;
+
+typedef struct enc_hooks {
+    PFN_vkUpdateDescriptorSets upd;
+    PFN_vkCreateDescriptorUpdateTemplate create_t;
+    PFN_vkDestroyDescriptorUpdateTemplate destroy_t;
+    PFN_vkUpdateDescriptorSetWithTemplate upd_t;
+    PFN_vkCmdPushDescriptorSet push;
+} enc_hooks;
+
+static enc_hooks *enc_h(vkb_emu_device *e);
+
+static VKAPI_ATTR void VKAPI_CALL enc_UpdateDescriptorSets(VkDevice d, uint32_t nw, const VkWriteDescriptorSet *w, uint32_t nc,
+                                                           const VkCopyDescriptorSet *c)
+{
+    vkb_emu_device *e = vkb_emu_cur();
+    enc_desc_writes(e, nw, w);
+    enc_h(e)->upd(d, nw, w, nc, c);
+}
+
+static VKAPI_ATTR void VKAPI_CALL enc_CmdPushDescriptorSet(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipelineLayout l, uint32_t set,
+                                                           uint32_t nw, const VkWriteDescriptorSet *w)
+{
+    vkb_emu_device *e = vkb_emu_cur();
+    enc_desc_writes(e, nw, w);
+    enc_h(e)->push(cb, bp, l, set, nw, w);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL enc_CreateDescriptorUpdateTemplate(VkDevice d, const VkDescriptorUpdateTemplateCreateInfo *ci,
+                                                                        const VkAllocationCallbacks *a, VkDescriptorUpdateTemplate *t)
+{
+    vkb_emu_device *e = vkb_emu_cur();
+    VkResult r = enc_h(e)->create_t(d, ci, a, t);
+    if (r != VK_SUCCESS || ci->templateType != VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_DESCRIPTOR_SET) return r;
+    uint32_t k = 0;
+    for (uint32_t i = 0; i < ci->descriptorUpdateEntryCount; i++) k += enc_dtype(ci->pDescriptorUpdateEntries[i].descriptorType) >= 0;
+    if (!k) return r;
+    tm_node *n = malloc(sizeof(*n));
+    VkDescriptorUpdateTemplateEntry *ent = malloc(k * sizeof(*ent));
+    if (!n || !ent) {
+        free(n);
+        free(ent);
+        return r;
+    }
+    k = 0;
+    for (uint32_t i = 0; i < ci->descriptorUpdateEntryCount; i++)
+        if (enc_dtype(ci->pDescriptorUpdateEntries[i].descriptorType) >= 0) ent[k++] = ci->pDescriptorUpdateEntries[i];
+    pthread_mutex_lock(&g_tm_lock);
+    *n = (tm_node){*t, k, ent, g_tm[vm_h((uint64_t)*t) & 255]};
+    g_tm[vm_h((uint64_t)*t) & 255] = n;
+    pthread_mutex_unlock(&g_tm_lock);
+    return r;
+}
+
+static VKAPI_ATTR void VKAPI_CALL enc_DestroyDescriptorUpdateTemplate(VkDevice d, VkDescriptorUpdateTemplate t, const VkAllocationCallbacks *a)
+{
+    vkb_emu_device *e = vkb_emu_cur();
+    if (t) {
+        pthread_mutex_lock(&g_tm_lock);
+        for (tm_node **pp = &g_tm[vm_h((uint64_t)t) & 255]; *pp; pp = &(*pp)->next)
+            if ((*pp)->t == t) {
+                tm_node *x = *pp;
+                *pp = x->next;
+                free(x->ent);
+                free(x);
+                break;
+            }
+        pthread_mutex_unlock(&g_tm_lock);
+    }
+    enc_h(e)->destroy_t(d, t, a);
+}
+
+static VKAPI_ATTR void VKAPI_CALL enc_UpdateDescriptorSetWithTemplate(VkDevice d, VkDescriptorSet set, VkDescriptorUpdateTemplate t, const void *data)
+{
+    vkb_emu_device *e = vkb_emu_cur();
+    if (data) {
+        VkImageView views[64];
+        int kinds[64], nv = 0;
+        pthread_mutex_lock(&g_tm_lock);
+        for (tm_node *n = g_tm[vm_h((uint64_t)t) & 255]; n; n = n->next)
+            if (n->t == t) {
+                for (uint32_t i = 0; i < n->n; i++)
+                    for (uint32_t j = 0; j < n->ent[i].descriptorCount && nv < 64; j++) {
+                        const VkDescriptorImageInfo *ii =
+                            (const VkDescriptorImageInfo *)((const uint8_t *)data + n->ent[i].offset + (size_t)j * n->ent[i].stride);
+                        kinds[nv] = enc_dtype(n->ent[i].descriptorType);
+                        views[nv++] = ii->imageView;
+                    }
+                break;
+            }
+        pthread_mutex_unlock(&g_tm_lock);
+        for (int i = 0; i < nv; i++) enc_desc_view(e, kinds[i], views[i]);
+    }
+    enc_h(e)->upd_t(d, set, t, data);
+}
+
+static enc_hooks *enc_h(vkb_emu_device *e) { return ((bcn_state *)e->bcn)->enc; }
+
+static void enc_install(vkb_srv_table *dev, bcn_state *s)
+{
+    vkb_dispatch *dt = &dev->dt;
+    enc_hooks *h = calloc(1, sizeof(*h));
+    if (!h || !dt->vkUpdateDescriptorSets) {
+        free(h);
+        return;
+    }
+    s->enc = h;
+    h->upd = dt->vkUpdateDescriptorSets;
+    dt->vkUpdateDescriptorSets = enc_UpdateDescriptorSets;
+    if (dt->vkCmdPushDescriptorSet) {
+        h->push = dt->vkCmdPushDescriptorSet;
+        dt->vkCmdPushDescriptorSet = enc_CmdPushDescriptorSet;
+    }
+    if (dt->vkCreateDescriptorUpdateTemplate && dt->vkDestroyDescriptorUpdateTemplate && dt->vkUpdateDescriptorSetWithTemplate) {
+        h->create_t = dt->vkCreateDescriptorUpdateTemplate;
+        h->destroy_t = dt->vkDestroyDescriptorUpdateTemplate;
+        h->upd_t = dt->vkUpdateDescriptorSetWithTemplate;
+        dt->vkCreateDescriptorUpdateTemplate = enc_CreateDescriptorUpdateTemplate;
+        dt->vkDestroyDescriptorUpdateTemplate = enc_DestroyDescriptorUpdateTemplate;
+        dt->vkUpdateDescriptorSetWithTemplate = enc_UpdateDescriptorSetWithTemplate;
+    }
+}
+
+static __thread int bc_from_image; /* the decode in hand is copy_blocks_in's (an image's blocks through staging) */
 
 static int family(VkFormat f)
 {
@@ -425,15 +737,248 @@ static uint32_t transcode_quality(void)
  * alpha lost too much in 8x8 blocks: 20 dB), BC4 / BC5 EAC, BC6H ASTC 4x4 HDR. ASTC 6x6 and 8x8
  * are in every GPU's ASTC LDR (textureCompressionASTC_LDR names all block sizes); the format's
  * features are checked like the others'. */
-static uint32_t astc_block(void)
+/* Which block, in this order:
+ *   1. the app's per-game row: VKBRIDGE_BC_ASTC_GAMES=<app id>:4|6|8 (or 4x4|6x6|8x8),... (this process's game);
+ *   2. VKBRIDGE_BC_ASTC_BLOCK=4x4|6x6|8x8 (the app's global row, a preset, <cache dir>/env; 'auto' or unset: on);
+ *   3. the built-in rows (astc_rows): Elden Ring (1245620) 6x6 on a phone under 14 GB (the game that dies on 12 GB phones; the 16 GB
+ *      tablet keeps 4x4); Dyson Sphere Program (1366540) 6x6 under 12.5 GB (12 GB tablet, 12-11: 4x4 ended by the low-memory killer at
+ *      load, 6x6 plays); Supermarket Together (2709570) 6x6 under 12.5 GB (an 11 GB phone held 3.3-4.3 GB of BC images, ended by the
+ *      low-memory killer 4 times for 4 players);
+ *   3b. LEARNED (lead 5808; 80 low-memory-killer sessions of 46 players on 8.5-12.8 GB phones since 11-15): a game whose BC textures
+ *      reached ASTC_LEARN_BC_MB (as a 4x4 start holds them) on this phone, recorded in <cache dir>/astc/learned/<app id>, gets 6x6 on a
+ *      phone under 12.5 GB where Auto gives 4x4 (never 8x8 by learning); said once per process. A missing or unreadable file: Auto;
+ *   4. Auto by RAM (vkb_astc_auto_block): 4x4 at 10 GB and more (12 GB phones report ~11 GB: the 12 and 16 GB tablets keep their
+ *      picture), 6x6 from 9 GB, 8x8 under 9 GB (8 GB phones report 7.2-7.7 GB; 8x8 is fine on weak phones if the game runs;
+ *      was 6x6 from 6.5 GB before). A built-in row's 6x6 never gives such a phone a bigger block than Auto (8x8 stays).
+ * why: what chose it (the transcoding line names it). */
+#define ASTC_LEARN_STEP_MB 256u /* a running process records its BC textures each time they grow by this much (the killer ends it) */
+/* The built-in rows: this game 6x6 on a phone under under_mb (why: '<what>: saves memory') */
+static const struct { const char *id, *what; uint32_t under_mb; } astc_rows[] = {
+    {"1245620", "Elden Ring on a phone under 14 GB", 14336u},
+    {"1366540", "Dyson Sphere Program under 12.5 GB", ASTC_UNDER_12_5_MB},
+    {"2709570", "Supermarket Together under 12.5 GB", ASTC_UNDER_12_5_MB},
+};
+static uint32_t astc_parse(const char *v) { return !strcmp(v, "6x6") ? 6 : !strcmp(v, "8x8") ? 8 : !strcmp(v, "4x4") ? 4 : 0; }
+
+/* <cache dir>/astc/learned/<app id>, KEY=VALUE lines: bc_mb= the game's peak BC textures (MB, rounded up; the BC data as the game made
+ * it, or the images' memory when that start ran 4x4: what a 4x4 start holds), block= the block of the start that recorded it,
+ * ram_mb= that phone's RAM, mem_low=1 once a start saw MemAvailable under 1 GB (never cleared). Only raised (the largest start counts).
+ * make: creates the directories. */
+static int astc_learned_path(const char *id, char *out, size_t cap, int make)
 {
+    const char *dir = vkb_pcache_dir();
+    if (!dir || !*id) return 0;
+    if (make) {
+        snprintf(out, cap, "%s/astc", dir);
+        if (mkdir(out, 0700) && errno != EEXIST) return 0;
+        snprintf(out, cap, "%s/astc/learned", dir);
+        if (mkdir(out, 0700) && errno != EEXIST) return 0;
+    }
+    return (size_t)snprintf(out, cap, "%s/astc/learned/%s", dir, id) < cap;
+}
+
+/* The file's bc_mb (0: no file, or none readable) and mem_low (low: may be NULL) */
+static uint32_t astc_learned_load(const char *id, int *low)
+{
+    char path[800], line[128];
+    if (low) *low = 0;
+    if (!astc_learned_path(id, path, sizeof(path), 0)) return 0;
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    uint32_t mb = 0;
+    while (fgets(line, sizeof(line), f)) {
+        if (low && !strncmp(line, "mem_low=1", 9)) *low = 1;
+        if (strncmp(line, "bc_mb=", 6)) continue;
+        char *end = NULL;
+        unsigned long v = strtoul(line + 6, &end, 10);
+        if (end != line + 6 && (*end == '\n' || *end == '\r' || !*end) && v < (1ul << 24)) mb = (uint32_t)v;
+    }
+    fclose(f);
+    return mb;
+}
+
+static pthread_mutex_t astc_learn_lock = PTHREAD_MUTEX_INITIALIZER;
+typedef struct { char id[24]; uint32_t mb, n; int low; } astc_learn_job;
+
+/* Writes the record if it raises the file's (tmp + rename) */
+static void astc_learn_write(const astc_learn_job *j)
+{
+    char path[800], tmp[820];
+    pthread_mutex_lock(&astc_learn_lock);
+    int flow = 0;
+    uint32_t fmb = astc_learned_load(j->id, &flow);
+    if ((j->mb > fmb || (j->low && !flow)) && astc_learned_path(j->id, path, sizeof(path), 1)) {
+        uint32_t mb = j->mb > fmb ? j->mb : fmb;
+        snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+        FILE *f = fopen(tmp, "w");
+        int ok = 0;
+        if (f) {
+            int w = fprintf(f, "bc_mb=%u\nblock=%ux%u\nram_mb=%llu\n%s", mb, j->n, j->n, (unsigned long long)vkb_memtotal_mb(),
+                            (j->low || flow) ? "mem_low=1\n" : "") > 0;
+            ok = !fclose(f) && w && !rename(tmp, path);
+            if (!ok) unlink(tmp);
+        }
+        if (!ok) VKB_WARN("BC emulation: steam%s: the BC textures' record (%u MB) could not be written to %s", j->id, j->mb, path);
+    }
+    pthread_mutex_unlock(&astc_learn_lock);
+}
+
+static void *astc_learn_main(void *arg)
+{
+    astc_learn_write(arg);
+    free(arg);
+    return NULL;
+}
+
+void vkb_emu_bcn_learn_note(vkb_srv_proc *p, int final)
+{
+    uint32_t n = p ? __atomic_load_n(&p->astc_n, __ATOMIC_ACQUIRE) : 0;
+    if (!n || !p->astc_id[0]) return;
+    int64_t held, src;
+    if (!vkb_memstat_owner_bc_peak(p->pid, &held, &src)) return;
+    int64_t b = src > (n == 4 ? held : 0) ? src : (n == 4 ? held : 0);
+    uint32_t mb = (uint32_t)((b + (1 << 20) - 1) >> 20);
+    uint32_t rec = __atomic_load_n(&p->astc_rec_mb, __ATOMIC_ACQUIRE);
+    for (;;) {
+        if (final ? mb <= rec : mb < rec + ASTC_LEARN_STEP_MB) return;
+        if (__atomic_compare_exchange_n(&p->astc_rec_mb, &rec, mb, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) break;
+    }
+    astc_learn_job *j = calloc(1, sizeof(*j));
+    if (!j) return;
+    snprintf(j->id, sizeof(j->id), "%s", p->astc_id);
+    j->mb = mb, j->n = n, j->low = __atomic_load_n(&p->astc_low, __ATOMIC_ACQUIRE);
+    if (!final) { /* a request thread: the file off it */
+        pthread_t th;
+        pthread_attr_t a;
+        pthread_attr_init(&a);
+        pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+        int ok = !pthread_create(&th, &a, astc_learn_main, j);
+        pthread_attr_destroy(&a);
+        if (ok) return;
+    }
+    astc_learn_write(j);
+    free(j);
+}
+
+/* Each second (server_hitch.c): MemAvailable under ASTC_LEARN_LOW_AVAIL_MB while a recording game runs -> mem_low=1 in its learned
+ * file, once per process (a file that has it already: nothing). The next start of the game reads it (vkb_astc_learn_6x6 rule 2). */
+void vkb_emu_bcn_learn_low(vkb_srv_proc *p)
+{
+    if (!p || !__atomic_load_n(&p->astc_n, __ATOMIC_ACQUIRE) || !p->astc_id[0] || __atomic_load_n(&p->astc_low, __ATOMIC_ACQUIRE)) return;
+    uint64_t kb = vkb_memavail_kb();
+    if (!kb || kb >= (uint64_t)ASTC_LEARN_LOW_AVAIL_MB * 1024) return;
+    if (__atomic_exchange_n(&p->astc_low, 1, __ATOMIC_ACQ_REL)) return;
+    astc_learn_job *j = calloc(1, sizeof(*j));
+    if (!j) return;
+    snprintf(j->id, sizeof(j->id), "%s", p->astc_id);
+    j->mb = __atomic_load_n(&p->astc_rec_mb, __ATOMIC_ACQUIRE), j->n = __atomic_load_n(&p->astc_n, __ATOMIC_ACQUIRE), j->low = 1;
+    VKB_INFO("BC emulation: steam%s: MemAvailable %llu MB (under %u MB) with %u MB of BC textures recorded: learned file gets mem_low=1 "
+             "(the next start gets ASTC 6x6 on a phone under 14 GB once the record reaches %u MB)", j->id, (unsigned long long)(kb / 1024),
+             ASTC_LEARN_LOW_AVAIL_MB, j->mb, ASTC_LEARN_LOW_BC_MB);
+    pthread_t th;
+    pthread_attr_t a;
+    pthread_attr_init(&a);
+    pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+    int ok = !pthread_create(&th, &a, astc_learn_main, j);
+    pthread_attr_destroy(&a);
+    if (!ok) {
+        astc_learn_write(j);
+        free(j);
+    }
+}
+
+static uint32_t astc_choose(const char *id, int have_id, uint32_t learned, int low, vkb_srv_proc *pr, char *why, size_t cap)
+{
+    why[0] = 0;
+    const char *g = vkb_srv_env("VKBRIDGE_BC_ASTC_GAMES");
+    if (g && *g && have_id) {
+        /* '<app id>:<block>' entries, comma-separated; the block as 4|6|8 (the app's rows) or 4x4|6x6|8x8 ( 12-11: '<id>:6x6'
+         * fell back to Auto with no word). This game's entry that cannot be read is said, and the next rule decides. */
+        size_t n = strlen(id);
+        for (const char *c = g; *c;) {
+            const char *comma = strchr(c, ',');
+            size_t len = comma ? (size_t)(comma - c) : strlen(c);
+            if (len > n && !strncmp(c, id, n) && c[n] == ':') {
+                char v[16];
+                size_t vl = len - n - 1;
+                uint32_t b = 0;
+                if (vl < sizeof(v)) {
+                    memcpy(v, c + n + 1, vl);
+                    v[vl] = 0;
+                    b = !strcmp(v, "4") ? 4 : !strcmp(v, "6") ? 6 : !strcmp(v, "8") ? 8 : astc_parse(v);
+                }
+                if (b) {
+                    snprintf(why, cap, "this game's row");
+                    return b;
+                }
+                VKB_WARN("BC emulation: VKBRIDGE_BC_ASTC_GAMES: '%.*s' not understood (4, 6, 8, 4x4, 6x6, 8x8): this game's row ignored, "
+                         "the next rule decides", (int)(len < 64 ? len : 64), c);
+            }
+            if (!comma) break;
+            c = comma + 1;
+        }
+    }
     const char *v = vkb_srv_env("VKBRIDGE_BC_ASTC_BLOCK"); /* <cache dir>/env and presets too */
-    if (!v || !*v) return 4;
-    uint32_t n = !strcmp(v, "6x6") ? 6 : !strcmp(v, "8x8") ? 8 : !strcmp(v, "4x4") ? 4 : 0;
-    if (!n) {
-        VKB_WARN("BC emulation: VKBRIDGE_BC_ASTC_BLOCK=%s unknown (4x4, 6x6, 8x8): 4x4", v);
+    if (v && *v && strcmp(v, "auto")) {
+        uint32_t n = astc_parse(v);
+        if (n) {
+            snprintf(why, cap, "VKBRIDGE_BC_ASTC_BLOCK");
+            return n;
+        }
+        VKB_WARN("BC emulation: VKBRIDGE_BC_ASTC_BLOCK=%s unknown (4x4, 6x6, 8x8, auto): auto", v);
+    }
+    uint64_t ram = vkb_memtotal_mb();
+    for (size_t i = 0; have_id && ram && i < sizeof(astc_rows) / sizeof(astc_rows[0]); i++)
+        if (!strcmp(id, astc_rows[i].id) && ram < astc_rows[i].under_mb) {
+            uint32_t a = vkb_astc_auto_block(ram);
+            snprintf(why, cap, "%s: saves memory%s", astc_rows[i].what, a > 6 ? " (8x8: auto by RAM)" : "");
+            return a > 6 ? a : 6;
+        }
+    /* learned: where Auto gives 4x4 (never 8x8 by learning) */
+    int rule = have_id ? vkb_astc_learn_6x6(ram, learned, low) : 0;
+    if (rule) {
+        if (rule == 1)
+            snprintf(why, cap, "learned: last start used %u MB of BC textures on a phone under 12.5 GB", learned);
+        else
+            snprintf(why, cap, "learned: a start used %u MB of BC textures and saw MemAvailable under %u MB, phone under 14 GB", learned,
+                     ASTC_LEARN_LOW_AVAIL_MB);
+        if (pr && !__atomic_exchange_n(&pr->astc_said, 1, __ATOMIC_ACQ_REL))
+            VKB_INFO("BC emulation: ASTC 6x6 learned for steam%s: a start of it held %u MB of BC textures%s (<cache dir>/astc/learned/%s; "
+                     "%u MB or more learns under 12.5 GB, %u MB + MemAvailable under %u MB under 14 GB), RAM %llu MB; its 'Texture compression' "
+                     "row (VKBRIDGE_BC_ASTC_GAMES=%s:4) keeps 4x4",
+                     id, learned, low ? " and saw low memory" : "", id, ASTC_LEARN_BC_MB, ASTC_LEARN_LOW_BC_MB, ASTC_LEARN_LOW_AVAIL_MB,
+                     (unsigned long long)ram, id);
+        return 6;
+    }
+    if (!ram) {
+        snprintf(why, cap, "auto: RAM unknown");
         return 4;
     }
+    snprintf(why, cap, "auto: RAM %llu MB", (unsigned long long)ram);
+    return vkb_astc_auto_block(ram);
+}
+
+static uint32_t astc_block(vkb_srv_table *t, char *why, size_t cap)
+{
+    char id[24] = "";
+    int have_id = t && t->proc && vkb_preset_appid(t->proc, id, sizeof(id));
+    vkb_srv_proc *pr = t ? t->proc : NULL;
+    uint32_t learned = 0;
+    int low = 0;
+    if (have_id && pr) { /* the record: read once per process (later devices keep what it wrote) */
+        if (!__atomic_load_n(&pr->astc_n, __ATOMIC_ACQUIRE)) {
+            learned = astc_learned_load(id, &low);
+            if (low) __atomic_store_n(&pr->astc_low, 1, __ATOMIC_RELEASE);
+            snprintf(pr->astc_id, sizeof(pr->astc_id), "%s", id);
+            uint32_t z = 0;
+            __atomic_compare_exchange_n(&pr->astc_rec_mb, &z, learned, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+        } else {
+            learned = __atomic_load_n(&pr->astc_rec_mb, __ATOMIC_ACQUIRE);
+            low = __atomic_load_n(&pr->astc_low, __ATOMIC_ACQUIRE);
+        }
+    }
+    uint32_t n = astc_choose(id, have_id, learned, low, pr, why, cap);
+    if (pr && pr->astc_id[0]) __atomic_store_n(&pr->astc_n, n, __ATOMIC_RELEASE); /* recording starts */
     return n;
 }
 
@@ -493,6 +1038,20 @@ static uint32_t level_quality(const bcn_state *s, const vkb_emu_image *img, uint
     if (img->bc_fast) return 0; /* the auto budget, short of texels: fast everywhere (budget_take) */
     uint32_t w = img->extent.width >> mip, h = img->extent.height >> mip;
     return (uint64_t)(w ? w : 1) * (h ? h : 1) >= AUTO_FAST_TEXELS ? 0 : 1;
+}
+
+/* C2a (server_c2a.c): level_quality's rule for a level of 4w x 4h texels, before the image exists (an NMS encoder pass's area) */
+int vkb_emu_bcn_area_quality(uint32_t w, uint32_t h)
+{
+    vkb_emu_device *e = vkb_emu_cur();
+    const bcn_state *s = e ? e->bcn : NULL;
+    if (!s) return -1;
+    /* only where BC7 is held as ASTC 4x4 (s->tx; not with the small-image decode on): elsewhere the twin's blocks fit no backing */
+    if (s->tx[BC_INDEX(VK_FORMAT_BC7_UNORM_BLOCK)] != VK_FORMAT_ASTC_4x4_UNORM_BLOCK || s->astc_n != 4 || __atomic_load_n(&s->small_on, __ATOMIC_RELAXED) == 2)
+        return -1;
+    if (s->quality > 1 && s->quality != QUALITY_AUTO) return -1; /* 'high': not a quality the twins have */
+    if (s->quality != QUALITY_AUTO) return (int)s->quality;
+    return (uint64_t)(w ? 4 * w : 1) * (h ? 4 * h : 1) >= AUTO_FAST_TEXELS ? 0 : 1;
 }
 
 int vkb_emu_bcn_astc_hdr(const vkb_dispatch *idt, VkPhysicalDevice pd, uint32_t api)
@@ -1091,6 +1650,7 @@ static void copies_line(int end)
         changed |= v[i] != __atomic_load_n(&g_cp_told[i], __ATOMIC_RELAXED);
         if (i >= CP_SKIP_MIXED) skip += v[i];
     }
+    vkb_c2a_line(end);
     if (!changed && !(end && (v[CP_BLIT] || v[CP_ENC] || skip))) return;
     for (int i = 0; i < CP_COUNT; i++) __atomic_store_n(&g_cp_told[i], v[i], __ATOMIC_RELAXED);
     VKB_INFO("BC copies%s: %llu from a transcoded into a decoded image (blit), %llu from a decoded into a transcoded image (re-encoded); "
@@ -1667,6 +2227,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL emu_CreateImageView(VkDevice device, const
     uint64_t t_d0 = vkb_hitch_now();
     VkResult res = vkb_emu_real()->vkCreateImageView(device, v, pAllocator, pView);
     view_split(t_d0 - t_in, vkb_hitch_now() - t_d0);
+    if (res == VK_SUCCESS && (e->flags & VKB_EMU_BCN) && __atomic_load_n(&g_enc_on, __ATOMIC_RELAXED)) { /* encoder-target census: views of 8/16-byte-texel images (log only) */
+        vkb_emu_image *ti = r ? r : vkb_emu_find_image(e, ci->image);
+        uint32_t tb = ti && !vkb_is_bc(ti->client_format) ? block_texel_bytes(ti->format) : 0;
+        vm_put(*pView, tb == 8 || tb == 16 ? ci->image : VK_NULL_HANDLE);
+    }
     return res;
 }
 
@@ -1842,14 +2407,19 @@ static void tab_destroy(vkb_emu_device *e, tchunk *t);
 void vkb_emu_bcn_scratch_trim(int low, int tight)
 {
     static int mode = -1;
-    static uint64_t idle_ns;
+    static uint64_t idle_tight_ns, idle_any_ns;
     if (mode < 0) {
         const char *v = vkb_srv_env_global("VKBRIDGE_BC_SCRATCH_TRIM");
         const char *i = vkb_srv_env_global("VKBRIDGE_BC_SCRATCH_IDLE_S");
-        idle_ns = (uint64_t)(i && *i ? atol(i) : SCRATCH_IDLE_DEFAULT_S) * 1000000000ull;
-        mode = !v || !*v ? 2 : *v == '0' ? 0 : *v == '1' ? 1 : 2; /* 0 off, 1 at low only (before the tight level), 2 at tight */
+        const char *a = vkb_srv_env_global("VKBRIDGE_BC_SCRATCH_IDLE_ANY_S");
+        idle_tight_ns = (uint64_t)(i && *i ? atol(i) : SCRATCH_IDLE_DEFAULT_S) * 1000000000ull;
+        idle_any_ns = (uint64_t)(a && *a ? atol(a) : SCRATCH_IDLE_ANY_DEFAULT_S) * 1000000000ull;
+        /* 0 off, 1 at low only (before the tight level), 2 at tight, 3 (default) also with memory fine after the longer idle */
+        mode = !v || !*v ? 3 : *v == '0' ? 0 : *v == '1' ? 1 : *v == '2' ? 2 : 3;
     }
-    if (!mode || !(low || (mode == 2 && tight))) return;
+    int pressed = low || (mode >= 2 && tight);
+    if (!mode || !(pressed || mode == 3)) return;
+    uint64_t idle_ns = pressed ? idle_tight_ns : idle_any_ns;
     static unsigned said;
     uint64_t now = vkb_hitch_now();
     pthread_mutex_lock(&g_all_lock);
@@ -1883,8 +2453,8 @@ void vkb_emu_bcn_scratch_trim(int low, int tight)
         free(ck);
         if (said < 8)
             VKB_INFO("BC emulation: memory %s and decode scratch idle %llu s: freed %u chunk(s) (%llu KiB) and %u region table(s) (%llu KiB); "
-                     "scratch alive now %llu KiB, made again when needed (VKBRIDGE_BC_SCRATCH_TRIM=0 keeps it, =1 only at low)%s",
-                     low ? "low" : "tight", (unsigned long long)((now - last) / 1000000000ull), nck,
+                     "scratch alive now %llu KiB, made again when needed (VKBRIDGE_BC_SCRATCH_TRIM=0 keeps it, =1 only at low, =2 only while tight)%s",
+                     low ? "low" : pressed ? "tight" : "ok", (unsigned long long)((now - last) / 1000000000ull), nck,
                      (unsigned long long)(bytes >> 10), ntb, (unsigned long long)((VkDeviceSize)ntb * TAB_BYTES >> 10),
                      (unsigned long long)(__atomic_load_n(&g_live, __ATOMIC_RELAXED) >> 10), ++said == 8 ? " (said 8 times, not again)" : "");
     }
@@ -1930,6 +2500,14 @@ static const size_t fam_tpsize[FAM_COUNT] = {[TX_BC1] = sizeof(spv_bc1_etc2_tp),
  * same blocks (test_fast7); it has no palette variant, so pal 2 is its only other one. */
 static const uint32_t *const fam_fcode[FAM_COUNT] = {[TX_BC1] = spv_bc1_etc2_pf, [TX_BC7] = spv_bc7_astc_f};
 static const size_t fam_fsize[FAM_COUNT] = {[TX_BC1] = sizeof(spv_bc1_etc2_pf), [TX_BC7] = sizeof(spv_bc7_astc_f)};
+/* C2a (server_nmsenc.c): BC7 -> ASTC's BC_FAST path as a SPIR-V library exporting mb_tx (bc_decode.comp MB_TX_LIB), linked into
+ * NMS's BC7 encoder on the device */
+const uint32_t *vkb_bcn_mbtx_lib(const char *family, size_t *bytes)
+{
+    if (strcmp(family, "BC7") != 0) return NULL;
+    *bytes = sizeof(spv_bc7_mbtx_lib);
+    return spv_bc7_mbtx_lib;
+}
 static const uint32_t *const fam_tfcode[FAM_COUNT] = {[TX_BC1] = spv_bc1_etc2_tpf, [TX_BC7] = spv_bc7_astc_tf};
 static const size_t fam_tfsize[FAM_COUNT] = {[TX_BC1] = sizeof(spv_bc1_etc2_tpf), [TX_BC7] = sizeof(spv_bc7_astc_tf)};
 
@@ -2112,12 +2690,30 @@ static VkPipeline build_code(vkb_emu_device *e, int fam, uint32_t q, int bg, int
     /* PV-10: on PowerVR the constant tables (BC6H's bit layout, BC7's ASTC partitions, ...) go to Private storage, where
      * the driver reads them right under robust buffer access (spirv_consttab.h) */
     bcn_state *bs = e->bcn;
+    /* PVRCONV: 16x8 workgroups (pvr_wide; the table variants keep 8x8: region_find counts in 8x8 workgroups) */
+    uint32_t *wide = NULL;
+    size_t wide_size = 0;
+    int narrow = bs->pvr_wide && fam == TX_BC7 && pal == 2 && !bs->pvr_bc7w;
+    if (bs->pvr_wide && !tab && code && !narrow) {
+        const char *why = NULL;
+        int r = vkb_spv_local_size(baked ? baked : code, size, 16, 8, 1, &wide, &wide_size, &why);
+        if (r < 0) {
+            /* dispatch() halves every non-table dispatch while pvr_wide is on: a converter that cannot be wide is not built */
+            VKB_WARN("BC emulation: PVRCONV: converter %d could not be made 16x8 (%s); not built", fam, why ? why : "?");
+            free(baked);
+            return VK_NULL_HANDLE;
+        }
+        if (__atomic_add_fetch(&bs->wide_mods, 1, __ATOMIC_RELAXED) <= 64)
+            VKB_INFO("BC emulation: PVRCONV: converter %d built with 16x8 workgroups%s", fam, r == 0 ? " (already)" : "");
+    }
+    const uint32_t *cur = wide ? wide : baked ? baked : code;
+    size_t cur_size = wide ? wide_size : size;
     uint32_t *ct = NULL;
     size_t ct_size = 0;
     if (bs->consttab && code) {
         vkb_consttab_stats st;
         const char *why = NULL;
-        int r = vkb_spv_consttab(baked ? baked : code, size, &ct, &ct_size, &st, &why);
+        int r = vkb_spv_consttab(cur, cur_size, &ct, &ct_size, &st, &why);
         if (r < 0) VKB_WARN("BC emulation: PV-10 could not move converter %d's constant tables (%s); built as it is", fam, why ? why : "?");
         else if (r > 0) {
             __atomic_add_fetch(&bs->ct_vars, st.vars, __ATOMIC_RELAXED);
@@ -2128,10 +2724,11 @@ static VkPipeline build_code(vkb_emu_device *e, int fam, uint32_t q, int bg, int
                 VKB_DBG("BC emulation: PV-10: converter %d: %u constant table(s), %u elements, to Private (%u left)", fam, st.vars, st.words, st.skipped);
         }
     }
-    VkShaderModuleCreateInfo mci = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, ct ? ct_size : size, ct ? ct : baked ? baked : code};
+    VkShaderModuleCreateInfo mci = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, ct ? ct_size : cur_size, ct ? ct : cur};
     VkShaderModule m;
     VkResult mr = code ? r->vkCreateShaderModule(d, &mci, NULL, &m) : VK_ERROR_INITIALIZATION_FAILED;
     free(baked);
+    free(wide);
     free(ct);
     if (mr != VK_SUCCESS) return VK_NULL_HANDLE;
     VkComputePipelineCreateInfo pci = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
@@ -2167,6 +2764,18 @@ static VkPipeline build_code(vkb_emu_device *e, int fam, uint32_t q, int bg, int
         else
             VKB_ERR("BC emulation: decoder pipeline %d (quality %u) failed to build", fam, q);
         p = VK_NULL_HANDLE;
+    }
+    if (p && narrow) { /* PVRCONV: dispatched 8x8 (pvr_bc7w) */
+        uint32_t at = __atomic_fetch_add(&bs->nnarrowp, 1, __ATOMIC_ACQ_REL);
+        if (at < sizeof(bs->narrowp) / sizeof(bs->narrowp[0])) {
+            __atomic_store_n(&bs->narrowp[at], p, __ATOMIC_RELEASE);
+            VKB_INFO("BC emulation: PVRCONV: converter %d's BC_FAST variant (quality %u) kept at 8x8 workgroups", fam, q);
+        } else {
+            /* no slot left: it would be dispatched as 16x8 over an 8x8 module (half the blocks): not used */
+            VKB_WARN("BC emulation: PVRCONV: converter %d's BC_FAST variant: no slot for an 8x8 pipeline; not used", fam);
+            r->vkDestroyPipeline(d, p, NULL);
+            p = VK_NULL_HANDLE;
+        }
     }
     /* built on the first upload that needs it (or beside it, bg): a load-time cost worth seeing */
     if (p) VKB_INFO("BC emulation: %s pipeline %d%s%s%s built in %.1f ms%s", fam >= TX_BC1 ? "transcoder" : "decoder", fam,
@@ -2704,6 +3313,7 @@ typedef struct upload {
     uint32_t key;            /* the converter and search of the region in hand (cv_key), for the counters */
     VkPipeline pipe;         /* ... its pipeline, and whether that takes region tables (run_*) */
     int tab;
+    int narrow;              /* PVRCONV: pipe is 8x8 while pvr_wide (bcn_state narrowp) */
     uint64_t pieces, scratch; /* counted once at the end (cv_*) */
     VkDeviceSize left;       /* scratch the rest of the upload needs (sizes new chunks) */
     struct bc_batch *pl;     /* decoded, waiting to be copied into their images */
@@ -2904,6 +3514,40 @@ static void cv_lines(int end, uint64_t now)
     if (shown)
         VKB_INFO("BC conversions by converter, %s (Mtex by region size <=64x64/<=256x256/<=1024x1024/larger; GPU: the batches' time "
                  "split by the estimate's weights; alone: batches of that converter only): %s", when, line);
+    uint64_t sv[2][SRC_N];
+    int sch = 0;
+    for (int k = 0; k < 2; k++)
+        for (int i = 0; i < SRC_N; i++) {
+            uint64_t v = __atomic_load_n(&g_src[k][i], __ATOMIC_RELAXED);
+            sv[k][i] = end ? v : v - g_src_told[k][i];
+            sch |= v != g_src_told[k][i];
+            if (!end) g_src_told[k][i] = v;
+        }
+    if (sch || (end && (sv[0][SRC_REGIONS] || sv[1][SRC_REGIONS]))) {
+        char desc[400];
+        if (__atomic_load_n(&g_enc_on, __ATOMIC_RELAXED))
+            snprintf(desc, sizeof(desc), "descriptors naming them: sampled %llu, storage %llu, input %llu (%llu sources named before their first "
+                     "copy-in); census reach: %llu image descriptors seen, %llu naming a view of an 8/16-byte-texel image (%llu such views kept)",
+                     (unsigned long long)__atomic_load_n(&g_enc_desc[0], __ATOMIC_RELAXED),
+                     (unsigned long long)__atomic_load_n(&g_enc_desc[1], __ATOMIC_RELAXED),
+                     (unsigned long long)__atomic_load_n(&g_enc_desc[2], __ATOMIC_RELAXED),
+                     (unsigned long long)__atomic_load_n(&g_enc_before, __ATOMIC_RELAXED),
+                     (unsigned long long)__atomic_load_n(&g_desc_img, __ATOMIC_RELAXED),
+                     (unsigned long long)__atomic_load_n(&g_desc_vm, __ATOMIC_RELAXED),
+                     (unsigned long long)__atomic_load_n(&g_vm_n, __ATOMIC_RELAXED));
+        else
+            snprintf(desc, sizeof(desc), "descriptors naming them: not counted (VKBRIDGE_ENC_CENSUS=1 or VKBRIDGE_NMSENC_FUSE=1 counts them)");
+        VKB_INFO("BC conversions by source, %s: from buffers (uploads) %.2f Mtex in %llu regions, GPU %.1f ms; from images (blocks a GPU pass "
+                 "wrote, copied in) %.2f Mtex in %llu regions, GPU %.1f ms, encoder targets so far: %llu sources (%llu shader-readable), "
+                 "other uses: copy %llu, blit %llu, resolve %llu, to buffer %llu, %s", when, sv[0][SRC_TEX] / 1e6,
+                 (unsigned long long)sv[0][SRC_REGIONS], sv[0][SRC_NS] / 1e6, sv[1][SRC_TEX] / 1e6, (unsigned long long)sv[1][SRC_REGIONS],
+                 sv[1][SRC_NS] / 1e6, (unsigned long long)__atomic_load_n(&g_enc_src, __ATOMIC_RELAXED),
+                 (unsigned long long)__atomic_load_n(&g_enc_read, __ATOMIC_RELAXED),
+                 (unsigned long long)__atomic_load_n(&g_enc_other[0], __ATOMIC_RELAXED),
+                 (unsigned long long)__atomic_load_n(&g_enc_other[1], __ATOMIC_RELAXED),
+                 (unsigned long long)__atomic_load_n(&g_enc_other[2], __ATOMIC_RELAXED),
+                 (unsigned long long)__atomic_load_n(&g_enc_other[3], __ATOMIC_RELAXED), desc);
+    }
 }
 
 static void cv_tick(void)
@@ -3010,9 +3654,12 @@ static void stamp_close(vkb_emu_device *e, VkCommandBuffer cb, bc_batch *b)
 /* texels of converter key (one region) in the open batch */
 static void stamp_note(upload *u, uint32_t key, uint64_t texels)
 {
+    __atomic_add_fetch(&g_src[bc_from_image][SRC_TEX], texels, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&g_src[bc_from_image][SRC_REGIONS], 1, __ATOMIC_RELAXED);
     bc_batch *b = u->pl;
     if (!b || !b->st1 || !b->sc) return;
     bc_stamp *t = &b->sc->st[b->st1 - 1];
+    t->wsrc[bc_from_image] += (double)texels * cv_weight(key);
     t->tex += texels;
     for (uint32_t i = 0; i < t->nk; i++)
         if (t->key[i] == key) {
@@ -3069,6 +3716,9 @@ static void cv_harvest(vkb_emu_device *e, bcn_cb *c)
                 if (t->ktex[k] > t->ktex[top]) top = k;
             }
             for (uint32_t k = 0; k < t->nk && w > 0; k++) cv_add(t->key[k], CK_SHARE_NS, (uint64_t)(ns * ((double)t->ktex[k] * cv_weight(t->key[k]) / w)));
+            double ws = t->wsrc[0] + t->wsrc[1];
+            for (int k = 0; k < 2 && ws > 0; k++)
+                if (t->wsrc[k] > 0) __atomic_add_fetch(&g_src[k][SRC_NS], (uint64_t)(ns * (t->wsrc[k] / ws)), __ATOMIC_RELAXED);
             if (t->nk == 1 && !t->over) {
                 cv_add(t->key[0], CK_ALONE_NS, ns);
                 cv_add(t->key[0], CK_ALONE_TEX, t->ktex[0]);
@@ -3294,6 +3944,8 @@ static void dispatch_rep(vkb_emu_device *e, VkCommandBuffer cb, bcn_cb *sc, int 
 
 static void dispatch(upload *u, uint32_t x, uint32_t y, uint32_t z)
 {
+    /* PVRCONV: a 16x8 converter (pvr_wide: every one not of one dispatch a run) covers the blocks of two 8x8 workgroups across */
+    if (((bcn_state *)u->e->bcn)->pvr_wide && !u->tab && !u->narrow) x = (x + 1) / 2;
     dispatch_rep(u->e, u->cb, u->sc, vkb_tx_block_bytes(u->img->format) != 0, u->key, x, y, z);
 }
 
@@ -3733,7 +4385,7 @@ static void decode_now(vkb_emu_device *e, VkCommandBuffer cb, VkBuffer src, vkb_
         /* texels: a 4x4 tile of them counts as the source's block */
         fam = raw_family(img->format);
         in_bytes = 16 * raw_texel(fam, raw->format, &xflags);
-        if (family(img->client_format) == FAM_BC7) xflags |= 32;
+        if (vkb_is_bc(img->client_format) && family(img->client_format) == FAM_BC7) xflags |= 32; /* not a TEXCOMPRESS texture's */
     }
     /* in auto per region (level_quality): the first region's, before anything is recorded (or the
      * other quality while this one is still being built) */
@@ -3749,11 +4401,11 @@ static void decode_now(vkb_emu_device *e, VkCommandBuffer cb, VkBuffer src, vkb_
     for (uint32_t i = 0; i < n; i++) u.left += region_bytes(&u, &regs[i], is3d ? regs[i].iext.depth : regs[i].sub.layerCount);
     /* Pieces are cut to fit a chunk. Near the cap, to fit what the command buffer holds (at least
      * CHUNK_MIN), so it decodes through that rather than taking 16 MiB more. */
-    VkDeviceSize lim = CHUNK_MAX;
+    VkDeviceSize lim_all = CHUNK_MAX;
     if (__atomic_load_n(&g_live, __ATOMIC_RELAXED) + CHUNK_MAX > LIVE_MAX) {
-        lim = CHUNK_MIN;
+        lim_all = CHUNK_MIN;
         for (uint32_t i = 0; i < u.sc->n; i++)
-            if (u.sc->held[i].size > lim && u.sc->held[i].size <= CHUNK_MAX) lim = u.sc->held[i].size;
+            if (u.sc->held[i].size > lim_all && u.sc->held[i].size <= CHUNK_MAX) lim_all = u.sc->held[i].size;
     }
     if (joined) {
         bu_count(BU_JOINED, 1);
@@ -3799,6 +4451,12 @@ static void decode_now(vkb_emu_device *e, VkCommandBuffer cb, VkBuffer src, vkb_
                 ft = s->itab[qu][fam];
             u.pipe = fp ? fp : pipe;
             u.tab = fp ? ft : s->ptab[qu][fam];
+            u.narrow = 0;
+            if (s->pvr_wide) {
+                uint32_t nn = __atomic_load_n(&s->nnarrowp, __ATOMIC_ACQUIRE);
+                if (nn > sizeof(s->narrowp) / sizeof(s->narrowp[0])) nn = sizeof(s->narrowp) / sizeof(s->narrowp[0]);
+                for (uint32_t k = 0; k < nn && !u.narrow; k++) u.narrow = __atomic_load_n(&s->narrowp[k], __ATOMIC_ACQUIRE) == u.pipe;
+            }
             /* the BC_FAST variant in use, by whichever path it came (background, interim, built in place): its 'fired' count */
             uint32_t nk = __atomic_load_n(&s->nfastp, __ATOMIC_ACQUIRE);
             if (nk > sizeof(s->fastp) / sizeof(s->fastp[0])) nk = sizeof(s->fastp) / sizeof(s->fastp[0]);
@@ -3828,6 +4486,10 @@ static void decode_now(vkb_emu_device *e, VkCommandBuffer cb, VkBuffer src, vkb_
             uint32_t nbw, nbh, sx, sy;
             n_blocks(&u, g, &nbw, &nbh, &sx, &sy);
             VkDeviceSize sb = (VkDeviceSize)nbw * nbh * u.ob, rb = (VkDeviceSize)nbw * u.ob;
+            VkDeviceSize lim = lim_all;
+            if (s->pvr_cap && (s->pvr_cap / ((VkDeviceSize)u.n_dim * u.n_dim)) * u.ob < lim) /* PVRCONV: as below */
+                lim = (s->pvr_cap / ((VkDeviceSize)u.n_dim * u.n_dim)) * u.ob;
+            if (lim < u.ob) lim = u.ob;
             if (sb <= lim) {
                 uint32_t per = (uint32_t)(lim / sb);
                 for (uint32_t z = 0; z < slices; z += per) piece_n(&u, g, z, slices - z < per ? slices - z : per, 0, nbh);
@@ -3839,6 +4501,12 @@ static void decode_now(vkb_emu_device *e, VkCommandBuffer cb, VkBuffer src, vkb_
             continue;
         }
         VkDeviceSize slice_bytes = region_bytes(&u, g, 1), row_bytes = slice_bytes / bh;
+        VkDeviceSize lim = lim_all;
+        if (s->pvr_cap) {
+            /* PVRCONV: on PowerVR no dispatch converts more than pvr_cap texels (a GPU hang there stops the phone) */
+            VkDeviceSize bpb = row_bytes / ((g->iext.width + 3) / 4), c = (s->pvr_cap / 16) * bpb;
+            if (c && c < lim) lim = c;
+        }
         if (slice_bytes <= lim) {
             /* whole slices, as many as a chunk holds */
             uint32_t per = (uint32_t)(lim / slice_bytes);
@@ -4022,6 +4690,51 @@ static VkBuffer stage_buffer(vkb_emu_device *e, VkCommandBuffer cb, bcn_cb *c, V
     return c->stage[c->nstage++].buf;
 }
 
+/* C2a (server_c2a.c): source rectangles an NMS encoder twin drew hold native ASTC 4x4 blocks: those regions are copied straight
+ * into a BC7 image held as ASTC 4x4 (the app's regions as they are: a texel of the source is a block of the destination). The
+ * regions left (BC blocks: another pipeline drew them, or nothing marked) go to *rest / *nrest for today's path. 1 when nothing is
+ * left. A region of texels both a twin and another pipeline wrote, or native blocks into another backing, turn C2a off for the
+ * process (logged once); that region takes today's path / is skipped (the texture may be wrong once). */
+static int c2a_copy(vkb_emu_device *e, VkCommandBuffer cb, vkb_emu_image *s, VkImageLayout sl, vkb_emu_image *d, VkImageLayout dl, uint32_t n,
+                    const VkImageCopy *regions, VkImageCopy *rest, uint32_t *nrest)
+{
+    *nrest = n;
+    if (!n || n > 64) return 0;
+    int qs[64], native = 0, mixed = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        const VkImageCopy *r = &regions[i];
+        qs[i] = vkb_c2a_marked_rect(s->image, r->srcSubresource.mipLevel, r->srcOffset.x, r->srcOffset.y, r->extent.width, r->extent.height);
+        native += qs[i] >= 0, mixed += qs[i] == -2;
+    }
+    if (mixed) {
+        vkb_c2a_count(C2A_MIXED);
+        vkb_c2a_off("a copy read texels written by both a fused twin and another pipeline");
+    }
+    if (!native) return 0;
+    int astc = d->format == VK_FORMAT_ASTC_4x4_UNORM_BLOCK || d->format == VK_FORMAT_ASTC_4x4_SRGB_BLOCK;
+    int bc7 = d->client_format == VK_FORMAT_BC7_UNORM_BLOCK || d->client_format == VK_FORMAT_BC7_SRGB_BLOCK;
+    VkImageCopy direct[64];
+    uint32_t nd = 0, nr = 0;
+    for (uint32_t i = 0; i < n; i++)
+        if (qs[i] >= 0) direct[nd++] = regions[i];
+        else rest[nr++] = regions[i];
+    *nrest = nr;
+    if (!astc || !bc7) {
+        vkb_c2a_count(C2A_COPY_SKIPPED);
+        vkb_c2a_off("a source holding native ASTC blocks was copied into a BC image not held as BC7 -> ASTC 4x4");
+        return !nr;
+    }
+    const bcn_state *st = e->bcn;
+    for (uint32_t i = 0; i < n; i++)
+        if (qs[i] >= 0 && st && (int)level_quality(st, d, regions[i].dstSubresource.mipLevel) != qs[i]) vkb_c2a_count(C2A_QUALITY_OTHER);
+    e->dev->real.vkCmdCopyImage(cb, s->image, sl, d->image, dl, nd, direct);
+    vkb_c2a_count(C2A_COPY_DIRECT);
+    for (uint32_t i = 0; i < nd; i++) vkb_c2a_count(C2A_COPY_REGIONS);
+    VKB_ONCE(VKB_LOG_INFO, "C2a: an NMS encoder's native ASTC blocks copied straight into a BC7 texture held as ASTC 4x4 (no staging, no "
+                           "dispatch; logged once)");
+    return !nr;
+}
+
 /* A copy from an uncompressed image into a BC one: a texel of the source is a block of the
  * destination, and the extent counts source texels (blocks). The blocks go to staging, packed, and
  * are decoded from there as an upload of them would be. */
@@ -4036,6 +4749,11 @@ static void copy_blocks_in(vkb_emu_device *e, VkCommandBuffer cb, VkImage src, V
                  s ? s->format : VK_FORMAT_UNDEFINED, bb);
         return;
     }
+    encsrc_mark(s);
+    VkImageCopy c2a_rest[64];
+    uint32_t c2a_n = n;
+    if (c2a_copy(e, cb, s, sl, d, dl, n, regions, c2a_rest, &c2a_n)) return;
+    if (c2a_n != n) n = c2a_n, regions = c2a_rest; /* the regions C2a left for today's path */
     bcn_cb *c = vkb_emu_cb_bcn(e, cb, sizeof(bcn_cb));
     VkBufferImageCopy *out = malloc((n ? n : 1) * sizeof(*out));
     region *g = malloc((n ? n : 1) * sizeof(*g));
@@ -4062,7 +4780,9 @@ static void copy_blocks_in(vkb_emu_device *e, VkCommandBuffer cb, VkImage src, V
         goto done;
     }
     e->dev->real.vkCmdCopyImageToBuffer(cb, src, sl, buf, k, out);
+    bc_from_image = 1; /* counted as a copy from an image ('BC conversions by source') */
     decode(e, cb, buf, d, dl, k, g, NULL);
+    bc_from_image = 0;
     static int told;
     if (!__atomic_exchange_n(&told, 1, __ATOMIC_RELAXED))
         VKB_INFO("BC emulation: copy into a BC image (format %d) from format %d decoded through staging (logged once)", d->client_format,
@@ -4610,6 +5330,7 @@ static void sink_writeback(vkb_emu_device *e, VkCommandBuffer cb, const struct p
          VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, img->image,
          {VK_IMAGE_ASPECT_COLOR_BIT, k->level, 1, p->layer0, p->layers}}};
     r->vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 2, b);
+    vkb_bx_ours(e->dev ? e->dev->id : 0, VKB_BX_S_BCSINK, VK_PIPELINE_STAGE_TRANSFER_BIT);
     VkBufferImageCopy out = {0, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, p->layer0, p->layers}, {rg.offset.x, rg.offset.y, 0},
                              {rg.extent.width, rg.extent.height, 1}};
     r->vkCmdCopyImageToBuffer(cb, k->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buf, 1, &out);
@@ -4623,7 +5344,12 @@ static void sink_writeback(vkb_emu_device *e, VkCommandBuffer cb, const struct p
                                   VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, p->fin,
                                   VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, img->image,
                                   {VK_IMAGE_ASPECT_COLOR_BIT, k->level, 1, p->layer0, p->layers}};
-    r->vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, NULL, 0, NULL, 2, b);
+    /* ALL_COMMANDS kept (counted by the barrier census, server_bxdst.c): the exact image set would fit (a BC texture is never
+     * vertex/index input or an indirect read), but no host gate sees this barrier narrowed (SYNC validation, submit-time too, and
+     * the pixel checks all pass with it waiting for nothing:  12-08); rare (rendering INTO a BC image) */
+    VkPipelineStageFlags post = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    r->vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, post, 0, 0, NULL, 0, NULL, 2, b);
+    vkb_bx_ours(e->dev ? e->dev->id : 0, VKB_BX_S_BCSINK, post);
     static int told;
     if (__atomic_fetch_add(&told, 1, __ATOMIC_RELAXED) < 4)
         VKB_INFO("BC emulation: blocks drawn into an uncompressed view (format %d) of a BC image (format %d, held as %d) put into the "
@@ -5413,7 +6139,23 @@ void vkb_emu_bcn_install(vkb_srv_table *dev)
      * =1 on any GPU (host tests). */
     {
         const char *sw = vkb_srv_env("VKBRIDGE_PVR_CONSTTAB");
-        s->consttab = sw && *sw ? strcmp(sw, "0") != 0 : vkb_driver_is_powervr(&p, vkb_driver_id(&dev->real, dev->physical, dev->api_version));
+        int pvr = vkb_driver_is_powervr(&p, vkb_driver_id(&dev->real, dev->physical, dev->api_version));
+        s->consttab = sw && *sw ? strcmp(sw, "0") != 0 : pvr;
+        const char *ww = vkb_srv_env("VKBRIDGE_PVR_BCWIDE"), *fw = vkb_srv_env("VKBRIDGE_PVR_BCFAST");
+        /* PVRCONV is a lead (host-only, never on a device): only with VKBRIDGE_PVR_BCWIDE=1 / VKBRIDGE_PVR_BCFAST=1, and only on
+         * PowerVR; by default (and on every other GPU) the converters are today's */
+        s->pvr_wide = pvr && ww && !strcmp(ww, "1");
+        const char *bw7 = vkb_srv_env("VKBRIDGE_PVR_BC7FAST_WIDE");
+        s->pvr_bc7w = bw7 && *bw7 && strcmp(bw7, "0") != 0;
+        s->pvr_fast = pvr && fw && !strcmp(fw, "1");
+        /* PVRCONV: a dispatch's work capped on PowerVR (pieces of at most this many texels; 2 Mtex = 131072 blocks, ~0.2 s at the
+         * slowest per-texel rate the Pixel's logs show, 77.9 ms / 8.39 Mtex at BC7 -> ASTC fast before): with the new variants or
+         * not, since a hang there takes the phone, not the game; with the lead's switches only. VKBRIDGE_PVR_BCCAP_MTEX=<n> (0: no cap) */
+        const char *cw = vkb_srv_env("VKBRIDGE_PVR_BCCAP_MTEX");
+        double capm = !(s->pvr_fast || s->pvr_wide) ? 0 : cw && *cw ? atof(cw) : PVR_CAP_MTEX; /* with the lead only */
+        s->pvr_cap = capm > 0 ? (uint64_t)(capm * 1048576.0) : 0;
+        if (s->pvr_cap && s->pvr_cap < 4096) s->pvr_cap = 4096;
+        if (s->pvr_cap) VKB_INFO("BC emulation: PVRCONV: a dispatch converts at most %.2f Mtex (VKBRIDGE_PVR_BCCAP_MTEX)", s->pvr_cap / 1048576.0);
         if (s->consttab)
             VKB_INFO("BC emulation: converters' constant tables in Private storage (PV-10: PowerVR reads constant arrays as 0 under robust buffer access)%s",
                      sw && *sw ? " (VKBRIDGE_PVR_CONSTTAB)" : "");
@@ -5425,7 +6167,8 @@ void vkb_emu_bcn_install(vkb_srv_table *dev)
     VkPhysicalDeviceFeatures pf;
     dev->real.vkGetPhysicalDeviceFeatures(dev->physical, &pf);
     int hdr = vkb_emu_bcn_astc_hdr(&dev->real, dev->physical, dev->api_version) != 0;
-    s->astc_n = astc_block();
+    char astc_why[128];
+    s->astc_n = astc_block(dev, astc_why, sizeof(astc_why));
     const VkFormatFeatureFlags txneed = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
                                         VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
     char msg[256], off[96];
@@ -5463,8 +6206,9 @@ void vkb_emu_bcn_install(vkb_srv_table *dev)
         s->auto_burst = s->auto_rate / 8;
     }
     static const char *const qname[4] = {", fast", "", ", high quality", ", auto quality (fast for levels of 1024x1024 texels or more)"};
-    if (len) VKB_INFO("BC emulation: transcoding (BC format -> format):%s%s%s", msg, qname[s->quality],
-                      s->astc_n == 6 ? ", ASTC 6x6 (VKBRIDGE_BC_ASTC_BLOCK)" : s->astc_n == 8 ? ", ASTC 8x8 (VKBRIDGE_BC_ASTC_BLOCK)" : "");
+    char astc_note[160] = "";
+    snprintf(astc_note, sizeof(astc_note), ", ASTC %ux%u (%s)", s->astc_n, s->astc_n, astc_why); /* every line says the block and why ( 12-10) */
+    if (len) VKB_INFO("BC emulation: transcoding (BC format -> format):%s%s%s", msg, qname[s->quality], astc_note);
     else VKB_INFO("BC emulation: no transcoding (%s)", vkb_emu_bcn_transcode_wanted() ? "the GPU samples neither ETC2 nor ASTC" : "VKBRIDGE_BC_TRANSCODE=0");
     VkDescriptorSetLayoutBinding b[2] = {{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
                                          {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL}};
@@ -5489,7 +6233,10 @@ void vkb_emu_bcn_install(vkb_srv_table *dev)
          * a run of regions (run_*), with a third binding for the table, in host-visible coherent memory */
         const char *ov = vkb_srv_env("VKBRIDGE_BC_ONE_DISPATCH");
         tab_named = ov && *ov && strcmp(ov, "0");
-        if (ov && *ov ? tab_named : BC_ONE_DISPATCH_DEFAULT) {
+        /* PVRCONV: not by default on PowerVR (pvr_wide / pvr_fast; its probe check hung that GPU, 2ab498b9) */
+        if (!(ov && *ov) && BC_ONE_DISPATCH_DEFAULT && (s->pvr_wide || s->pvr_fast))
+            VKB_INFO("BC emulation: PVRCONV: one dispatch a run off on PowerVR (a dispatch a region; VKBRIDGE_BC_ONE_DISPATCH=1: on)");
+        else if (ov && *ov ? tab_named : BC_ONE_DISPATCH_DEFAULT) {
             const char *why = NULL;
             VkBufferCreateInfo bci = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, NULL, 0, TAB_BYTES, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
                                       VK_SHARING_MODE_EXCLUSIVE, 0, NULL};
@@ -5541,6 +6288,14 @@ void vkb_emu_bcn_install(vkb_srv_table *dev)
                           tab_named ? "=1" : " default", s->wg_max, (unsigned long long)(s->range_max >> 20));
         }
     }
+    /* PVRCONV: no one dispatch a run on PowerVR (its probe check hung the GPU there, 2ab498b9; the table variants keep 8x8
+     * workgroups); asked for by name it stays, and the converters keep 8x8 then */
+    if (s->table && tab_named && s->pvr_wide) {
+        s->pvr_wide = 0;
+        VKB_INFO("BC emulation: PVRCONV: VKBRIDGE_BC_ONE_DISPATCH asked for by name: the converters keep 8x8 workgroups");
+    } else if (s->table && (s->pvr_wide || s->pvr_fast) && !tab_named) {
+        s->table = 0;
+    }
     {
         /* VKBRIDGE_BC_PALETTE (default BC_PALETTE_DEFAULT, both families; etc2 = the old default, BC1 only): 0 off, 1, 3 or all, etc2, eac - BC1 -> ETC2 and / or BC4 / BC5 -> EAC
          * search the block's palette (the same blocks, less work) */
@@ -5551,7 +6306,7 @@ void vkb_emu_bcn_install(vkb_srv_table *dev)
             if (strcmp(pv, "1") && strcmp(pv, "3") && strcmp(pv, "all") && strcmp(pv, "etc2") && strcmp(pv, "eac"))
                 VKB_WARN("BC emulation: VKBRIDGE_BC_PALETTE=%s unknown (0, 1, 3, all, etc2, eac): all", pv);
         } else if (!(pv && *pv)) {
-            s->palette = BC_PALETTE_DEFAULT;
+            s->palette = s->pvr_fast ? PAL_ETC2 | PAL_EAC : BC_PALETTE_DEFAULT; /* PVRCONV: BC4 / BC5 -> EAC's too on PowerVR */
         }
         if (s->palette)
             VKB_INFO("BC emulation: %s search the blocks' palettes (VKBRIDGE_BC_PALETTE%s; the same blocks as the texel search)",
@@ -5572,8 +6327,9 @@ void vkb_emu_bcn_install(vkb_srv_table *dev)
             VKB_INFO("BC fast converters: on (Valhall-or-newer Mali, not measured on this model: %s; the startup probe checks its fast variants "
                      "alone at the next start, a variant that differs stays off; VKBRIDGE_BC_FAST_VALHALL=0: off)", gname);
         else if (gate_on) VKB_INFO("BC fast converters: on (measured GPU)");
+        else if (s->pvr_fast) VKB_INFO("BC fast converters: on (PVRCONV: PowerVR, without the startup probe; VKBRIDGE_PVR_BCFAST=0: off)");
         else VKB_INFO("BC fast converters: off (not in the measured list: %s)", gp.deviceName);
-        if (!(fv && *fv)) s->bcfast = gate_on ? BC_FAST_DEFAULT : 0;
+        if (!(fv && *fv)) s->bcfast = gate_on || s->pvr_fast ? BC_FAST_DEFAULT : 0;
         else if (!strcmp(fv, "0")) s->bcfast = 0;
         else if (!strcmp(fv, "fast")) s->bcfast = BCF_FAST;
         else if (!strcmp(fv, "default")) s->bcfast = BCF_DEFAULT;
@@ -5583,7 +6339,7 @@ void vkb_emu_bcn_install(vkb_srv_table *dev)
         }
         /* a deferred GPU whose probe answer in force left the fast variants out (its first start; its second until the background
          * check ends): not used now (fast_poll keeps it so when the answer comes later this start) */
-        s->bcfast_deferred = !(fv && *fv) && gate_on == 2;
+        s->bcfast_deferred = !(fv && *fv) && gate_on == 2 && !s->pvr_fast;
         if (s->bcfast_deferred && s->bcfast && vkb_probe_bc_fast_unchecked()) {
             s->bcfast = 0;
             VKB_INFO("BC fast converters: not used this start (their check on this driver is owed: the next start)");
@@ -5625,6 +6381,18 @@ void vkb_emu_bcn_install(vkb_srv_table *dev)
                                        (s->palette & off) == PAL_ETC2 ? "BC1 -> ETC2" : (s->palette & off) == PAL_EAC ? "BC4 / BC5 -> EAC" : "all");
         s->palette &= ~off;
         int st = vkb_probe_bc_variants();
+        /* PVRCONV: on PowerVR the startup probe's check does not run (a GPU hang there stops the phone); the variants used are
+         * the ones whose loops all have constant bounds (no table variant), checked on the host (bcn_check shaders) */
+        if (s->pvr_fast && st != 1 && (s->palette || s->bcfast7)) {
+            st = 1;
+            VKB_INFO("BC emulation: PVRCONV: BC converters for PowerVR: %s%s%s, 16x8 workgroups %s, used without the startup probe "
+                     "(VKBRIDGE_PVR_BCFAST=0 / VKBRIDGE_PVR_BCWIDE=0: today's)", s->bcfast7 ? "BC7 -> ASTC fast" : "",
+                     s->palette & PAL_ETC2 ? (s->bcfast ? ", BC1 -> ETC2 palette fast" : ", BC1 -> ETC2 palette") : "",
+                     s->palette & PAL_EAC ? ", BC4 / BC5 -> EAC palette" : "",
+                     s->pvr_wide ? (s->bcfast7 && !s->pvr_bc7w ? "on (BC7 -> ASTC fast at 8x8)" : "on") : "off");
+        } else if (s->pvr_wide) {
+            VKB_INFO("BC emulation: PVRCONV: BC converters for PowerVR: 16x8 workgroups (VKBRIDGE_PVR_BCWIDE=0: 8x8)");
+        }
         if (tab_named || pal_named) {
             s->fast_mode = FAST_INLINE;
             if (st != 1) {
@@ -5691,6 +6459,10 @@ void vkb_emu_bcn_install(vkb_srv_table *dev)
     g_all = s;
     pthread_mutex_unlock(&g_all_lock);
     dev->dt.vkCreateImageView = emu_CreateImageView;
+    if (enc_census_wanted()) {
+        enc_install(dev, s);
+        if (s->enc) __atomic_store_n(&g_enc_on, 1, __ATOMIC_RELAXED);
+    }
     sink_install(dev);
     sr_install(dev);
 }
@@ -5699,6 +6471,7 @@ void vkb_emu_bcn_uninstall(vkb_srv_table *dev)
 {
     bcn_state *s = dev->emu->bcn;
     if (!s) return;
+    vkb_emu_bcn_learn_note(dev->proc, 1); /* the learned ASTC block: this start's BC textures, any growth */
     sr_uninstall(dev);
     pthread_mutex_lock(&g_all_lock); /* waits for a trim under way */
     for (bcn_state **pp = &g_all; *pp; pp = &(*pp)->next_all)
@@ -5744,6 +6517,7 @@ void vkb_emu_bcn_uninstall(vkb_srv_table *dev)
     pthread_mutex_destroy(&s->plock);
     pthread_mutex_destroy(&s->cvlock);
     pthread_mutex_destroy(&s->lock);
+    free(s->enc);
     free(s);
 }
 
@@ -6137,4 +6911,357 @@ out:
     clock_gettime(CLOCK_MONOTONIC, &t1);
     *ms = (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6;
     return ret;
+}
+
+/* ------------------------------------------------------------------ TEXCOMPRESS (server_texcompress.c) */
+
+/* An RGBA8 / BGRA8 texture of the app's that server_texcompress.c (VKBRIDGE_TEX_COMPRESS) holds as ASTC 4x4: the emulation here
+ * sees a plain ASTC image. These write into it what the app writes (uploads, clears, copies) through the re-encoder copy_mixed
+ * uses (bc_decode.comp SRC_RAW: texels -> ASTC 4x4, the fast search at every level: bc_fast), and read out of it what the app
+ * reads (a blit into a temporary RGBA8 image decodes its blocks). BGRA8 bytes are stored as they come; its views swap red and
+ * blue (server_texcompress.c). */
+
+static const vkb_emu_image tc_texels = {.format = VK_FORMAT_R8G8B8A8_UNORM}; /* decode()'s source: texels of 4 bytes, as RGBA8 */
+#define TC_BAND ((VkDeviceSize)8 << 20)
+
+static uint32_t tc_lvl(uint32_t x, uint32_t m) { return x >> m ? x >> m : 1; }
+static uint32_t tc_r4(uint32_t x) { return (x + 3) & ~3u; }
+static VkFormat tc_tmp_format(const vkb_emu_image *img) { return is_srgb(img->format) ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM; }
+
+/* NULL: the device can hold these textures as ASTC 4x4 (and the encoder is built); else why not. */
+const char *vkb_emu_tc_ready(vkb_emu_device *e)
+{
+    if (!e || !(e->flags & VKB_EMU_BCN) || !e->bcn) return "no BC emulation on this device (its encoder is what stores them)";
+    const vkb_dispatch *r = &e->dev->real;
+    const VkFormat f[4] = {VK_FORMAT_ASTC_4x4_UNORM_BLOCK, VK_FORMAT_ASTC_4x4_SRGB_BLOCK, VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_SRGB};
+    const VkFormatFeatureFlags in = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT | VK_FORMAT_FEATURE_BLIT_SRC_BIT,
+                               out = VK_FORMAT_FEATURE_BLIT_DST_BIT | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT;
+    for (int i = 0; i < 4; i++) {
+        VkFormatProperties p;
+        r->vkGetPhysicalDeviceFormatProperties(e->dev->physical, f[i], &p);
+        VkFormatFeatureFlags need = i < 2 ? in : out;
+        if ((p.optimalTilingFeatures & need) != need) return i < 2 ? "the GPU cannot sample, fill or blit ASTC 4x4" : "the GPU cannot blit into RGBA8";
+    }
+    if (!pipeline(e, RAW_ASTC, 0)) return "the texels->ASTC encoder did not build";
+    return NULL;
+}
+
+/* A texture just made as ASTC 4x4 for TEXCOMPRESS: every level encoded at the fast search; the app's compute state kept from now
+ * on (the encoder records compute work in its command buffers, as for a BC image). */
+void vkb_emu_tc_image(vkb_emu_device *e, VkImage image)
+{
+    vkb_emu_image *r = vkb_emu_find_image(e, image);
+    if (r) r->bc_fast = 1;
+    vkb_emu_cmdstate_arm_compute(e);
+}
+
+static void tc_skip(const char *what)
+{
+    static int told;
+    if (__atomic_fetch_add(&told, 1, __ATOMIC_RELAXED) < 8) VKB_WARN("texcompress: %s (logged 8 times)", what);
+}
+
+/* The texels of a rect of one level / layer into staging (rows of pitch texels), decoded by a blit into a temporary RGBA8
+ * image: what lies around a write that is not on whole 4x4 blocks, re-encoded with it. 0: no temporary image. */
+static int tc_rmw(vkb_emu_device *e, VkCommandBuffer cb, bcn_cb *bc, vkb_emu_image *img, VkImageLayout l, uint32_t mip, uint32_t layer,
+                  int32_t x, int32_t y, uint32_t w, uint32_t h, VkBuffer st, uint32_t pitch)
+{
+    const vkb_dispatch *r = &e->dev->real;
+    VkImage t = tmp_image(e, bc, tc_tmp_format(img), VK_IMAGE_TYPE_2D, (VkExtent3D){w, h, 1}, 1);
+    if (!t) return 0;
+    const VkImageLayout S = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, D = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    const VkAccessFlags W = VK_ACCESS_TRANSFER_WRITE_BIT, R = VK_ACCESS_TRANSFER_READ_BIT;
+    VkImageLayout sl = l == VK_IMAGE_LAYOUT_GENERAL ? l : S;
+    VkImageMemoryBarrier b = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL, W, R, l, sl, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
+                              img->image, {VK_IMAGE_ASPECT_COLOR_BIT, mip, 1, layer, 1}};
+    r->vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &b);
+    tmp_barrier(r, cb, t, 1, 0, W, VK_IMAGE_LAYOUT_UNDEFINED, D);
+    VkImageBlit bl = {{VK_IMAGE_ASPECT_COLOR_BIT, mip, layer, 1}, {{x, y, 0}, {x + (int32_t)w, y + (int32_t)h, 1}},
+                      {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {{0, 0, 0}, {(int32_t)w, (int32_t)h, 1}}};
+    r->vkCmdBlitImage(cb, img->image, sl, t, D, 1, &bl, VK_FILTER_NEAREST);
+    b.srcAccessMask = R, b.dstAccessMask = W, b.oldLayout = sl, b.newLayout = l;
+    r->vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &b);
+    tmp_barrier(r, cb, t, 1, W, R, D, S);
+    VkBufferImageCopy c = {0, pitch, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {w, h, 1}};
+    r->vkCmdCopyImageToBuffer(cb, t, S, st, 1, &c);
+    VkMemoryBarrier mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, W, W}; /* the app's rows go over it */
+    r->vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+    return 1;
+}
+
+/* A region the encoder cannot read in place (rows not a multiple of 4 texels apart, a partial last row of blocks the buffer may
+ * not hold, or not on whole blocks): layer by layer, in bands of block rows, through staging - the app's rows copied in at
+ * their place in the block-aligned rect; rmw: the rect's other texels decoded from the image first (tc_rmw). */
+static int tc_restage(vkb_emu_device *e, VkCommandBuffer cb, VkBuffer src, vkb_emu_image *img, VkImageLayout l, const VkBufferImageCopy *rg,
+                      int rmw)
+{
+    const vkb_dispatch *r = &e->dev->real;
+    bcn_cb *bc = vkb_emu_cb_bcn(e, cb, sizeof(bcn_cb));
+    if (!bc) return 0;
+    uint32_t mip = rg->imageSubresource.mipLevel, lw = tc_lvl(img->extent.width, mip), lh = tc_lvl(img->extent.height, mip);
+    uint32_t ew = rg->imageExtent.width, eh = rg->imageExtent.height;
+    uint32_t w_tex = rg->bufferRowLength ? rg->bufferRowLength : ew, h_tex = rg->bufferImageHeight ? rg->bufferImageHeight : eh;
+    uint32_t sx = rmw ? (uint32_t)rg->imageOffset.x & 3u : 0, sy = rmw ? (uint32_t)rg->imageOffset.y & 3u : 0;
+    int32_t ax = rg->imageOffset.x - (int32_t)sx, ay = rg->imageOffset.y - (int32_t)sy;
+    if (ax < 0 || ay < 0 || (uint32_t)ax >= lw || (uint32_t)ay >= lh) return 0;
+    uint32_t rw = rmw ? tc_r4(sx + ew) : ew, rh = rmw ? tc_r4(sy + eh) : eh;
+    if (rw > lw - (uint32_t)ax) rw = lw - (uint32_t)ax;
+    if (rh > lh - (uint32_t)ay) rh = lh - (uint32_t)ay;
+    uint32_t pitch = tc_r4(rw), per = (uint32_t)(TC_BAND / ((VkDeviceSize)pitch * 4)) & ~3u;
+    if (per < 4) per = 4;
+    VkBufferCopy *cp = malloc((size_t)per * sizeof(*cp));
+    if (!cp) return 0;
+    int ok = 1;
+    for (uint32_t z = 0; z < rg->imageSubresource.layerCount && ok; z++)
+        for (uint32_t b0 = 0; b0 < rh && ok; b0 += per) {
+            uint32_t bh = rh - b0 < per ? rh - b0 : per;
+            VkBuffer st = stage_buffer(e, cb, bc, (VkDeviceSize)pitch * tc_r4(bh) * 4);
+            if (!st || (rmw && !tc_rmw(e, cb, bc, img, l, mip, rg->imageSubresource.baseArrayLayer + z, ax, ay + (int32_t)b0, rw, bh, st, pitch))) {
+                ok = 0;
+                break;
+            }
+            uint32_t k = 0;
+            for (uint32_t yy = b0; yy < b0 + bh; yy++) {
+                if (yy < sy || yy - sy >= eh) continue;
+                uint32_t ry = yy - sy;
+                cp[k++] = (VkBufferCopy){rg->bufferOffset + ((VkDeviceSize)z * h_tex + ry) * w_tex * 4,
+                                         ((VkDeviceSize)(yy - b0) * pitch + sx) * 4, (VkDeviceSize)ew * 4};
+            }
+            if (k) r->vkCmdCopyBuffer(cb, src, st, k, cp);
+            region g = {0, pitch, tc_r4(bh), {VK_IMAGE_ASPECT_COLOR_BIT, mip, rg->imageSubresource.baseArrayLayer + z, 1},
+                        {ax, ay + (int32_t)b0, 0}, {rw, bh, 1}};
+            decode(e, cb, st, img, l, 1, &g, &tc_texels);
+        }
+    free(cp);
+    return ok;
+}
+
+/* vkCmdCopyBufferToImage into a TEXCOMPRESS texture: its texels encoded into its blocks. Regions on whole 4x4 blocks whose rows
+ * the encoder can read where they are go in one conversion; the others through staging (tc_restage). Returns how many regions
+ * could not be written (no memory). */
+int vkb_emu_tc_upload(vkb_emu_device *e, VkCommandBuffer cb, VkBuffer src, VkImage dst, VkImageLayout l, uint32_t n, const VkBufferImageCopy *rg)
+{
+    vkb_emu_image *img = vkb_emu_find_image(e, dst);
+    if (!img || !e->bcn) return (int)n;
+    region *g = malloc((n ? n : 1) * sizeof(*g));
+    if (!g) return (int)n;
+    uint32_t k = 0;
+    int lost = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        const VkBufferImageCopy *q = &rg[i];
+        uint32_t mip = q->imageSubresource.mipLevel, lw = tc_lvl(img->extent.width, mip), lh = tc_lvl(img->extent.height, mip);
+        uint32_t ew = q->imageExtent.width, eh = q->imageExtent.height;
+        uint32_t w_tex = q->bufferRowLength ? q->bufferRowLength : ew, h_tex = q->bufferImageHeight ? q->bufferImageHeight : eh;
+        if (!ew || !eh || !q->imageSubresource.layerCount) continue;
+        int on_blocks = !(q->imageOffset.x & 3) && !(q->imageOffset.y & 3) && (!(ew & 3) || q->imageOffset.x + ew == lw) &&
+                        (!(eh & 3) || q->imageOffset.y + eh == lh);
+        int direct = on_blocks && !(w_tex & 3) && !(eh & 3) && (q->imageSubresource.layerCount == 1 || !(h_tex & 3));
+        if (direct) {
+            g[k++] = (region){q->bufferOffset, q->bufferRowLength, q->bufferImageHeight, q->imageSubresource, q->imageOffset, q->imageExtent};
+            continue;
+        }
+        if (!tc_restage(e, cb, src, img, l, q, !on_blocks)) {
+            lost++;
+            tc_skip("an upload into a texture held as ASTC could not be staged (no memory): those texels stay as they were");
+        }
+    }
+    if (k) decode(e, cb, src, img, l, k, g, &tc_texels);
+    free(g);
+    return lost;
+}
+
+/* vkCmdClearColorImage of a TEXCOMPRESS texture: rgba (its 4 bytes as stored) filled into one staging band (rows of the largest
+ * level's width, at most TC_BAND) and encoded over every level / layer of the ranges in full-width bands, the geometry uploads
+ * take through staging. */
+int vkb_emu_tc_clear(vkb_emu_device *e, VkCommandBuffer cb, VkImage image, VkImageLayout l, uint32_t rgba, uint32_t n,
+                     const VkImageSubresourceRange *rr)
+{
+    vkb_emu_image *img = vkb_emu_find_image(e, image);
+    bcn_cb *bc = img && e->bcn ? vkb_emu_cb_bcn(e, cb, sizeof(bcn_cb)) : NULL;
+    uint32_t pitch = img ? tc_r4(img->extent.width) : 4, per = (uint32_t)(TC_BAND / ((VkDeviceSize)pitch * 4)) & ~3u;
+    if (per < 4) per = 4;
+    if (img && per > tc_r4(img->extent.height)) per = tc_r4(img->extent.height);
+    VkDeviceSize bytes = (VkDeviceSize)pitch * per * 4;
+    VkBuffer st = bc ? stage_buffer(e, cb, bc, bytes) : VK_NULL_HANDLE;
+    if (!st) {
+        tc_skip("a clear of a texture held as ASTC could not be staged (no memory): skipped");
+        return 0;
+    }
+    e->dev->real.vkCmdFillBuffer(cb, st, 0, bytes, rgba);
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t m1 = rr[i].levelCount == VK_REMAINING_MIP_LEVELS ? img->mips : rr[i].baseMipLevel + rr[i].levelCount;
+        uint32_t l1 = rr[i].layerCount == VK_REMAINING_ARRAY_LAYERS ? img->layers : rr[i].baseArrayLayer + rr[i].layerCount;
+        for (uint32_t m = rr[i].baseMipLevel; m < m1 && m < img->mips; m++) {
+            uint32_t lw = tc_lvl(img->extent.width, m), lh = tc_lvl(img->extent.height, m);
+            for (uint32_t z = rr[i].baseArrayLayer; z < l1 && z < img->layers; z++)
+                for (uint32_t y = 0; y < lh; y += per) {
+                    region g = {0, pitch, per, {VK_IMAGE_ASPECT_COLOR_BIT, m, z, 1}, {0, (int32_t)y, 0}, {lw, lh - y < per ? lh - y : per, 1}};
+                    decode(e, cb, st, img, l, 1, &g, &tc_texels);
+                }
+        }
+    }
+    return 1;
+}
+
+/* vkCmdCopyImageToBuffer from a TEXCOMPRESS texture: blitted into a temporary RGBA8 image of its sRGB-ness (the GPU decodes the
+ * blocks; the bytes come out as the app's format holds them, BGRA8 included) and copied out of that. */
+int vkb_emu_tc_read(vkb_emu_device *e, VkCommandBuffer cb, VkImage image, VkImageLayout sl, VkBuffer dst, uint32_t n, const VkBufferImageCopy *rg)
+{
+    vkb_emu_image *img = vkb_emu_find_image(e, image);
+    bcn_cb *bc = img && e->bcn ? vkb_emu_cb_bcn(e, cb, sizeof(bcn_cb)) : NULL;
+    if (!bc) return 0;
+    const vkb_dispatch *r = &e->dev->real;
+    const VkImageLayout S = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, D = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    const VkAccessFlags W = VK_ACCESS_TRANSFER_WRITE_BIT, R = VK_ACCESS_TRANSFER_READ_BIT;
+    for (uint32_t i = 0; i < n; i++) {
+        const VkBufferImageCopy *q = &rg[i];
+        uint32_t w = q->imageExtent.width, h = q->imageExtent.height, nl = q->imageSubresource.layerCount;
+        if (!w || !h || !nl) continue;
+        VkImage t = tmp_image(e, bc, tc_tmp_format(img), VK_IMAGE_TYPE_2D, (VkExtent3D){w, h, 1}, nl);
+        if (!t) {
+            tc_skip("a read of a texture held as ASTC had no memory for its temporary image: skipped");
+            continue;
+        }
+        tmp_barrier(r, cb, t, nl, 0, W, VK_IMAGE_LAYOUT_UNDEFINED, D);
+        const VkOffset3D o = q->imageOffset;
+        VkImageBlit bl = {q->imageSubresource, {o, {o.x + (int32_t)w, o.y + (int32_t)h, o.z + 1}}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, nl},
+                          {{0, 0, 0}, {(int32_t)w, (int32_t)h, 1}}};
+        r->vkCmdBlitImage(cb, image, sl, t, D, 1, &bl, VK_FILTER_NEAREST);
+        tmp_barrier(r, cb, t, nl, W, R, D, S);
+        VkBufferImageCopy c = *q;
+        c.imageSubresource = (VkImageSubresourceLayers){VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, nl};
+        c.imageOffset = (VkOffset3D){0, 0, 0};
+        r->vkCmdCopyImageToBuffer(cb, t, S, dst, 1, &c);
+    }
+    return 1;
+}
+
+/* 4-byte texel formats a decoded texel can be copied into as bits */
+static int tc_texel4(VkFormat f)
+{
+    return (f >= VK_FORMAT_R8G8B8A8_UNORM && f <= VK_FORMAT_A2B10G10R10_SINT_PACK32) || (f >= VK_FORMAT_R16G16_UNORM && f <= VK_FORMAT_R16G16_SFLOAT) ||
+           (f >= VK_FORMAT_R32_UINT && f <= VK_FORMAT_R32_SFLOAT) || f == VK_FORMAT_B10G11R11_UFLOAT_PACK32 || f == VK_FORMAT_E5B9G9R9_UFLOAT_PACK32;
+}
+
+static int tc_astc4(VkFormat f) { return f == VK_FORMAT_ASTC_4x4_UNORM_BLOCK || f == VK_FORMAT_ASTC_4x4_SRGB_BLOCK; }
+
+/* vkCmdCopyImage out of a TEXCOMPRESS texture: into another ASTC 4x4 image as blocks (on block edges), into a 4-byte texel image
+ * through a temporary RGBA8 image (blit, then the bits copied). 0: not done (logged). */
+int vkb_emu_tc_copy_out(vkb_emu_device *e, VkCommandBuffer cb, VkImage src, VkImageLayout sl, VkImage dst, VkImageLayout dl, uint32_t n,
+                        const VkImageCopy *c)
+{
+    vkb_emu_image *s = vkb_emu_find_image(e, src), *d = vkb_emu_find_image(e, dst);
+    bcn_cb *bc = s && d && e->bcn ? vkb_emu_cb_bcn(e, cb, sizeof(bcn_cb)) : NULL;
+    const vkb_dispatch *r = &e->dev->real;
+    if (bc && tc_astc4(d->format)) {
+        r->vkCmdCopyImage(cb, src, sl, dst, dl, n, c); /* the app's regions are texel regions: on block edges for a texture it uploaded whole */
+        return 1;
+    }
+    if (!bc || !tc_texel4(d->format)) {
+        tc_skip("a copy out of a texture held as ASTC into a format that is not 4 bytes a texel: skipped");
+        return 0;
+    }
+    const VkImageLayout S = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, D = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    const VkAccessFlags W = VK_ACCESS_TRANSFER_WRITE_BIT, R = VK_ACCESS_TRANSFER_READ_BIT;
+    for (uint32_t i = 0; i < n; i++) {
+        const VkImageCopy *k = &c[i];
+        uint32_t w = k->extent.width, h = k->extent.height, nl = k->srcSubresource.layerCount;
+        if (!w || !h || !nl) continue;
+        VkImage t = tmp_image(e, bc, tc_tmp_format(s), VK_IMAGE_TYPE_2D, (VkExtent3D){w, h, 1}, nl);
+        if (!t) {
+            tc_skip("a copy out of a texture held as ASTC had no memory for its temporary image: skipped");
+            continue;
+        }
+        tmp_barrier(r, cb, t, nl, 0, W, VK_IMAGE_LAYOUT_UNDEFINED, D);
+        VkOffset3D o = k->srcOffset;
+        VkImageBlit bl = {k->srcSubresource, {o, {o.x + (int32_t)w, o.y + (int32_t)h, o.z + 1}}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, nl},
+                          {{0, 0, 0}, {(int32_t)w, (int32_t)h, 1}}};
+        r->vkCmdBlitImage(cb, src, sl, t, D, 1, &bl, VK_FILTER_NEAREST);
+        tmp_barrier(r, cb, t, nl, W, R, D, S);
+        VkImageCopy cp = {{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, nl}, {0, 0, 0}, k->dstSubresource, k->dstOffset, {w, h, 1}};
+        r->vkCmdCopyImage(cb, t, S, dst, dl, 1, &cp);
+    }
+    return 1;
+}
+
+/* vkCmdBlitImage out of a TEXCOMPRESS texture: as it is (the GPU decodes ASTC) for RGBA8; a BGRA8 one (red and blue swapped in its
+ * blocks) through two temporary images, the bits moved into a BGRA8 one that the app's blit then reads. */
+int vkb_emu_tc_blit_out(vkb_emu_device *e, VkCommandBuffer cb, VkImage src, VkImageLayout sl, VkImage dst, VkImageLayout dl, uint32_t n,
+                        const VkImageBlit *b, VkFilter filter, int bgra)
+{
+    const vkb_dispatch *r = &e->dev->real;
+    if (!bgra) {
+        r->vkCmdBlitImage(cb, src, sl, dst, dl, n, b, filter);
+        return 1;
+    }
+    vkb_emu_image *s = vkb_emu_find_image(e, src);
+    bcn_cb *bc = s && e->bcn ? vkb_emu_cb_bcn(e, cb, sizeof(bcn_cb)) : NULL;
+    if (!bc) return 0;
+    const VkImageLayout S = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, D = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    const VkAccessFlags W = VK_ACCESS_TRANSFER_WRITE_BIT, R = VK_ACCESS_TRANSFER_READ_BIT;
+    int srgb = is_srgb(s->format);
+    for (uint32_t i = 0; i < n; i++) {
+        const VkImageBlit *k = &b[i];
+        int32_t x0 = k->srcOffsets[0].x < k->srcOffsets[1].x ? k->srcOffsets[0].x : k->srcOffsets[1].x;
+        int32_t y0 = k->srcOffsets[0].y < k->srcOffsets[1].y ? k->srcOffsets[0].y : k->srcOffsets[1].y;
+        uint32_t w = (uint32_t)abs(k->srcOffsets[1].x - k->srcOffsets[0].x), h = (uint32_t)abs(k->srcOffsets[1].y - k->srcOffsets[0].y);
+        uint32_t nl = k->srcSubresource.layerCount;
+        if (!w || !h || !nl) continue;
+        VkImage t0 = tmp_image(e, bc, srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_2D, (VkExtent3D){w, h, 1}, nl);
+        VkImage t1 = t0 ? tmp_image(e, bc, srgb ? VK_FORMAT_B8G8R8A8_SRGB : VK_FORMAT_B8G8R8A8_UNORM, VK_IMAGE_TYPE_2D, (VkExtent3D){w, h, 1}, nl)
+                        : VK_NULL_HANDLE;
+        if (!t1) {
+            tc_skip("a blit out of a BGRA8 texture held as ASTC had no memory for its temporary images: skipped");
+            continue;
+        }
+        tmp_barrier(r, cb, t0, nl, 0, W, VK_IMAGE_LAYOUT_UNDEFINED, D);
+        tmp_barrier(r, cb, t1, nl, 0, W, VK_IMAGE_LAYOUT_UNDEFINED, D);
+        VkImageSubresourceLayers ts = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, nl};
+        VkImageBlit b0 = {k->srcSubresource, {{x0, y0, 0}, {x0 + (int32_t)w, y0 + (int32_t)h, 1}}, ts, {{0, 0, 0}, {(int32_t)w, (int32_t)h, 1}}};
+        r->vkCmdBlitImage(cb, src, sl, t0, D, 1, &b0, VK_FILTER_NEAREST);
+        tmp_barrier(r, cb, t0, nl, W, R, D, S);
+        VkImageCopy cp = {ts, {0, 0, 0}, ts, {0, 0, 0}, {w, h, 1}};
+        r->vkCmdCopyImage(cb, t0, S, t1, D, 1, &cp);
+        tmp_barrier(r, cb, t1, nl, W, R, D, S);
+        VkImageBlit b1 = *k;
+        b1.srcSubresource = ts;
+        for (int j = 0; j < 2; j++) b1.srcOffsets[j].x -= x0, b1.srcOffsets[j].y -= y0, b1.srcOffsets[j].z = j;
+        r->vkCmdBlitImage(cb, t1, S, dst, dl, 1, &b1, filter);
+    }
+    return 1;
+}
+
+/* vkCmdCopyImage into a TEXCOMPRESS texture from an image of 4-byte texels: its texels go to staging and are encoded as an
+ * upload of them would be. Regions not on whole 4x4 blocks of the destination are skipped (logged). */
+int vkb_emu_tc_copy_in(vkb_emu_device *e, VkCommandBuffer cb, VkImage src, VkImageLayout sl, VkImage dst, VkImageLayout dl, uint32_t n,
+                       const VkImageCopy *c)
+{
+    vkb_emu_image *s = vkb_emu_find_image(e, src), *d = vkb_emu_find_image(e, dst);
+    bcn_cb *bc = s && d && e->bcn ? vkb_emu_cb_bcn(e, cb, sizeof(bcn_cb)) : NULL;
+    if (!bc || !tc_texel4(s->format)) {
+        tc_skip("a copy into a texture held as ASTC from a format that is not 4 bytes a texel: skipped");
+        return 0;
+    }
+    const vkb_dispatch *r = &e->dev->real;
+    for (uint32_t i = 0; i < n; i++) {
+        const VkImageCopy *k = &c[i];
+        uint32_t w = k->extent.width, h = k->extent.height, nl = k->dstSubresource.layerCount, mip = k->dstSubresource.mipLevel;
+        if (!w || !h || !nl) continue;
+        uint32_t lw = tc_lvl(d->extent.width, mip), lh = tc_lvl(d->extent.height, mip);
+        if ((k->dstOffset.x & 3) || (k->dstOffset.y & 3) || ((w & 3) && k->dstOffset.x + w != lw) || ((h & 3) && k->dstOffset.y + h != lh)) {
+            tc_skip("a copy into a texture held as ASTC that is not on whole 4x4 blocks: skipped");
+            continue;
+        }
+        uint32_t pitch = tc_r4(w), rows = tc_r4(h);
+        VkBuffer st = stage_buffer(e, cb, bc, (VkDeviceSize)pitch * rows * 4 * nl);
+        if (!st) {
+            tc_skip("a copy into a texture held as ASTC could not be staged (no memory): skipped");
+            continue;
+        }
+        VkBufferImageCopy out = {0, pitch, rows, k->srcSubresource, k->srcOffset, {w, h, 1}};
+        r->vkCmdCopyImageToBuffer(cb, src, sl, st, 1, &out);
+        region g = {0, pitch, rows, k->dstSubresource, k->dstOffset, {w, h, 1}};
+        decode(e, cb, st, d, dl, 1, &g, &tc_texels);
+    }
+    return 1;
 }

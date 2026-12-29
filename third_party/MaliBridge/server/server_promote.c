@@ -626,12 +626,30 @@ typedef struct promo_gpu {
     int active;            /* translation wrappers on (VKBRIDGE_PROMOTE_API not 0, driver below 1.3) */
     char missing[512];     /* what the next version lacks (for the log and the session report) */
     char name[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE];
-    int int64;             /* shaderInt64, which no emulation adds */
+    int int64;             /* shaderInt64 as apps-vulkan says it (int64_shown) */
+    int int64_emu;         /* shaderInt64 shown to DXVK by VKB_EMU_INT64 (the driver has none) */
     int timeline_emu;      /* timeline semaphores kept by the bridge (server_timeline.c): the feature is there */
     uint32_t push;         /* maxPushConstantsSize, the driver's (the bridge passes it on) */
 } promo_gpu;
 
 static promo_gpu gpus[VKB_MAX_PDS];
+
+/* shaderInt64 in apps-vulkan, what the app's DXVK pick reads (DXVK 2.7+ requires it): the driver's, and
+ * int64_emulated when VKB_EMU_INT64 (server_emu.c) shows it to DXVK in its place. The pick follows the
+ * emulation only with VKBRIDGE_EMU_INT64_PICK=1: until a phone with such a driver has run DXVK 3 through
+ * it, the phones that run DXVK 2.6.2 today keep it (a DXVK 3 picked by hand gets the emulation). */
+static int int64_driver(VkBool32 driver) { return driver && !vkb_emu_faked("int64"); }
+static int int64_emulated(VkBool32 driver)
+{
+    if (int64_driver(driver)) return 0;
+    const char *v = vkb_srv_env("VKBRIDGE_EMU_INT64");
+    return !(v && !strcmp(v, "0"));
+}
+static int int64_shown(VkBool32 driver)
+{
+    const char *pick = vkb_srv_env("VKBRIDGE_EMU_INT64_PICK");
+    return int64_driver(driver) || (int64_emulated(driver) && pick && !strcmp(pick, "1"));
+}
 /* The same GPUs as gamescope sees them: promoted wherever every piece is there, tested or not. On a
  * Vulkan 1.1 driver (Mali r32p1: G77, G710, G610, G57) gamescope found no device it could use and
  * Steam mode ended at "starting display and audio" (MaliBridge#10); the games keep the driver's own
@@ -768,7 +786,8 @@ static void record_plain(const vkb_dispatch *d, VkPhysicalDevice pd)
     g.offered = g.drv_api;
     snprintf(g.name, sizeof(g.name), "%s", p.deviceName);
     g.push = p.limits.maxPushConstantsSize;
-    g.int64 = f.shaderInt64 != 0;
+    g.int64 = int64_shown(f.shaderInt64);
+    g.int64_emu = int64_emulated(f.shaderInt64);
     pthread_mutex_lock(&gpus_lock);
     if (ngpus < VKB_MAX_PDS) gpus_ui[ngpus] = g, gpus[ngpus++] = g;
     pthread_mutex_unlock(&gpus_lock);
@@ -795,7 +814,8 @@ void vkb_promote_decide(const vkb_dispatch *d, VkPhysicalDevice pd)
     g.push = p2.properties.limits.maxPushConstantsSize;
     VkPhysicalDeviceFeatures2 base = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
     d->vkGetPhysicalDeviceFeatures2(pd, &base);
-    g.int64 = base.features.shaderInt64 != 0;
+    g.int64 = int64_shown(base.features.shaderInt64);
+    g.int64_emu = int64_emulated(base.features.shaderInt64);
     g.timeline_emu = vkb_timeline_missing(d, pd);
     ext_list el;
     exts_get(d, pd, &el);
@@ -961,10 +981,10 @@ void vkb_promote_write_apps_file(void)
     }
     const promo_gpu *g = &gpus[0];
     int promoted = g->active && g->offered != g->drv_api;
-    snprintf(text, sizeof(text), "device=%s\napi=%u.%u.%u\ndriver_api=%u.%u.%u\npromotion=%s\nshader_int64=%d\nmax_push_constants=%u\nserver=%s\n",
+    snprintf(text, sizeof(text), "device=%s\napi=%u.%u.%u\ndriver_api=%u.%u.%u\npromotion=%s\nshader_int64=%d\nshader_int64_emulated=%d\nmax_push_constants=%u\nserver=%s\n",
              g->name, VK_API_VERSION_MAJOR(g->offered), VK_API_VERSION_MINOR(g->offered), VK_API_VERSION_PATCH(g->offered),
              VK_API_VERSION_MAJOR(g->drv_api), VK_API_VERSION_MINOR(g->drv_api), VK_API_VERSION_PATCH(g->drv_api), promoted ? "on" : "off",
-             g->int64, g->push, VKB_GIT);
+             g->int64, g->int64_emu, g->push, VKB_GIT);
     pthread_mutex_unlock(&gpus_lock);
     snprintf(tmp, sizeof(tmp), "%s.%d.tmp", path, (int)getpid());
     int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
