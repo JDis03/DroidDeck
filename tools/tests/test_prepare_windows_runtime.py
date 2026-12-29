@@ -76,7 +76,7 @@ class WindowsRuntimePreparationTest(unittest.TestCase):
                     mock.patch.object(prepare, 'LOCAL_BUILD_PLUMBING', set()), \
                     mock.patch.object(prepare, 'source_assets', return_value={}), \
                     mock.patch.object(prepare, 'read_gamescope', return_value=({}, {
-                        'GAMESCOPE_REPO': 'repo', 'GAMESCOPE_TAG': 'tag', 'GAMESCOPE_SHA256': 'hash'})), \
+                        'GAMESCOPE_APK_URL': 'url', 'GAMESCOPE_APK_SHA256': 'hash'})), \
                     mock.patch.object(prepare, 'validate_tracked_assets', return_value={}), \
                     mock.patch.object(prepare, 'git', return_value=b''), \
                     mock.patch.object(prepare.runtime, 'record'), mock.patch.object(prepare.runtime, 'verify'), \

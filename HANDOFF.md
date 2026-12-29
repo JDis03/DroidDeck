@@ -49,17 +49,21 @@ Not checked: native sticks on an account that never had ConsolePort.
 
 1. The owner's phone test of MaliBridge 0.5.8 (PR #10) against 0.5.7. PRs #9 and #10 are reviewed, with no blockers.
 2. Publish Nexus on GitHub Releases, launcher included (the owner's decision). `docs/nexus-release.md` says how, and
-   `tools/nexus.sh publicar` prepares the APK. Publishing, tagging and making the key are the owner's own steps. Before the
-   first version: the owner's key (`tools/release/make-nexus-key.sh`); item 6, because the public APK is built from source;
-   item 3; Google's developer registration; and "Send logs", which goes to MaliBridge's author.
-3. Battle.net ignores the Proton picked in Nexus. Honour it, or pin 11-11.10; 11-12.1 failed to start on the owner's
-   phone. Check fresh installs too: `ProtonExtras.VALIDATED_OWN` lists 11-12.1 first. See `choose_tool` and
-   `planned_tool` in `tools/linuxfs/overlay/usr/local/bin/droiddeck-proton-run`. Not reproduced on a copy yet.
+   `tools/nexus.sh publicar` prepares the APK. Publishing and tagging are the owner's own steps. The key exists on the owner's PC
+   and its public fingerprint is in `keystore/nexus-signer.sha256`. Before the first version: the phone test of item 3, a full
+   `publicar` on the owner's PC (item 6), Google's developer registration, and "Send logs", which goes to MaliBridge's author.
+3. Battle.net's Proton, to test on the phone. It ignored the Proton picked in Nexus because only `steam-compatibility` applied the
+   pick, and that runs in a Steam session or after a Proton install. `droiddeck-proton-run` (`app_picks`) now reads it at each
+   launch. New installs get 11-11.10 first and 11-12.1 next to it for WoW Forever+. On a phone where 11-12.1 is the picked
+   Proton, Battle.net now runs on it and may not start: pick 11-11.10 there. WoW opened from Battle.net runs on Battle.net's
+   Proton, so a pick on the WoW tile has no effect.
 4. First run now installs the Linux runtime by itself on Wi-Fi (`RuntimeAutoUpdate.mayRun`). Not tested on a phone yet.
 5. WoW in a window smaller than the session runs at about 1.4 fps (CPU copy). Keep its size equal to the session's.
-6. Decide the gamescope pin in `release.env`; until then `tools/build_local.sh` fails.
+6. `tools/build_local.sh` takes gamescope from MaliBridge 0.5.7's public APK (`tools/gamescope/unpack.sh`), the same bytes the
+   phone runs. The step was tried with the real APK; a full build was not. It also downloads nine packages from Valve's servers
+   (`tools/mangoapp`, `tools/pipewire`), not checked from the cloud.
 
-3, 4 and 5 can be worked on without the phone. The rest needs the owner.
+5 can be worked on without the phone. The rest needs the owner.
 
 ## Working here
 

@@ -10,6 +10,7 @@
       "tools/linuxfs/uruntime.env",
       "tools/linuxfs/unwrap-dwarfs.sh",
       "tools/gamescope/release.env",
+      "tools/gamescope/unpack.sh",
       "tools/wlroots/release.env",
       "tools/mangoapp",
       "tools/msitools",
@@ -23,6 +24,7 @@
     ],
     "outputs": [
       "app/src/main/assets/linuxfs/usr/local/bin/gamescope",
+      "app/src/main/assets/linuxfs/usr/lib/libVkLayer_FROG_gamescope_wsi_aarch64.so",
       "app/src/main/assets/linuxfs/usr/local/lib/droiddeck-vr/droiddeck/bin/linuxarm64/driver_droiddeck.so",
       "app/src/main/assets/linuxfs/usr/local/lib/droiddeck-gpuload/libVkLayer_droiddeck_gpuload.so",
       "app/src/main/assets/linuxfs/usr/local/lib/droiddeck-gpuload/libVkLayer_droiddeck_vramcap.so"

@@ -56,9 +56,8 @@ for tool in curl tar zstd shasum unzip python3 go; do
         exit 1
     fi
 done
-if [[ -f "${repo_root}/tools/gamescope/release.env" \
-        || -f "${repo_root}/tools/droiddeck-esync/release.env" ]] && ! command -v gh >/dev/null 2>&1; then
-    echo "GitHub CLI is required to download the pinned Gamescope and droiddeck-esync release assets." >&2
+if [[ -f "${repo_root}/tools/droiddeck-esync/release.env" ]] && ! command -v gh >/dev/null 2>&1; then
+    echo "GitHub CLI is required to download the pinned droiddeck-esync release assets." >&2
     exit 1
 fi
 
@@ -311,10 +310,9 @@ else
 
     if [[ -f "${repo_root}/tools/gamescope/release.env" ]]; then
         . "${repo_root}/tools/gamescope/release.env"
-        gamescope_archive=$(cached "${GAMESCOPE_SHA256}" gamescope.tzst \
-            bash -c 'gh release download "$0" -R "$1" -p gamescope.tzst -O "$out"' "${GAMESCOPE_TAG}" "${GAMESCOPE_REPO:-${github_repo}}")
-        zstd -dc "${gamescope_archive}" | tar -xf - -C "${linuxfs_dir}"
-        test -f "${linuxfs_dir}/usr/local/bin/gamescope"
+        gamescope_apk=$(cached "${GAMESCOPE_APK_SHA256}" gamescope-malibridge.apk \
+            bash -c 'curl -fsSL --retry 5 --retry-all-errors --connect-timeout 20 -o "$out" "$0"' "${GAMESCOPE_APK_URL}")
+        "${repo_root}/tools/gamescope/unpack.sh" "${gamescope_apk}" "${linuxfs_dir}"
     fi
 
     . "${repo_root}/tools/linuxfs/uruntime.env"

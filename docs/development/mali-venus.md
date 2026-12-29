@@ -255,6 +255,7 @@ Run workflows on the branch being tested:
    `gamescope.tzst` and its SHA256.
 3. Publish component bundles and update their repository, tag and SHA256 pins in
    the corresponding `release.env` before building an APK that fetches them.
+   gamescope is the exception: its two files come from the APK pinned in `tools/gamescope/release.env`.
    Building Venus alone does not rebuild gamescope or the APK.
 4. Push the branch for `.github/workflows/build.yml` to prepare pinned components,
    compile the APK and run Android, Python and native tests. For a configured

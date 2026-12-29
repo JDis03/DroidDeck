@@ -8,14 +8,12 @@ from a verified build manifest). Store engines are omitted (build with skipRust)
 """
 import argparse
 import hashlib
-import io
 import json
 from pathlib import Path, PurePosixPath
 import shutil
 import struct
 import subprocess
 import sys
-import tarfile
 import tempfile
 from zipfile import ZipFile
 
@@ -105,8 +103,8 @@ def check_sources():
             action = 'restaged from current source with LF line endings'
         elif path in {'tools/linuxfs/preload/net.c', 'tools/linuxfs/preload/webhelper.c'}:
             action = 'all three libblsession libraries rebuilt from current source'
-        elif path == 'tools/gamescope/release.env':
-            action = 'current checksum-pinned Gamescope archive replaces donor'
+        elif path in {'tools/gamescope/release.env', 'tools/gamescope/unpack.sh'}:
+            action = 'current checksum-pinned Gamescope replaces donor'
         elif path in {'tools/build_local.sh', 'tools/directaudio/fetch.sh'}:
             action = 'audited download/build cache plumbing; component inputs unchanged'
         elif path == 'app/src/main/cpp/waylandcomp/src/compositor.c':
@@ -141,23 +139,15 @@ def checked_output(relative):
 def read_gamescope(path):
     pins = dict(line.split('=', 1) for line in (ROOT / 'tools/gamescope/release.env').read_text().splitlines()
                 if line and not line.startswith('#'))
-    if runtime.digest(path) != pins['GAMESCOPE_SHA256']:
-        raise ValueError('Gamescope archive checksum does not match tools/gamescope/release.env')
-    data = subprocess.run(['zstd', '-dc', str(path)], capture_output=True, check=True).stdout
-    files = {}
-    with tarfile.open(fileobj=io.BytesIO(data)) as archive:
-        for member in archive:
-            name = member.name.removeprefix('./')
-            validate_relative(name)
-            if member.isdir():
-                continue
-            if not member.isfile():
-                raise ValueError('Gamescope archive contains a non-regular member: ' + name)
-            if name in files:
-                raise ValueError('Duplicate Gamescope archive member: ' + name)
-            files[name] = archive.extractfile(member).read()
-    if set(files) != {'usr/local/bin/gamescope'}:
-        raise ValueError('Unexpected Gamescope archive payload: ' + ', '.join(files))
+    if runtime.digest(path) != pins['GAMESCOPE_APK_SHA256']:
+        raise ValueError('Gamescope APK checksum does not match tools/gamescope/release.env')
+    wanted = {'usr/local/bin/gamescope': pins['GAMESCOPE_SHA256'],
+              'usr/lib/libVkLayer_FROG_gamescope_wsi_aarch64.so': pins['GAMESCOPE_LAYER_SHA256']}
+    with ZipFile(path) as apk:
+        files = {name: apk.read('assets/linuxfs/' + name) for name in wanted}
+    for name, data in files.items():
+        if hashlib.sha256(data).hexdigest() != wanted[name]:
+            raise ValueError('Gamescope file does not match tools/gamescope/release.env: ' + name)
     return files, pins
 
 
@@ -289,8 +279,7 @@ def prepare(apk, rebuilt_dir, gamescope, llvm_strip=None, rebuilt_vr=None, vk_in
                                            for name in sorted(LOCAL_ANDROID_SOURCES)
                                            if (ROOT / name).is_file()},
         'stores': 'omitted; use -PskipRust=true',
-        'gamescope': {'repo': pins['GAMESCOPE_REPO'], 'tag': pins['GAMESCOPE_TAG'],
-                      'archive_sha256': pins['GAMESCOPE_SHA256']},
+        'gamescope': {'url': pins['GAMESCOPE_APK_URL'], 'apk_sha256': pins['GAMESCOPE_APK_SHA256']},
         'tracked_files_verified': tracked,
         'vr_build': vr_manifest,
         'outputs': {name: {'origin': origins[name], 'sha256': hashlib.sha256(data).hexdigest()}
@@ -313,7 +302,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--apk', type=Path, default=ROOT / 'build/windows-setup/DroidDeck-PR.732-bdf876d.apk')
     parser.add_argument('--rebuilt-linuxfs', type=Path, default=ROOT / 'build/windows-setup/rebuilt-linuxfs')
-    parser.add_argument('--gamescope', type=Path, default=ROOT / 'build/windows-setup/gamescope.tzst')
+    parser.add_argument('--gamescope', type=Path, default=ROOT / 'build/windows-setup/gamescope.apk')
     parser.add_argument('--llvm-strip', type=Path, default=Path.home() /
                         'AppData/Local/Android/Sdk/ndk/27.3.13750724/toolchains/llvm/prebuilt/windows-x86_64/bin/llvm-strip.exe')
     parser.add_argument('--rebuilt-vr', type=Path, help='Reuse a VR build with vr-build.json; default rebuilds in Docker')
