@@ -13,7 +13,7 @@ lives in a local server that is not in this repo; this file copies what another 
 | MaliBridge 0.5.7 | PR #7 | the owner has not decided whether it stays |
 | DXVK 3.2.1 | PR #6, and PR #1 of JDis03/dxvk | in-game comparison pending; needs a published dxvk release first |
 | ForeverTouch updater, `nexus.sh` phone search | PRs #4 and #5 | their commits are already in the base; the owner has not said to close them |
-| Publishing Nexus and its updates | branch `claude/project-thread-3n6k0g`, draft PR | written, not built; nothing published |
+| Publishing Nexus and its updates | `claude/project-thread-3n6k0g` (PR #11) | written, not built; nothing published |
 | Older single-screen attempt | PR #2 | do not merge |
 | "Touch and hold" choice for the touchpad | `feat/touchpad-hold-right-click` | one commit on an old upstream `main`, not in Nexus |
 
