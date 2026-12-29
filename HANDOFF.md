@@ -11,6 +11,7 @@ lives in a local server that is not in this repo; this file copies what another 
 | Nexus itself (base for all new work) | `claude/project-thread-650wmk` (PR #1), called `nexus-pr1` on the owner's PC | current |
 | "WoW touch" on-screen controls | `agy/controles-wow` (PR #8) | on the owner's phone, waiting for his in-game test |
 | MaliBridge 0.5.7 | PR #7 | the owner has not decided whether it stays |
+| MaliBridge 0.5.8 | PR #10, on top of PR #7's commit | APK not built yet, nothing run on a phone; it turns Performance Plus on, and WoW has no Steam id, so it does not turn itself off after a crash |
 | DXVK 3.2.1 | PR #6, and PR #1 of JDis03/dxvk | in-game comparison pending; needs a published dxvk release first |
 | ForeverTouch updater, `nexus.sh` phone search | PRs #4 and #5 | their commits are already in the base; the owner has not said to close them |
 | Older single-screen attempt | PR #2 | do not merge |
