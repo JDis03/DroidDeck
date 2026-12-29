@@ -9,7 +9,7 @@ lives in a local server that is not in this repo; this file copies what another 
 | What | Branch | State |
 | --- | --- | --- |
 | Nexus itself (base for all new work) | `claude/project-thread-650wmk` (PR #1), called `nexus-pr1` on the owner's PC | current |
-| "WoW touch" on-screen controls | `agy/controles-wow` (PR #8) | on the owner's phone, waiting for his in-game test |
+| "WoW touch" on-screen controls | merged (PR #8) | tested in game by the owner on 2026-12-29: works |
 | MaliBridge 0.5.7 | PR #7 | the owner has not decided whether it stays |
 | DXVK 3.2.1 | PR #6, and PR #1 of JDis03/dxvk | in-game comparison pending; needs a published dxvk release first |
 | ForeverTouch updater, `nexus.sh` phone search | PRs #4 and #5 | their commits are already in the base; the owner has not said to close them |
@@ -18,7 +18,7 @@ lives in a local server that is not in this repo; this file copies what another 
 
 `main` follows upstream DroidDeck. Do not base Nexus work on it.
 
-The owner's phone runs `agy/controles-wow` with MaliBridge 0.5.7 and DXVK 3.2.1. That build comes from the local branch
+The owner's phone runs the base with MaliBridge 0.5.7 and DXVK 3.2.1. That build comes from the local branch
 `prueba/controles-wow`, which is never pushed: its MaliBridge commit exists only on the owner's PC. PRs #6 and #7 hold
 the public version of those two parts.
 
@@ -39,11 +39,11 @@ Code: `input/WowTouchPreset.kt`; tests: `WowTouchPresetTest.kt` (also renders a 
   keys again, it must still recognise the versions stored before.
 - Physical controller play must stay as it is.
 
-Not checked: the four controls in game, and native sticks on an account that never had ConsolePort.
+Not checked: native sticks on an account that never had ConsolePort.
 
 ## Next, in order
 
-1. The owner's test of sticks, hand, auto-run and ESC. When he says it is good, merge `agy/controles-wow` into the base.
+1. The owner's phone test of MaliBridge 0.5.8 (PR #10) against 0.5.7. PRs #9 and #10 are reviewed, with no blockers.
 2. In-app updates. The updater exists (`update/MaliUpdater.kt`) but is off (`DROIDDECK_APP_UPDATES=0`). Blocked: the owner
    has not said where to publish the APK. A public APK would expose the private launcher inside it.
 3. Battle.net ignores the Proton picked in Nexus. Honour it, or pin 11-11.10; 11-12.1 failed to start on the owner's

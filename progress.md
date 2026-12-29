@@ -1,3 +1,8 @@
+## 2026-12-29 16:35 — nexus
+**Summary**: The user tested the WoW touch controls in game and they work; merged PR #8 into nexus-pr1. The 0.5.8 test APK (b2fd14cf2) is still not installed: waiting for his word.
+**Verified**: WowTouchPresetTest and InputSettingsTest pass on the merged base; user's report for the in-game test.
+**Completed**: none
+---
 ## 2026-12-29 10:29 — nexus
 **Summary**: Reviewed DroidDeck PRs #9 (WoW settings before its first Battle.net start) and #10 (MaliBridge 0.5.8), opened by the owner's other agent. No blockers in either; reviews posted on the PRs. Built a test APK with #6, #8, #9 and #10; not installed.
 **Verified**: PR #9: 186 Python tests and 40,000 damaged product.db files, no exception escaped. PR #10: archive downloaded, sha256 and contents match; 32 Python tests pass on its branch; combined APK built with NDK and Docker, versions read from the APK; 133 app tests pass. Phone not connected, nothing run in game.
@@ -141,9 +146,4 @@
 ## 2026-12-21 09:05 — nexus
 **Summary**: N2 done: WoW-only Library (WowOnlyLibrary in LibraryPage.kt) shows Battle.net + WoW Forever+ entries/tabs only, no All tab or manager; core/WowOnly switch with droiddeck.fullApp for tests.
 **Verified**: Unit tests pass: WowOnlyLibraryTest 4, LibraryVisibilityTest 12 (incl. new Compose test aWowOnlyBuildShowsTheBattleNetAndWowForeverTabsAlone), LibraryEntriesTest 20, GamesClientTagTest 4, OnboardingTest 9; assembleDebug RC=0. Not installed on the phone yet.
-**Completed**: none
----
-## 2026-12-21 09:02 — nexus
-**Summary**: N1 done: WoW-only build flag BuildConfig.WOW_ONLY; first run skips Steam client step/prefetch and no longer auto-starts Steam. Commit on nexus-pr1.
-**Verified**: OnboardingTest + ProtonMenu*Test pass (31 tests incl. new aWowOnlyBuildHasNoSteamStep); assembleDebug RC=0; runtime_inputs apk verified; generated BuildConfig WOW_ONLY=true. Not installed on the phone and not tested on a fresh install.
 **Completed**: none
