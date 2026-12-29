@@ -9,7 +9,7 @@ lives in a local server that is not in this repo; this file copies what another 
 | What | Branch | State |
 | --- | --- | --- |
 | Nexus itself (base for all new work) | `claude/project-thread-650wmk` (PR #1), called `nexus-pr1` on the owner's PC | current |
-| "WoW touch" on-screen controls | `agy/controles-wow` | on the owner's phone, waiting for his in-game test |
+| "WoW touch" on-screen controls | `agy/controles-wow` (PR #8) | on the owner's phone, waiting for his in-game test |
 | MaliBridge 0.5.7 | PR #7 | the owner has not decided whether it stays |
 | DXVK 3.2.1 | PR #6, and PR #1 of JDis03/dxvk | in-game comparison pending; needs a published dxvk release first |
 | ForeverTouch updater, `nexus.sh` phone search | PRs #4 and #5 | their commits are already in the base; the owner has not said to close them |
@@ -32,7 +32,7 @@ Code: `input/WowTouchPreset.kt`; tests: `WowTouchPresetTest.kt` (also renders a 
 - It is the default on a fresh WoW-only install. On an existing one it is only added to the list.
 - The sticks are the game's own analog LS/RS. Keys (WASD, arrows) were tried and made walking bad.
 - The buttons send keys: jump = Space, hand = `F`, auto-run = Num Lock, ESC = Escape. ForeverTouch binds `F` to interact
-  (its branch `claude/tecla-interactuar`), so players set up nothing.
+  (its PR #22, `claude/tecla-interactuar`), so players set up nothing.
 - Icons are ConsolePort 3.3.20 art (Artistic License 2.0, notice included), referenced by `image` name. Do not add new
   `InputButtonIcons` codes: an older build rejects the whole input library when it reads an unknown one.
 - `upgrade()` moves a stored preset to the new version only when the player did not edit it. If you change positions or
