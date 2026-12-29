@@ -25,6 +25,9 @@ the public version of those two parts.
 The addon is a separate public repo, JDis03/ForeverTouch, with its own `HANDOFF.md`. The Forever Plus launcher is
 private: never copy its source into this repo.
 
+ForeverTouch's PR #15 publishes its first release, which Nexus's updater and the launcher download from. Merge it only when
+the owner says "publica".
+
 ## "WoW touch"
 
 Code: `input/WowTouchPreset.kt`; tests: `WowTouchPresetTest.kt` (also renders a preview).
@@ -32,7 +35,7 @@ Code: `input/WowTouchPreset.kt`; tests: `WowTouchPresetTest.kt` (also renders a 
 - It is the default on a fresh WoW-only install. On an existing one it is only added to the list.
 - The sticks are the game's own analog LS/RS. Keys (WASD, arrows) were tried and made walking bad.
 - The buttons send keys: jump = Space, hand = `F`, auto-run = Num Lock, ESC = Escape. ForeverTouch binds `F` to interact
-  (its PR #22, `claude/tecla-interactuar`), so players set up nothing.
+  (in its `main` since 2026-12-29), so players set up nothing.
 - Icons are ConsolePort 3.3.20 art (Artistic License 2.0, notice included), referenced by `image` name. Do not add new
   `InputButtonIcons` codes: an older build rejects the whole input library when it reads an unknown one.
 - `upgrade()` moves a stored preset to the new version only when the player did not edit it. If you change positions or

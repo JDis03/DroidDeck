@@ -1,3 +1,8 @@
+## 2026-12-29 16:43 — nexus
+**Summary**: Updated Nexus's HANDOFF.md after the ForeverTouch stack was merged, so the owner's other agent can continue. PRs #9 and #10 stay open; the 0.5.8 test APK is not installed.
+**Verified**: Documentation only; no code changed or tests run in this session.
+**Completed**: none
+---
 ## 2026-12-29 16:35 — nexus
 **Summary**: The user tested the WoW touch controls in game and they work; merged PR #8 into nexus-pr1. The 0.5.8 test APK (b2fd14cf2) is still not installed: waiting for his word.
 **Verified**: WowTouchPresetTest and InputSettingsTest pass on the merged base; user's report for the in-game test.
@@ -141,9 +146,4 @@
 ## 2026-12-21 09:08 — nexus
 **Summary**: N3 done: WoW-only side rail = Library, Downloads, Settings, Updates (NavTabs.WOW_TABS fixed order, no More, no MaliBridge library tab); opens on Library. N1-N3 committed on nexus-pr1; not yet on the phone (ADB offline).
 **Verified**: NavTabsTest 20 (incl. new aWowOnlyBuildHasLibraryDownloadsSettingsAndUpdatesAlone), MbLibraryRailTest 3, NavigationSelectionTest 4, UpdatesRailIconTest 2 all pass; assembleDebug RC=0; runtime_inputs apk verified; APK carries ForeverPlus exe sha 5d220acb. adb install not done: device 127.0.0.1:15555 not found.
-**Completed**: none
----
-## 2026-12-21 09:05 — nexus
-**Summary**: N2 done: WoW-only Library (WowOnlyLibrary in LibraryPage.kt) shows Battle.net + WoW Forever+ entries/tabs only, no All tab or manager; core/WowOnly switch with droiddeck.fullApp for tests.
-**Verified**: Unit tests pass: WowOnlyLibraryTest 4, LibraryVisibilityTest 12 (incl. new Compose test aWowOnlyBuildShowsTheBattleNetAndWowForeverTabsAlone), LibraryEntriesTest 20, GamesClientTagTest 4, OnboardingTest 9; assembleDebug RC=0. Not installed on the phone yet.
 **Completed**: none

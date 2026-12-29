@@ -12,3 +12,8 @@
 **Summary**: N1 done: WoW-only build flag BuildConfig.WOW_ONLY; first run skips Steam client step/prefetch and no longer auto-starts Steam. Commit on nexus-pr1.
 **Verified**: OnboardingTest + ProtonMenu*Test pass (31 tests incl. new aWowOnlyBuildHasNoSteamStep); assembleDebug RC=0; runtime_inputs apk verified; generated BuildConfig WOW_ONLY=true. Not installed on the phone and not tested on a fresh install.
 **Completed**: none
+---
+## 2026-12-21 09:05 — nexus
+**Summary**: N2 done: WoW-only Library (WowOnlyLibrary in LibraryPage.kt) shows Battle.net + WoW Forever+ entries/tabs only, no All tab or manager; core/WowOnly switch with droiddeck.fullApp for tests.
+**Verified**: Unit tests pass: WowOnlyLibraryTest 4, LibraryVisibilityTest 12 (incl. new Compose test aWowOnlyBuildShowsTheBattleNetAndWowForeverTabsAlone), LibraryEntriesTest 20, GamesClientTagTest 4, OnboardingTest 9; assembleDebug RC=0. Not installed on the phone yet.
+**Completed**: none
