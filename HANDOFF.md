@@ -58,7 +58,7 @@ Not checked: native sticks on an account that never had ConsolePort.
    `steam-compatibility` applied the pick, and that runs in a Steam session or after a Proton install. `droiddeck-proton-run`
    (`app_picks`) now reads it at each launch. Battle.net and WoW start on 11-12.1 on the owner's phone (one session of about 8
    minutes, 2026-12-29); an earlier note here that they did not was a misreading. That session converted the prefix to 11-12.1's
-   format, so his pick must stay on 11-12.1. A converted prefix goes back to 11-11.x only on Battle.net's own pick, with a warning
+   format, so that pick must stay on 11-12.1. A converted prefix goes back to 11-11.x only on Battle.net's own pick, with a warning
    (`converted_prefix_tool`). New installs get 11-12.1, the owner's choice of 2026-12-18, which WoW Forever+ needs too. WoW opened
    from Battle.net runs on Battle.net's Proton, so a pick on the WoW tile has no effect.
 4. First run now installs the Linux runtime by itself on Wi-Fi (`RuntimeAutoUpdate.mayRun`). Not tested on a phone yet.
