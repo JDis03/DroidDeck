@@ -1,5 +1,5 @@
 """Nexus: droiddeck-proton-run --tool NAME runs the launch on that Proton when it is installed (WoW Forever+ on
-DroidDeck-Proton 11-12.1, ForeverPlusBundle.PROTON), and otherwise keeps its own choice. A launch with no Steam game behind it
+DroidDeck-Proton 11-19.12, ForeverPlusBundle.PROTON), and otherwise keeps its own choice. A launch with no Steam game behind it
 (Battle.net) runs on the Proton picked in the app."""
 import json
 import os
@@ -65,7 +65,7 @@ class AppPickTest(unittest.TestCase):
             '"compatibilitytools" { "compat_tools" { "DroidDeck-Proton-%s" { "install_path" "." "display_name" "DroidDeck-Proton %s" '
             '"from_oslist" "windows" "to_oslist" "linux" } } }' % (version, version))
         (tool / "toolmanifest.vdf").write_text('"manifest" { "version" "2" "commandline" "/proton %verb%" }')
-        writes = "11.0-100" if version == "11-12.1" else "GE-Proton11-11"
+        writes = "11.0-100" if version in ("11-12.1", "11-19.12") else "GE-Proton11-11"
         (tool / "proton").write_text('#!/bin/sh\nCURRENT_PREFIX_VERSION="%s"\nexit 0\n' % writes)
         (tool / "proton").chmod(0o755)
         subprocess.run([sys.executable, str(BIN / "steam-compatibility"), str(self.steam)], env=self.env(), check=True, capture_output=True)
@@ -89,7 +89,13 @@ class AppPickTest(unittest.TestCase):
         self.assertIsNotNone(found, done.stderr)
         return found.groups()
 
-    def test_a_fresh_install_runs_battlenet_on_the_default_also_with_the_launchers_proton_next_to_it(self):
+    def test_a_fresh_install_runs_battlenet_on_the_default_and_a_second_proton_does_not_move_it(self):
+        self.install("11-12.1")
+        self.assertEqual(self.launch()[0], "11-12.1")
+        self.install("11-11.10")
+        self.assertEqual(self.launch()[0], "11-12.1")
+
+    def test_a_phone_that_started_on_11_11_10_stays_there_with_the_launchers_proton_next_to_it(self):
         self.install("11-11.10")
         self.assertEqual(self.launch()[0], "11-11.10")
         self.install("11-12.1")
@@ -124,51 +130,73 @@ class AppPickTest(unittest.TestCase):
         self.assertEqual(tool, "11-11.10")
         self.assertIn("DroidDeck-Proton 11-9.1, is not installed here and was not used", why)
 
-    def test_a_pick_that_would_convert_an_existing_prefix_is_not_used_and_the_player_is_told(self):
-        self.install("11-11.10")
-        self.install("11-12.1")
-        self.prefix_made_by("GE-Proton11-11")
-        for pick in (self.pick_for_battlenet, self.pick):
-            with self.subTest(pick.__name__):
-                pick("11-12.1")
-                tool, why = self.launch()
-                self.assertEqual(tool, "11-11.10")
-                self.assertIn("DroidDeck-Proton-11-12.1, your ", why)
-                self.assertIn("no way back", why)
-                (self.compat / "games.json").unlink(missing_ok=True)
-        note = json.loads((self.compat / "replaced.json").read_text())["games"][BATTLENET]["proton"]
-        self.assertEqual((note["title"], note["pick"], note["to"], note["reason"]),
-                         ("Battle.net", "DroidDeck-Proton-11-12.1", "DroidDeck-Proton-11-11.10", "prefix"))
+    def note(self):
+        try:
+            return json.loads((self.compat / "replaced.json").read_text())["games"][BATTLENET]["proton"]
+        except FileNotFoundError:
+            return None
 
-    def test_the_prefix_is_kept_too_after_steam_compatibility_applied_the_pick(self):
+    def test_a_pick_moves_an_existing_battlenet_on_to_11_12_1(self):
         self.install("11-11.10")
         self.install("11-12.1")
         self.prefix_made_by("GE-Proton11-11")
-        self.pick_for_battlenet("11-12.1")
-        self.install("11-11.11")
         self.assertEqual(self.launch()[0], "11-11.10")
-
-    def test_a_new_prefix_and_a_converted_one_follow_the_pick(self):
-        self.install("11-11.10")
-        self.install("11-11.11")
-        self.install("11-12.1")
         self.pick_for_battlenet("11-12.1")
         self.assertEqual(self.launch(), ("11-12.1", "your pick for it in the app"))
-        self.prefix_made_by("11.0-100")
-        self.assertEqual(self.launch()[0], "11-12.1")
-        self.pick_for_battlenet("11-11.10")
-        self.assertEqual(self.launch()[0], "11-11.10")
-        self.prefix_made_by("GE-Proton11-11")
-        self.pick_for_battlenet("11-11.11")
-        self.assertEqual(self.launch(), ("11-11.11", "your pick for it in the app"))
-        self.assertFalse((self.compat / "replaced.json").exists())
+        self.assertIsNone(self.note())
 
-    def test_a_launch_that_names_its_proton_or_has_no_other_is_not_held(self):
-        self.install("11-12.1")
-        self.prefix_made_by("GE-Proton11-11")
-        self.assertEqual(self.launch()[0], "11-12.1")
+    def test_a_converted_prefix_goes_back_only_on_battlenets_own_pick_and_the_player_is_warned(self):
         self.install("11-11.10")
-        self.assertEqual(self.launch("--tool", "DroidDeck-Proton-11-12.1")[0], "11-12.1")
+        self.install("11-12.1")
+        self.prefix_made_by("11.0-100")
+        self.pick("11-11.10")
+        for unasked in ("the general pick", "the default"):
+            with self.subTest(unasked):
+                tool, why = self.launch()
+                self.assertEqual(tool, "11-12.1")
+                self.assertIn("DroidDeck-Proton-11-11.10, ", why)
+                (self.compat / "request.json").unlink(missing_ok=True)
+        note = self.note()
+        self.assertEqual((note["title"], note["pick"], note["to"], note["reason"]),
+                         ("Battle.net", "DroidDeck-Proton-11-11.10", "DroidDeck-Proton-11-12.1", "prefix"))
+        self.pick_for_battlenet("11-11.10")
+        tool, why = self.launch()
+        self.assertEqual(tool, "11-11.10")
+        self.assertTrue(why.startswith("your pick for it in the app; "), why)
+        self.assertEqual((self.note()["to"], self.note()["reason"]), ("DroidDeck-Proton-11-11.10", "prefix_back"))
+        self.install("11-11.11")  # steam-compatibility writes the pick into config.vdf
+        self.assertEqual(self.launch()[0], "11-11.10")
+        self.pick_for_battlenet("11-12.1")
+        self.assertEqual(self.launch(), ("11-12.1", "your pick for it in the app"))
+
+    def test_a_converted_prefix_runs_on_the_only_proton_there_is_or_the_one_the_launch_names(self):
+        self.install("11-11.10")
+        self.prefix_made_by("11.0-100")
+        self.assertEqual(self.launch()[0], "11-11.10")
+        self.install("11-12.1")
+        self.assertEqual(self.launch("--tool", "DroidDeck-Proton-11-11.10")[0], "11-11.10")
+
+    def test_battlenet_moves_to_11_19_12_once_it_is_installed_unless_the_player_picked_another(self):
+        self.install("11-11.10")
+        self.prefix_made_by("GE-Proton11-11")
+        self.assertEqual(self.launch()[0], "11-11.10")
+        self.install("11-19.12")
+        self.assertEqual(self.launch(), ("11-19.12", "Nexus's Proton for it"))
+        self.assertIsNone(self.note())
+        self.assertEqual(self.launch(prefix="2596113180")[0], "11-11.10")  # another program keeps the default
+        self.pick("11-11.10")
+        self.assertEqual(self.launch(), ("11-11.10", "your general pick in the app"))
+        self.pick_for_battlenet("11-19.12")
+        self.assertEqual(self.launch(), ("11-19.12", "your pick for it in the app"))
+        self.pick_for_battlenet("11-11.10")
+        self.assertEqual(self.launch(), ("11-11.10", "your pick for it in the app"))
+
+    def test_battlenet_stays_on_a_pick_of_11_12_1(self):
+        self.install("11-12.1")
+        self.pick_for_battlenet("11-12.1")
+        self.prefix_made_by("11.0-100")
+        self.install("11-19.12")  # steam-compatibility writes the pick into config.vdf
+        self.assertEqual(self.launch(), ("11-12.1", "your pick for it in the app"))
 
     def test_unreadable_pick_files_do_not_stop_the_launch(self):
         self.install("11-11.10")

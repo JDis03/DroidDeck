@@ -57,6 +57,7 @@ object ReplacedNotice {
             "unvalidated" -> R.string.compat_replaced_unvalidated
             "pipeline_library" -> R.string.compat_replaced_pipeline
             "prefix" -> R.string.compat_replaced_prefix
+            "prefix_back" -> R.string.compat_replaced_prefix_back
             else -> R.string.compat_replaced_proton
         }
     }

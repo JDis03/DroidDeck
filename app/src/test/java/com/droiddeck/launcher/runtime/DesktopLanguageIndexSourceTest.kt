@@ -55,8 +55,8 @@ class DesktopLanguageIndexSourceTest {
         assertTrue(tunnels.toString(), tunnels.any { host -> DownloadSource.MIRRORS.any { it.host == host } })
     }
 
-    @Test fun indexIsFetchedOnlyFromGithubInMirrorMode() {
+    @Test fun indexIsFetchedOnlyFromDroidDecksOwnHostsInMirrorMode() {
         assertNull(DesktopLanguage.fetchIndex(base))
-        assertEquals(listOf("github.com"), tunnels.toList())
+        assertEquals(listOf("github.com", "gitlab.com"), tunnels.toList())
     }
 }

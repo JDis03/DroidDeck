@@ -50,7 +50,7 @@ object ForeverPlusBundle {
      * installs it on its own when this build carries the launcher ([protonToInstall]); droiddeck-proton-run uses it when it is
      * installed and otherwise keeps its own choice.
      */
-    const val PROTON = "DroidDeck-Proton-11-12.1"
+    const val PROTON = "DroidDeck-Proton-11-19.12"
 
     /** The command that opens the launcher (session program and arguments). */
     fun args(): List<String> = listOf("--prefix", APP_ID.toString(), "--tool", PROTON, GUEST_EXE)

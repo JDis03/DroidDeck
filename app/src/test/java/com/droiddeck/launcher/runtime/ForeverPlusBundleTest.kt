@@ -47,7 +47,7 @@ class ForeverPlusBundleTest {
         )
         val command = NoSteamLaunch.command(game, null)!!
         assertEquals(NoSteamLaunch.PROTON_RUN, command.program)
-        assertEquals(listOf("--prefix", "2596113180", "--tool", "DroidDeck-Proton-11-12.1", "/usr/local/lib/droiddeck/foreverplus/ForeverPlus-Mali.exe"), command.args)
+        assertEquals(listOf("--prefix", "2596113180", "--tool", "DroidDeck-Proton-11-19.12", "/usr/local/lib/droiddeck/foreverplus/ForeverPlus-Mali.exe"), command.args)
         assertEquals("2596113180", NoSteamLaunch.scope(game))
         assertEquals("2596113180", game.profileKey)
         assertEquals(GameRemoval.Kind.LAUNCHER, GameRemoval.kind(game))
@@ -55,8 +55,10 @@ class ForeverPlusBundleTest {
 
     @Test fun itsProtonIsInstalledOnlyWhenTheBuildCarriesTheLauncherAndItIsMissing() {
         val key = com.droiddeck.launcher.session.ProtonExtras::versionKey
-        assertEquals("DroidDeck-Proton-11-12.1", ForeverPlusBundle.protonToInstall(true, listOf("DroidDeck-Proton-11-11.10"), key))
-        assertNull(ForeverPlusBundle.protonToInstall(true, listOf("DroidDeck-Proton-11-11.10", "DroidDeck-Proton 11-12.1"), key))
+        assertEquals("DroidDeck-Proton-11-19.12", ForeverPlusBundle.protonToInstall(true, listOf("DroidDeck-Proton-11-11.10"), key))
+        assertNull(ForeverPlusBundle.protonToInstall(true, listOf("DroidDeck-Proton-11-11.10", "DroidDeck-Proton 11-19.12"), key))
+        // a phone with the build an earlier Nexus used gets the new one too
+        assertEquals("DroidDeck-Proton-11-19.12", ForeverPlusBundle.protonToInstall(true, listOf("DroidDeck-Proton 11-12.1"), key))
         assertNull(ForeverPlusBundle.protonToInstall(false, listOf("DroidDeck-Proton-11-11.10"), key))
     }
 

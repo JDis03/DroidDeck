@@ -171,7 +171,8 @@ class DownloaderResumeTest {
         val url = "https://api.github.com/repos/GloriousEggroll/proton-ge-custom/releases"
         assertEquals(listOf(url), DownloadSource.candidates(url))
         val catalog = "https://raw.githubusercontent.com/Droid-Deck/DroidDeck-CI/main/catalog.json"
-        assertEquals(listOf(catalog), DownloadSource.candidates(catalog))
+        // never through a mirror; DroidDeck's own GitLab is the only other source
+        assertEquals(DownloadSource.withBackup(catalog), DownloadSource.candidates(catalog))
     }
 
 

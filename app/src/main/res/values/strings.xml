@@ -243,7 +243,8 @@
     <string name="compat_replaced_removed">%1$s: %2$s is not installed any more, so it starts on %3$s. The first start after switching Proton is slower, once.</string>
     <string name="compat_replaced_missing">%1$s: the Proton you picked (%2$s) is not installed, so it starts on %3$s. The first start after switching Proton is slower, once.</string>
     <string name="compat_replaced_unvalidated">%1$s: %2$s is a build MaliBridge has not tested, so it starts on %3$s. Pick it again in the game\'s Properties to keep it. The first start after switching Proton is slower, once.</string>
-    <string name="compat_replaced_prefix">%1$s: the Proton you picked (%2$s) would convert its files with no way back, so it stays on %3$s.</string>
+    <string name="compat_replaced_prefix">%1$s stays on %3$s: its files are in that Proton\'s format, and %2$s may not open them.</string>
+    <string name="compat_replaced_prefix_back">%1$s: a newer Proton converted its files, and %2$s may not open them. It is used because you picked it. If it does not start, pick the newer one again.</string>
     <string name="compat_replaced_layer">%1$s: the %2$s you picked cannot run on this GPU (%3$s), so this launch uses %4$s. Your pick is kept.</string>
     <string name="compat_replaced_layer_update">%1$s: after the Proton update, the %2$s you picked cannot run on this GPU (%3$s), so %4$s is used.</string>
     <string name="compat_replaced_layer_missing">%1$s: the %2$s you picked is not on this device any more, so %4$s is used.</string>

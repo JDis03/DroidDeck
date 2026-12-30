@@ -24,6 +24,7 @@ object ProtonExtras {
     private const val RELEASE_PAGE_SIZE = 15
     private const val RELEASES = "https://api.github.com/repos/%s/releases?per_page=$RELEASE_PAGE_SIZE&page=%d"
     private const val RELEASE_PAGES = 5
+    private const val REPOSITORY = "https://api.github.com/repos/%s"
     private const val RELEASE_TAG = "https://api.github.com/repos/%s/releases/tags/%s"
     /** The version picker's list: every release of a tool (proton-cachyos 10.0 ARM64 is ~30 releases back). */
     private const val RELEASES_ALL = "https://api.github.com/repos/%s/releases?per_page=100"
@@ -61,11 +62,12 @@ object ProtonExtras {
      * player's games on it and deleted 11-11.x, and the first player who got it lost most of his games). Written to the guest
      * (/etc/droiddeck/proton-validated, see SessionFiles) for steam-compatibility and droiddeck-proton-extra, which carry the
      * same list as a fallback (tools/tests/test_proton_pin.py checks all three). 11-11.10: G925 tablet 11-04; 11-11.11: 11-11.10
-     * plus one 32-bit loader fix, same GE-Proton11-11 base and prefix version, player logs on Mali run games on it. Nexus adds
-     * 11-12.1, last: WoW Forever+ asks for it by name and the app installs it for that (ForeverPlusBundle.PROTON); Battle.net did
-     * not start on it on the owner's phone, so it is not the default.
+     * plus one 32-bit loader fix, same GE-Proton11-11 base and prefix version, player logs on Mali run games on it. Nexus puts
+     * 11-19.12 first (the owner's choice, 2026-12-30): WoW Forever+ asks for it by name (ForeverPlusBundle.PROTON), WoW used about a
+     * quarter less CPU on it than on 11-12.1 on the owner's phone, and it is the only one DroidDeck's GitLab has. 11-12.1, the
+     * default before, writes the same prefix version (11.0-100).
      */
-    val VALIDATED_OWN = listOf("DroidDeck-Proton-11-11.10", "DroidDeck-Proton-11-11.11", "DroidDeck-Proton-11-12.1")
+    val VALIDATED_OWN = listOf("DroidDeck-Proton-11-19.12", "DroidDeck-Proton-11-12.1", "DroidDeck-Proton-11-11.10", "DroidDeck-Proton-11-11.11")
     const val VALIDATED_GUEST_FILE = "etc/droiddeck/proton-validated"
     /** The folders of imported builds, for the guest's Steam menu names (SessionFiles.writeImportedProtons). */
     const val IMPORTED_GUEST_FILE = "etc/droiddeck/proton-imported"
@@ -856,8 +858,10 @@ object ProtonExtras {
         }
     }): ReleaseFetch? = releasesResult(tool, fetch, stopAtStable = false)
 
-    internal fun releaseGone(tool: Tool, tag: String): Boolean =
-        Downloader.gone(RELEASE_TAG.format(Locale.ROOT, tool.repo, java.net.URLEncoder.encode(tag, "UTF-8").replace("+", "%20"))) == true
+    /** A release counts as withdrawn only while its repository itself answers: on 2026-12-28 all of Droid-Deck's became 404. */
+    internal fun releaseGone(tool: Tool, tag: String, gone: (String) -> Boolean? = Downloader::gone): Boolean =
+        gone(RELEASE_TAG.format(Locale.ROOT, tool.repo, java.net.URLEncoder.encode(tag, "UTF-8").replace("+", "%20"))) == true &&
+            gone(REPOSITORY.format(Locale.ROOT, tool.repo)) == false
 
     private fun releasesResult(tool: Tool, fetch: (Int) -> JSONArray?, stopAtStable: Boolean): ReleaseFetch? {
         val all = fetch(1) ?: return null

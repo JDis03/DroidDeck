@@ -1690,7 +1690,7 @@ def x86_local_tools(steam_root):
 
 
 REPLACED_FILE = "replaced.json"
-WARN_REASONS = ("pipeline_library",)  # a pick that is kept and warned about, not replaced
+WARN_REASONS = ("pipeline_library", "prefix_back")  # a pick that is kept and warned about, not replaced
 PIPELINE_BROKEN = re.compile(r"(?i)proton-cachyos[-_ ]?v?10")
 REPLACED_CLAUSE = {
     "x86": "cannot run on this device: it has no ARM64 build",
@@ -1698,7 +1698,8 @@ REPLACED_CLAUSE = {
     "removed": "is not installed any more",
     "not_installed": "is not installed",
     "unvalidated": "is a build MaliBridge did not validate",
-    "prefix": "would convert its prefix with no way back",
+    "prefix": "may not take its prefix, which a newer Proton converted",
+    "prefix_back": "may not take its prefix, which a newer Proton converted",
 }
 
 
@@ -1748,7 +1749,7 @@ def replaced_line(app, title, item):
     what = {"proton": "Proton", "dxvk": "DXVK", "vkd3d": "VKD3D-Proton"}.get(item.get("what", "proton"), "pick")
     who = "default" if app == "0" else "app %s%s" % (app, " (%s)" % title if title and title != app else "")
     clause = REPLACED_CLAUSE.get(item["reason"], "cannot be used here")
-    if item["reason"] == "pipeline_library":
+    if item["reason"] in WARN_REASONS:
         return "%s: your pick %s %s; it is used because you picked it" % (who, item["pick"], clause)
     return "%s: your pick %s%s %s; it runs on %s instead (pick another in Properties > Compatibility)" % (
         who, item["pick"], " (x86)" if item["reason"] == "x86" else "", clause, item["to"]) if what == "Proton" else \
@@ -4733,10 +4734,11 @@ def build_key(name):
 # starts new titles and moves titles on (release prep T11: the build tested most), the others are validated
 # and kept when a title is on them. 11-11.10: tested on a G925 tablet (11-04). 11-11.11:
 # 11-11.10 plus one 32-bit loader fix, same GE-Proton11-11 base and prefix version; player logs on Mali run games on it
-# (a player log, a player log, a player log). Nexus adds 11-12.1 last: WoW Forever+ asks for it by name (ForeverPlusBundle.PROTON), and
-# Battle.net did not start on it. MaliBridge leaves it out: a new GE base, Wine and prefix version, and the first player who got it
-# lost most of his games (11-04).
-VALIDATED_OWN_BUILDS = ("DroidDeck-Proton-11-11.10", "DroidDeck-Proton-11-11.11", "DroidDeck-Proton-11-12.1")
+# (a player log, a player log, a player log). Nexus puts 11-19.12 first (the owner's choice, 2026-12-30): WoW Forever+ asks
+# for it by name (ForeverPlusBundle.PROTON), and WoW used about a quarter less CPU on it than on 11-12.1 on the owner's phone. 11-12.1,
+# Nexus's default before, writes the same prefix version (11.0-100). MaliBridge leaves 11-12.1 out: a new GE base, Wine and prefix
+# version, and the first player who got it lost most of his games (11-04).
+VALIDATED_OWN_BUILDS = ("DroidDeck-Proton-11-19.12", "DroidDeck-Proton-11-12.1", "DroidDeck-Proton-11-11.10", "DroidDeck-Proton-11-11.11")
 VALIDATED_FILE = "/etc/droiddeck/proton-validated"
 
 

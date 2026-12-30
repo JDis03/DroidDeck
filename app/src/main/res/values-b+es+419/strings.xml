@@ -1647,7 +1647,8 @@
     <string name="load_compat_wait">Esperando a que termine la configuración de compatibilidad</string>
     <string name="load_compat_hint">Tu sesión se iniciará cuando termine la configuración.</string>
     <string name="load_compat_progress">%1$s · %2$d%%</string>
-    <string name="compat_replaced_prefix">%1$s: el Proton que elegiste (%2$s) convertiría sus archivos sin vuelta atrás, así que sigue con %3$s.</string>
+    <string name="compat_replaced_prefix">%1$s sigue con %3$s: sus archivos están en el formato de ese Proton y %2$s quizá no los abra.</string>
+    <string name="compat_replaced_prefix_back">%1$s: un Proton más nuevo convirtió sus archivos y %2$s quizá no los abra. Se usa porque lo elegiste. Si no inicia, vuelve a elegir el más nuevo.</string>
     <string name="main_wait_desktop_install">Espera a que termine la instalación de la app de escritorio</string>
     <string name="main_wait_install_game">Espera a que termine la instalación antes de iniciar un juego</string>
     <string name="main_saves_close_session">Cierra primero la sesión de Steam para que el juego no guarde encima de lo importado</string>

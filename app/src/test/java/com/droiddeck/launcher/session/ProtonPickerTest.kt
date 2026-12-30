@@ -125,14 +125,14 @@ class ProtonPickerTest {
         assertNull(ProtonExtras.exactPick(tool("ge"), release("GE-Proton11-5", asset("GE-Proton11-5-aarch64.tar.gz", sum), prerelease = true), "GE-Proton11-5"))
         // every automatic path keeps the pin: the asked tag only when validated, then the list
         val pin = ProtonExtras.VALIDATED_OWN
-        assertEquals(listOf("DroidDeck-Proton-11-11.11", "DroidDeck-Proton-11-11.10", "DroidDeck-Proton-11-12.1"), ProtonExtras.pinnedTries("DroidDeck-Proton-11-11.11", pin))
+        assertEquals(listOf("DroidDeck-Proton-11-11.11", "DroidDeck-Proton-11-19.12", "DroidDeck-Proton-11-12.1", "DroidDeck-Proton-11-11.10"), ProtonExtras.pinnedTries("DroidDeck-Proton-11-11.11", pin))
         assertEquals(pin, ProtonExtras.pinnedTries("DroidDeck-Proton-11-14.8", pin))
         assertNull(ProtonExtras.pickAsset(own, JSONArray().put(untested)))
     }
 
     @Test
     fun anUntestedDroidDeckProtonBuildIsAlwaysThePlayersPickAndIsNeverTidiedAway() {
-        // Nexus also validates 11-12.1; this mechanism is tested with MaliBridge 0.5.7's list, where 11-11.11 is the newest.
+        // Nexus ships 11-19.12 first; this mechanism is tested with MaliBridge 0.5.7's list, where 11-11.11 is the newest.
         ProtonExtras.validatedOwn = listOf("DroidDeck-Proton-11-11.10", "DroidDeck-Proton-11-11.11")
         val own = tool("droiddeck")
         installTool("DroidDeck-Proton-11-11.10")
