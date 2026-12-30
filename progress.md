@@ -1,3 +1,8 @@
+## 2026-12-29 21:25 — nexus
+**Summary**: Looked into Battle.net on Proton 11-12.1: Nexus ignores the pick and runs 11-11.10, so it has never run on 11-12.1 on the main phone. The test on a copy of the prefix waits until the user closes WoW.
+**Verified**: Read-only on the phone: launches.log, games.json, config.vdf, session logs 02 and 03 of 2026-12-29 and the running processes. 11-12.1 itself not run.
+**Completed**: none
+---
 ## 2026-12-29 16:43 — nexus
 **Summary**: Updated Nexus's HANDOFF.md after the ForeverTouch stack was merged, so the owner's other agent can continue. PRs #9 and #10 stay open; the 0.5.8 test APK is not installed.
 **Verified**: Documentation only; no code changed or tests run in this session.
@@ -141,9 +146,4 @@
 ## 2026-12-21 09:23 — nexus
 **Summary**: Installed the WoW-only Nexus APK (N1-N3, HEAD 346c7f0c7) on the phone over Wi-Fi ADB.
 **Verified**: adb install -r Success; dumpsys lastUpdateTime 2026-12-21 09:23:22; checked no wow/wine process was running before install. Look on the phone not yet checked.
-**Completed**: none
----
-## 2026-12-21 09:08 — nexus
-**Summary**: N3 done: WoW-only side rail = Library, Downloads, Settings, Updates (NavTabs.WOW_TABS fixed order, no More, no MaliBridge library tab); opens on Library. N1-N3 committed on nexus-pr1; not yet on the phone (ADB offline).
-**Verified**: NavTabsTest 20 (incl. new aWowOnlyBuildHasLibraryDownloadsSettingsAndUpdatesAlone), MbLibraryRailTest 3, NavigationSelectionTest 4, UpdatesRailIconTest 2 all pass; assembleDebug RC=0; runtime_inputs apk verified; APK carries ForeverPlus exe sha 5d220acb. adb install not done: device 127.0.0.1:15555 not found.
 **Completed**: none
