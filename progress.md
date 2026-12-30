@@ -1,6 +1,6 @@
-## 2026-12-30 00:09 — nexus
-**Summary**: agy researched which bridge changes would help WoW; report reviewed and kept in ~/Nexus/informes. Next is a measuring session with the Mali counters, then one switch at a time.
-**Verified**: Recomputed fps, present/driver/ipc/queue and hitch counts from the perf lines of 11 session logs: they match the report. Read the cited code for six claims. No phone test.
+## 2026-12-30 03:33 — nexus
+**Summary**: Measured the GPU in a WoW session: GPU-bound, 43% of it compute, which matches November's finding of WoW's water simulation. Measuring switches removed. Next: the user's word on the DXVK change.
+**Verified**: Counters, barrier and store census lines and CPU totals of session 2026-12-30-01 against five sessions of 29 December; droiddeck-env compared with its saved copy.
 **Completed**: none
 ---
 ## 2026-12-29 16:43 — nexus
