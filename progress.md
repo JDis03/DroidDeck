@@ -1,6 +1,6 @@
-## 2026-12-30 04:25 — nexus
-**Summary**: Installed DroidDeck-Proton 11-19.12 on the main phone (GitHub's Droid-Deck repos are 404, GitLab has only that build) and compared a WoW session: about a quarter less CPU, far fewer hitches, same fps. Next: Nexus downloads from GitLab, 11-19.12 for new installs, clean-install test, then publish on the user's word.
-**Verified**: Archive sha512, 6933 files identical on the phone, prefix backup md5 identical, tool choice simulated with the phone's files; session 2026-12-30-02 logs compared with six earlier sessions.
+## 2026-12-30 04:54 — nexus
+**Summary**: PR #12 (branch nexus/gitlab-proton-19, on top of #11, draft): DroidDeck-Proton 11-19.12 for new installs, WoW Forever+ and Battle.net, and DroidDeck's GitLab as the fallback after GitHub in the app and in droiddeck-proton-extra. check_catalog_pins.py --online accepts GitLab's copy by sha256. Test APK ~/Nexus/apks/nexus-20261230-0452-d005c2202.apk built, not installed. Pending: phone test (Forever+ launcher on 11-19.12, clean install), and tools/nexus.sh publicar, which still needs files from the 404 repositories.
+**Verified**: Selected app unit tests (DownloadBackup, DownloaderResume/Retry, ProtonExtras, ProtonPicker, ProtonMenuAuto, ForeverPlusBundle, DesktopLanguage and related) and the matching tools/tests modules pass; full suites not run. Real requests: the app's code found 11-19.12 and downloaded one pack from GitLab with its sha256, and refused a wrong one; the guest script resolved 11-19.12. check_catalog_pins.py --online passes. APK built and signed with the same key as the installed one. Nothing tested on the phone.
 **Completed**: none
 ---
 ## 2026-12-29 16:43 — nexus
