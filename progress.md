@@ -1,6 +1,6 @@
-## 2026-12-29 21:54 — nexus
-**Summary**: Built a test APK with PR #11 on top of the bridge 0.5.8 test branch, at the user's request; not installed. PR #11's new prefix_keeper keeps an 11-11.x Battle.net on 11-11.x, and an already converted one (the user's) follows the pick.
-**Verified**: nexus.sh compilar OK; tests proton_run_tool, proton_pin, nexus_release, gamescope_unpack, battlenet OK; APK contents compared with the previous one (nothing missing, same signing certificate, launcher inside). Not run on a phone.
+## 2026-12-30 00:09 — nexus
+**Summary**: agy researched which bridge changes would help WoW; report reviewed and kept in ~/Nexus/informes. Next is a measuring session with the Mali counters, then one switch at a time.
+**Verified**: Recomputed fps, present/driver/ipc/queue and hitch counts from the perf lines of 11 session logs: they match the report. Read the cited code for six claims. No phone test.
 **Completed**: none
 ---
 ## 2026-12-29 16:43 — nexus
