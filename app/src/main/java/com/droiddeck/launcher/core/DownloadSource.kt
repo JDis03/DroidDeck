@@ -44,6 +44,20 @@ object DownloadSource {
         "https://raw.githubusercontent.com/Droid-Deck/Drivers-CI/",
     )
 
+    /**
+     * DroidDeck's own copy of its published files on GitLab, under the same tags, for when its GitHub does not answer (from
+     * DroidDeck 0.9.1). The release lists there are GitHub's, saved as files. The addresses are fixed in the build: DroidDeck reads
+     * them from its website, Nexus does not.
+     */
+    private const val BACKUP_FILES = "https://gitlab.com/api/v4/projects/droiddeck%2F{repo}/packages/generic/release-files/"
+    private const val BACKUP_LISTS = "https://gitlab.com/droiddeck/{repo}/-/raw/main/"
+    private const val BACKUP_RELEASES = "https://gitlab.com/droiddeck/DroidDeck-CI/-/raw/main/releases/{repo}/"
+    private val PROJECT_FILE = Regex("^https://github\\.com/Droid-Deck/([^/]+)/releases/download/(.+)$")
+    private val PROJECT_LIST = Regex("^https://raw\\.githubusercontent\\.com/Droid-Deck/([^/]+)/main/([^?]+)$")
+    private val PROJECT_TAG = Regex("^https://api\\.github\\.com/repos/Droid-Deck/([^/]+)/releases/tags/([^/?]+)$")
+    private val PROJECT_RELEASES = Regex("^https://api\\.github\\.com/repos/Droid-Deck/([^/]+)/releases(?:\\?(.*))?$")
+    private val PAGE = Regex("(?:^|&)page=(\\d+)")
+
     data class Mirror(val host: String, val api: Boolean)
 
     val MIRRORS = listOf(
@@ -128,7 +142,29 @@ object DownloadSource {
 
     fun isCatalog(url: String): Boolean = CATALOGS.any { url.startsWith(it) }
 
-    fun candidates(target: String): List<String> {
+    /** The backup's copy of a file, list or release lookup of DroidDeck's; null for any other address. */
+    fun backup(target: String): String? {
+        PROJECT_FILE.find(target)?.let { return BACKUP_FILES.of(it) + it.groupValues[2] }
+        PROJECT_LIST.find(target)?.let { return BACKUP_LISTS.of(it) + it.groupValues[2] }
+        PROJECT_TAG.find(target)?.let { return BACKUP_RELEASES.of(it) + "tags/${it.groupValues[2]}.json" }
+        PROJECT_RELEASES.find(target)?.let {
+            val page = PAGE.find(it.groupValues[2])?.groupValues?.get(1)?.toIntOrNull() ?: 1
+            return BACKUP_RELEASES.of(it) + if (page <= 1) "all.json" else "none.json"
+        }
+        return null
+    }
+
+    private fun String.of(match: MatchResult): String = replace("{repo}", match.groupValues[1])
+
+    fun isBackup(source: String): Boolean = source.startsWith("https://gitlab.com/")
+
+    /** [target] and its backup, without the mirrors. */
+    fun withBackup(target: String): List<String> = listOfNotNull(target, backup(target))
+
+    /** GitHub and its mirrors, then the backup. */
+    fun candidates(target: String): List<String> = routes(target) + listOfNotNull(backup(target))
+
+    private fun routes(target: String): List<String> {
         if (isCatalog(target) || target.startsWith("https://api.github.com/")) return listOf(target)
         val prefs = prefs() ?: return listOf(target)
         if (!isGithub(target)) return listOf(target)

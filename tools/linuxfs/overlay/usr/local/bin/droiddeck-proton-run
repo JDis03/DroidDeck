@@ -50,6 +50,8 @@ VERB = "waitforexitandrun"
 VERBS = (VERB, "run")
 SHORTCUT_BIT = 0x80000000
 STEAM_APP_LIMIT = 2 ** 31
+# Nexus: the Proton Battle.net and WoW started from it run on, unless the player picked another (the owner's choice, 2026-12-30)
+PROGRAM_TOOLS = {"2596113170": "DroidDeck-Proton-11-19.12"}
 TITLES = {"2596113170": "Battle.net"}  # neither Steam nor its shortcuts name it
 
 _compat = None
@@ -208,13 +210,16 @@ def choose(target, current, available, root):
         if name in available:
             return name, why + lost
         lost += "; %s, %s, is not installed here and was not used" % (why, folder)
+    own = PROGRAM_TOOLS.get(target.appid)
+    if own in available and target.appid not in current:
+        return own, "Nexus's Proton for it" + lost
     name, why = choose_tool(target.appid, current, available)
     return name, why + lost if name else why
 
 
 def converted_prefix_tool(target, name, available, root):
-    """The tool for a program's prefix that DroidDeck-Proton 11-12.1 converted, when [name] is an 11-11 build, else None. 11-12.1
-    writes Valve's "11.0-100" over "GE-Proton11-11", and an 11-11 build calls that version invalid (prefix_family). The program's own
+    """The tool for a program's prefix that DroidDeck-Proton 11-12.1 or newer converted, when [name] is an 11-11 build, else None. Those
+    write Valve's "11.0-100" over "GE-Proton11-11", and an 11-11 build calls that version invalid (prefix_family). The program's own
     pick is obeyed; the default and the general pick, which say nothing about this program, leave it on a build that takes it."""
     c = compat()
     made_by = (read_text(os.path.join(target.compatdata, "version")) or "").partition("\n")[0].strip()

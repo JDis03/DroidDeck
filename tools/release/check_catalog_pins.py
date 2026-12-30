@@ -4,7 +4,8 @@
 Checks app/src/main/resources/catalog-pins: every catalog the app reads is there with the sha256 pins.json records,
 every asset a catalog names carries a sha256 (in the catalog or in pins.json), and no app source reads a catalog
 from a branch of DroidDeck-Components (raw.githubusercontent.com/Droid-Deck/DroidDeck-Components/main/...).
---online also asks GitHub that each pinned asset is still published with that digest, and says which mirrors exist.
+--online also asks that each pinned asset is still published with that digest, on GitHub, on DroidDeck's GitLab (which the app
+tries next, DownloadSource) or on a pinned mirror, and that the Proton build a new phone gets is published.
 
   check_catalog_pins.py [--online]
 """
@@ -73,8 +74,56 @@ def check(pins=PINS, sources=SOURCES):
     return errors
 
 
+def fetch_json(url):
+    with urllib.request.urlopen(url, timeout=30) as r:
+        return json.load(r)
+
+
+def gitlab_files(repo, tag):
+    """{file name: sha256} of a DroidDeck release's copy on GitLab, the package the app downloads from."""
+    project = f'https://gitlab.com/api/v4/projects/droiddeck%2F{repo}/packages'
+    files = {}
+    for package in fetch_json(f'{project}?package_name=release-files&package_version={tag}'):
+        if package['version'] != tag:
+            continue
+        page = 1
+        while True:
+            found = fetch_json(f'{project}/{package["id"]}/package_files?per_page=100&page={page}')
+            files.update({f['file_name']: f.get('file_sha256') or '' for f in found})
+            if len(found) < 100:
+                break
+            page += 1
+    return files
+
+
+def proton_published(sources=SOURCES):
+    """(tag, where) for the Proton build the app installs on a new phone; where is None when nothing it asks has the archive."""
+    text = (sources / 'com/droiddeck/launcher/session/ProtonExtras.kt').read_text()
+    tag = re.search(r'VALIDATED_OWN\s*=\s*listOf\("([^"]+)"', text).group(1)
+    name = f'{tag}-aarch64.tar.gz'
+    try:
+        release = fetch_json(f'https://api.github.com/repos/Droid-Deck/DroidDeck-Proton/releases/tags/{tag}')
+        if any(a['name'] == name for a in release['assets']):
+            return tag, 'GitHub'
+    except Exception:
+        pass
+    try:
+        release = fetch_json(f'https://gitlab.com/droiddeck/DroidDeck-CI/-/raw/main/releases/DroidDeck-Proton/tags/{tag}.json')
+        digest = {a['name']: a.get('digest') for a in release['assets']}.get(name)
+        if digest and digest == 'sha256:' + gitlab_files('DroidDeck-Proton', tag).get(name, ''):
+            return tag, 'GitLab'
+    except Exception:
+        pass
+    return tag, None
+
+
 def online(pins=PINS):
     errors, notes = [], []
+    tag, where = proton_published()
+    if where:
+        notes.append(f'{tag}: published on {where}')
+    else:
+        errors.append(f'{tag}: a new phone cannot download its Proton (neither GitHub nor GitLab has it)')
     manifest = json.loads((pins / 'pins.json').read_text())
     cache = {}
 
@@ -87,6 +136,19 @@ def online(pins=PINS):
                 cache[(repo, tag)] = {'__error__': str(e)}
         return cache[(repo, tag)].get(name)
 
+    copies = {}
+
+    def on_gitlab(repo, tag, name, sha):
+        owner, _, project = repo.partition('/')
+        if owner != 'Droid-Deck':
+            return False
+        if (project, tag) not in copies:
+            try:
+                copies[(project, tag)] = gitlab_files(project, tag)
+            except Exception:
+                copies[(project, tag)] = {}
+        return copies[(project, tag)].get(name) == sha.lower()
+
     rel = re.compile(r'^https://github\.com/([^/]+/[^/]+)/releases/download/([^/]+)/([^/?#]+)$')
     pairs = [(u, s) for _, _, u, s in sha_assets(pins)] + list(manifest.get('assets', {}).items())
     for url, sha in pairs:
@@ -98,7 +160,10 @@ def online(pins=PINS):
         if have != 'sha256:' + sha.lower():
             line = f'{url}: published digest {have} is not the pinned {sha[:12]}'
             alive = [x for x in mirrors if (lambda mm: mm and digest(*mm.groups()) == 'sha256:' + sha.lower())(rel.match(x))]
-            (notes if alive else errors).append(line + (f' (mirror {alive[0]} has it)' if alive else ' and no mirror has it'))
+            if on_gitlab(*m.groups(), sha):
+                notes.append(line + ' (GitLab has it)')
+            else:
+                (notes if alive else errors).append(line + (f' (mirror {alive[0]} has it)' if alive else ' and no mirror has it'))
         for x in mirrors:
             mm = rel.match(x)
             ok = mm and digest(*mm.groups()) == 'sha256:' + sha.lower()

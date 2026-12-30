@@ -276,7 +276,7 @@ public final class Downloader {
                     DownloadSource.INSTANCE.succeeded(sources.get(i));
                     return fetch.body;
                 }
-                if (fetch.fatal && sources.get(i).equals(url)) return null;
+                if (fetch.fatal && sources.get(i).equals(url) && !onlyBackup(sources, done)) return null;
                 if (!fetch.retry) done[i] = true;
             }
         }
@@ -284,6 +284,16 @@ public final class Downloader {
         Log.w(TAG, "gave up on " + url + " after " + tries + " tries");
         DownloadSource.INSTANCE.failed();
         return null;
+    }
+
+    /** GitHub says the file is not there, so its mirrors have nothing either: leaves only the backup; false when there is none. */
+    private static boolean onlyBackup(List<String> sources, boolean[] done) {
+        boolean left = false;
+        for (int i = 0; i < sources.size(); i++) {
+            if (!DownloadSource.INSTANCE.isBackup(sources.get(i))) done[i] = true;
+            else left |= !done[i];
+        }
+        return left;
     }
 
     public static Boolean gone(String url) {
@@ -294,7 +304,11 @@ public final class Downloader {
 
     public static String downloadDirect(String url) {
         FAILURES.remove();
-        return fetch(url).body;
+        for (String source : DownloadSource.INSTANCE.withBackup(url)) {
+            String body = fetch(source).body;
+            if (body != null) return body;
+        }
+        return null;
     }
 
     public static boolean downloadFile(String url, File destination, boolean resume,
@@ -316,8 +330,7 @@ public final class Downloader {
     }
 
     static List<String> sources(String url, String expectedSha256) {
-        return expectedSha256 == null ? java.util.Collections.singletonList(url) : DownloadSource.INSTANCE.candidates(url);
-
+        return expectedSha256 == null ? DownloadSource.INSTANCE.withBackup(url) : DownloadSource.INSTANCE.candidates(url);
     }
 
     static boolean downloadCandidates(String original, List<String> sources, File destination, boolean resume,
@@ -368,7 +381,7 @@ public final class Downloader {
                     if (progress != null) progress.accept(1f);
                     return true;
                 }
-                if (outcome == Outcome.FATAL && source.equals(original)) return false;
+                if (outcome == Outcome.FATAL && source.equals(original) && !onlyBackup(sources, done)) return false;
                 if (outcome != Outcome.RETRY) done[i] = true;
             }
         }

@@ -58,9 +58,19 @@ Not checked: native sticks on an account that never had ConsolePort.
    `steam-compatibility` applied the pick, and that runs in a Steam session or after a Proton install. `droiddeck-proton-run`
    (`app_picks`) now reads it at each launch. Battle.net and WoW start on 11-12.1 on the owner's phone (one session of about 8
    minutes, 2026-12-29); an earlier note here that they did not was a misreading. That session converted the prefix to 11-12.1's
-   format, so that pick must stay on 11-12.1. A converted prefix goes back to 11-11.x only on Battle.net's own pick, with a warning
-   (`converted_prefix_tool`). New installs get 11-12.1, the owner's choice of 2026-12-18, which WoW Forever+ needs too. WoW opened
-   from Battle.net runs on Battle.net's Proton, so a pick on the WoW tile has no effect.
+   format (`11.0-100`). A converted prefix goes back to 11-11.x only on Battle.net's own pick, with a warning
+   (`converted_prefix_tool`). WoW opened from Battle.net runs on Battle.net's Proton, so a pick on the WoW tile has no effect.
+
+   **11-19.12 for everything (the owner's words, 2026-12-30).** One WoW session on his phone against five on 11-11.10 and 11-12.1:
+   total CPU 206% of a core instead of 277-282%, frames over 100 ms 0.7 per minute instead of 3.5-9.4, same fps (the GPU limits).
+   It writes the same prefix version as 11-12.1. It is first in the validated list, WoW Forever+ asks for it, and Battle.net moves
+   to it once it is installed unless the player picked another (`PROGRAM_TOOLS` in `droiddeck-proton-run`). Not tested yet: a
+   11-11 prefix going straight to 11-19.12, and the Forever Plus launcher on it.
+
+   **GitHub's Droid-Deck repositories have been 404 since 2026-12-28.** DroidDeck's own GitLab (`gitlab.com/droiddeck`) has the
+   files, and of Proton only 11-19.12. `DownloadSource.backup` and `droiddeck-proton-extra` try it after GitHub (taken from
+   DroidDeck 0.9.1, without its website that can change the addresses). `check_catalog_pins.py --online` accepts GitLab's copy when
+   its sha256 is the pinned one. The esync pack index (`EsyncPacks`) still asks only GitHub: 11-19.12 has esync built in.
 4. First run now installs the Linux runtime by itself on Wi-Fi (`RuntimeAutoUpdate.mayRun`). Not tested on a phone yet.
 5. WoW in a window smaller than the session runs at about 1.4 fps (CPU copy). Keep its size equal to the session's.
 6. `tools/build_local.sh` takes gamescope from MaliBridge 0.5.7's public APK (`tools/gamescope/unpack.sh`), the same bytes the

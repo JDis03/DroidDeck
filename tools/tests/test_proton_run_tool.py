@@ -1,5 +1,5 @@
 """Nexus: droiddeck-proton-run --tool NAME runs the launch on that Proton when it is installed (WoW Forever+ on
-DroidDeck-Proton 11-12.1, ForeverPlusBundle.PROTON), and otherwise keeps its own choice. A launch with no Steam game behind it
+DroidDeck-Proton 11-19.12, ForeverPlusBundle.PROTON), and otherwise keeps its own choice. A launch with no Steam game behind it
 (Battle.net) runs on the Proton picked in the app."""
 import json
 import os
@@ -65,7 +65,7 @@ class AppPickTest(unittest.TestCase):
             '"compatibilitytools" { "compat_tools" { "DroidDeck-Proton-%s" { "install_path" "." "display_name" "DroidDeck-Proton %s" '
             '"from_oslist" "windows" "to_oslist" "linux" } } }' % (version, version))
         (tool / "toolmanifest.vdf").write_text('"manifest" { "version" "2" "commandline" "/proton %verb%" }')
-        writes = "11.0-100" if version == "11-12.1" else "GE-Proton11-11"
+        writes = "11.0-100" if version in ("11-12.1", "11-19.12") else "GE-Proton11-11"
         (tool / "proton").write_text('#!/bin/sh\nCURRENT_PREFIX_VERSION="%s"\nexit 0\n' % writes)
         (tool / "proton").chmod(0o755)
         subprocess.run([sys.executable, str(BIN / "steam-compatibility"), str(self.steam)], env=self.env(), check=True, capture_output=True)
@@ -175,6 +175,28 @@ class AppPickTest(unittest.TestCase):
         self.assertEqual(self.launch()[0], "11-11.10")
         self.install("11-12.1")
         self.assertEqual(self.launch("--tool", "DroidDeck-Proton-11-11.10")[0], "11-11.10")
+
+    def test_battlenet_moves_to_11_19_12_once_it_is_installed_unless_the_player_picked_another(self):
+        self.install("11-11.10")
+        self.prefix_made_by("GE-Proton11-11")
+        self.assertEqual(self.launch()[0], "11-11.10")
+        self.install("11-19.12")
+        self.assertEqual(self.launch(), ("11-19.12", "Nexus's Proton for it"))
+        self.assertIsNone(self.note())
+        self.assertEqual(self.launch(prefix="2596113180")[0], "11-11.10")  # another program keeps the default
+        self.pick("11-11.10")
+        self.assertEqual(self.launch(), ("11-11.10", "your general pick in the app"))
+        self.pick_for_battlenet("11-19.12")
+        self.assertEqual(self.launch(), ("11-19.12", "your pick for it in the app"))
+        self.pick_for_battlenet("11-11.10")
+        self.assertEqual(self.launch(), ("11-11.10", "your pick for it in the app"))
+
+    def test_battlenet_stays_on_a_pick_of_11_12_1(self):
+        self.install("11-12.1")
+        self.pick_for_battlenet("11-12.1")
+        self.prefix_made_by("11.0-100")
+        self.install("11-19.12")  # steam-compatibility writes the pick into config.vdf
+        self.assertEqual(self.launch(), ("11-12.1", "your pick for it in the app"))
 
     def test_unreadable_pick_files_do_not_stop_the_launch(self):
         self.install("11-11.10")
