@@ -1,6 +1,6 @@
-## 2026-12-30 03:33 — nexus
-**Summary**: Measured the GPU in a WoW session: GPU-bound, 43% of it compute, which matches November's finding of WoW's water simulation. Measuring switches removed. Next: the user's word on the DXVK change.
-**Verified**: Counters, barrier and store census lines and CPU totals of session 2026-12-30-01 against five sessions of 29 December; droiddeck-env compared with its saved copy.
+## 2026-12-30 04:25 — nexus
+**Summary**: Installed DroidDeck-Proton 11-19.12 on the main phone (GitHub's Droid-Deck repos are 404, GitLab has only that build) and compared a WoW session: about a quarter less CPU, far fewer hitches, same fps. Next: Nexus downloads from GitLab, 11-19.12 for new installs, clean-install test, then publish on the user's word.
+**Verified**: Archive sha512, 6933 files identical on the phone, prefix backup md5 identical, tool choice simulated with the phone's files; session 2026-12-30-02 logs compared with six earlier sessions.
 **Completed**: none
 ---
 ## 2026-12-29 16:43 — nexus
