@@ -1,6 +1,6 @@
-## 2026-12-29 21:25 — nexus
-**Summary**: Looked into Battle.net on Proton 11-12.1: Nexus ignores the pick and runs 11-11.10, so it has never run on 11-12.1 on the main phone. The test on a copy of the prefix waits until the user closes WoW.
-**Verified**: Read-only on the phone: launches.log, games.json, config.vdf, session logs 02 and 03 of 2026-12-29 and the running processes. 11-12.1 itself not run.
+## 2026-12-29 21:48 — nexus
+**Summary**: Battle.net and WoW start on Proton 11-12.1 on the main phone, on the user's real prefix after a verified backup. The real bug is that Nexus ignores the picked Proton; PR #11 fixes it and is not installed yet. Corrected my comment on PR #11.
+**Verified**: Session log 2026-12-29-04-battle-net: launch line names 11-12.1, prefix upgrade logged, Wow-arm64.exe on DXVK v3.2.1-22, exit 0, no crash entries; user's report. Backup md5-identical, 6027 files.
 **Completed**: none
 ---
 ## 2026-12-29 16:43 — nexus
