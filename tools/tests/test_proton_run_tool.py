@@ -65,7 +65,8 @@ class AppPickTest(unittest.TestCase):
             '"compatibilitytools" { "compat_tools" { "DroidDeck-Proton-%s" { "install_path" "." "display_name" "DroidDeck-Proton %s" '
             '"from_oslist" "windows" "to_oslist" "linux" } } }' % (version, version))
         (tool / "toolmanifest.vdf").write_text('"manifest" { "version" "2" "commandline" "/proton %verb%" }')
-        (tool / "proton").write_text("#!/bin/sh\nexit 0\n")
+        writes = "11.0-100" if version == "11-12.1" else "GE-Proton11-11"
+        (tool / "proton").write_text('#!/bin/sh\nCURRENT_PREFIX_VERSION="%s"\nexit 0\n' % writes)
         (tool / "proton").chmod(0o755)
         subprocess.run([sys.executable, str(BIN / "steam-compatibility"), str(self.steam)], env=self.env(), check=True, capture_output=True)
 
@@ -75,6 +76,11 @@ class AppPickTest(unittest.TestCase):
     def pick_for_battlenet(self, version):
         value = version and {"valve": False, "dir": "DroidDeck-Proton " + version}
         (self.compat / "games.json").write_text(json.dumps({"version": 1, "games": {BATTLENET: value}}))
+
+    def prefix_made_by(self, version, prefix=BATTLENET):
+        folder = self.steam / "steamapps/compatdata" / prefix
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "version").write_text(version + "\n")
 
     def launch(self, *options, prefix=BATTLENET):
         done = subprocess.run([sys.executable, str(BIN / "droiddeck-proton-run"), "--prefix", prefix, *options, str(self.client)],
@@ -117,6 +123,52 @@ class AppPickTest(unittest.TestCase):
         tool, why = self.launch()
         self.assertEqual(tool, "11-11.10")
         self.assertIn("DroidDeck-Proton 11-9.1, is not installed here and was not used", why)
+
+    def test_a_pick_that_would_convert_an_existing_prefix_is_not_used_and_the_player_is_told(self):
+        self.install("11-11.10")
+        self.install("11-12.1")
+        self.prefix_made_by("GE-Proton11-11")
+        for pick in (self.pick_for_battlenet, self.pick):
+            with self.subTest(pick.__name__):
+                pick("11-12.1")
+                tool, why = self.launch()
+                self.assertEqual(tool, "11-11.10")
+                self.assertIn("DroidDeck-Proton-11-12.1, your ", why)
+                self.assertIn("no way back", why)
+                (self.compat / "games.json").unlink(missing_ok=True)
+        note = json.loads((self.compat / "replaced.json").read_text())["games"][BATTLENET]["proton"]
+        self.assertEqual((note["title"], note["pick"], note["to"], note["reason"]),
+                         ("Battle.net", "DroidDeck-Proton-11-12.1", "DroidDeck-Proton-11-11.10", "prefix"))
+
+    def test_the_prefix_is_kept_too_after_steam_compatibility_applied_the_pick(self):
+        self.install("11-11.10")
+        self.install("11-12.1")
+        self.prefix_made_by("GE-Proton11-11")
+        self.pick_for_battlenet("11-12.1")
+        self.install("11-11.11")
+        self.assertEqual(self.launch()[0], "11-11.10")
+
+    def test_a_new_prefix_and_a_converted_one_follow_the_pick(self):
+        self.install("11-11.10")
+        self.install("11-11.11")
+        self.install("11-12.1")
+        self.pick_for_battlenet("11-12.1")
+        self.assertEqual(self.launch(), ("11-12.1", "your pick for it in the app"))
+        self.prefix_made_by("11.0-100")
+        self.assertEqual(self.launch()[0], "11-12.1")
+        self.pick_for_battlenet("11-11.10")
+        self.assertEqual(self.launch()[0], "11-11.10")
+        self.prefix_made_by("GE-Proton11-11")
+        self.pick_for_battlenet("11-11.11")
+        self.assertEqual(self.launch(), ("11-11.11", "your pick for it in the app"))
+        self.assertFalse((self.compat / "replaced.json").exists())
+
+    def test_a_launch_that_names_its_proton_or_has_no_other_is_not_held(self):
+        self.install("11-12.1")
+        self.prefix_made_by("GE-Proton11-11")
+        self.assertEqual(self.launch()[0], "11-12.1")
+        self.install("11-11.10")
+        self.assertEqual(self.launch("--tool", "DroidDeck-Proton-11-12.1")[0], "11-12.1")
 
     def test_unreadable_pick_files_do_not_stop_the_launch(self):
         self.install("11-11.10")

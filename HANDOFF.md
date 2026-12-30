@@ -56,9 +56,10 @@ Not checked: native sticks on an account that never had ConsolePort.
    Share logs. When a newer MaliBridge or DroidDeck is brought in, check that it adds no other upload.
 3. Battle.net's Proton, to test on the phone. It ignored the Proton picked in Nexus because only `steam-compatibility` applied the
    pick, and that runs in a Steam session or after a Proton install. `droiddeck-proton-run` (`app_picks`) now reads it at each
-   launch. New installs get 11-11.10 first and 11-12.1 next to it for WoW Forever+. On a phone where 11-12.1 is the picked
-   Proton, Battle.net now runs on it and may not start: pick 11-11.10 there. WoW opened from Battle.net runs on Battle.net's
-   Proton, so a pick on the WoW tile has no effect.
+   launch. New installs get 11-11.10 first and 11-12.1 next to it for WoW Forever+. 11-12.1 converts a prefix made by 11-11.x
+   with no way back, so an existing Battle.net stays on 11-11.x whatever is picked (`prefix_keeper`) and the player is told; the
+   owner's phone has such an old pick. A new prefix follows the pick, and Battle.net may not start on 11-12.1. WoW opened from
+   Battle.net runs on Battle.net's Proton, so a pick on the WoW tile has no effect.
 4. First run now installs the Linux runtime by itself on Wi-Fi (`RuntimeAutoUpdate.mayRun`). Not tested on a phone yet.
 5. WoW in a window smaller than the session runs at about 1.4 fps (CPU copy). Keep its size equal to the session's.
 6. `tools/build_local.sh` takes gamescope from MaliBridge 0.5.7's public APK (`tools/gamescope/unpack.sh`), the same bytes the

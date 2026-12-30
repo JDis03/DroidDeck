@@ -41,6 +41,7 @@ La última release del repositorio tiene que ser siempre la de la app. Publica c
    630 MB), si hay Wi-Fi y el ahorro de batería está apagado. Si no, espera a que toque el botón.
 3. En "WoW Forever+", el launcher ofrece instalar el juego (unos 430 MB al empezar). Hace falta una cuenta de Forever Plus.
 4. Battle.net usa Proton 11-11.10, o el que la persona elija en Nexus. Con el 11-12.1 no abrió en el teléfono del dueño.
+   Un Battle.net que ya corre con el 11-11 no pasa al 11-12.1 aunque alguien lo elija, porque no tendría vuelta atrás. Nexus lo avisa.
 5. La primera actualización pide permiso para que Nexus instale apps. Después basta un toque por versión.
 
 ## Licencias

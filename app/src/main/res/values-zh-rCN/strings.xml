@@ -213,6 +213,7 @@
     <string name="compat_replaced_removed">%1$s：%2$s 已不在设备上，已改用 %3$s。切换 Proton 后的首次启动会慢一些，仅此一次。</string>
     <string name="compat_replaced_missing">%1$s：你选的 Proton（%2$s）没有安装，已改用 %3$s。切换 Proton 后的首次启动会慢一些，仅此一次。</string>
     <string name="compat_replaced_unvalidated">%1$s：%2$s 是 MaliBridge 没有测试过的版本，已改用 %3$s。想继续用它，请在游戏的“属性”中重新选择。切换 Proton 后的首次启动会慢一些，仅此一次。</string>
+    <string name="compat_replaced_prefix">%1$s：你选的 Proton（%2$s）会转换它的文件，且无法还原，因此继续使用 %3$s。</string>
     <string name="compat_replaced_layer">%1$s：你选的 %2$s 无法在这块 GPU 上运行（%3$s），本次启动改用 %4$s。你的选择仍然保留。</string>
     <string name="compat_replaced_layer_update">%1$s：Proton 更新后，你选的 %2$s 无法在这块 GPU 上运行（%3$s），已改用 %4$s。</string>
     <string name="compat_replaced_layer_missing">%1$s：你选的 %2$s 已不在设备上，已改用 %4$s。</string>

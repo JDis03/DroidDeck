@@ -4825,6 +4825,7 @@
     <string name="compat_replaced_removed">%1$s: %2$s이(가) 더 이상 설치되어 있지 않아 %3$s(으)로 시작합니다. Proton을 바꾼 뒤 처음 시작할 때는 한 번만 더 느립니다.</string>
     <string name="compat_replaced_missing">%1$s: 선택한 Proton(%2$s)이(가) 설치되어 있지 않아 %3$s(으)로 시작합니다. Proton을 바꾼 뒤 처음 시작할 때는 한 번만 더 느립니다.</string>
     <string name="compat_replaced_unvalidated">%1$s: %2$s은(는) MaliBridge에서 테스트하지 않은 빌드라서 %3$s(으)로 시작합니다. 계속 사용하려면 게임 속성에서 다시 선택하세요. Proton을 바꾼 뒤 처음 시작할 때는 한 번만 더 느립니다.</string>
+    <string name="compat_replaced_prefix">%1$s: 선택한 Proton(%2$s)은 이 프로그램의 파일을 되돌릴 수 없게 변환하므로 %3$s을(를) 계속 사용합니다.</string>
     <string name="compat_replaced_layer">%1$s: 선택한 %2$s은(는) 이 GPU(%3$s)에서 실행할 수 없어 이번 실행에는 %4$s을(를) 사용합니다. 선택은 그대로 유지됩니다.</string>
     <string name="compat_replaced_layer_update">%1$s: Proton 업데이트 후 선택한 %2$s은(는) 이 GPU(%3$s)에서 실행할 수 없어 %4$s을(를) 사용합니다.</string>
     <string name="compat_replaced_layer_missing">%1$s: 선택한 %2$s이(가) 더 이상 이 기기에 없어 %4$s을(를) 사용합니다.</string>
