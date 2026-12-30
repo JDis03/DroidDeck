@@ -29,10 +29,10 @@ def own(version):
 
 
 VALVE = {"name": TOOL, "display": "Proton Experimental ARM64", "dir": "Proton - Experimental (ARM64)", "valve": True}
-# Nexus: 11-12.1 is the default (JDis03/droiddeck-mali acb4d0d, the user's choice on 2026-12-18), 11-11.10 and 11-11.11
-# stay validated. A newer upstream build (11-14.8) plays the role 11-12.1 had on 11-04: it appears and is not validated.
-TESTED = own("11-12.1")        # Nexus default
-TESTED_2 = own("11-11.10")     # validated too (the build MaliBridge tested most)
+# 11-11.10 is the default. 11-11.11 and, in Nexus, 11-12.1 (WoW Forever+'s) are validated too. A newer upstream build (11-14.8)
+# plays the role 11-12.1 had on 11-04: it appears and is not validated.
+TESTED = own("11-11.10")       # what the G925 tablet ran on 11-04
+TESTED_2 = own("11-12.1")      # validated too, and newer than the default
 UPSTREAM = own("11-14.8")      # a newer upstream build, not validated
 GE_PREFIX = "GE-Proton11-11"   # what 11-11.x writes into a prefix's version file
 NO_LIST = {"DD_PROTON_VALIDATED_FILE": "/nonexistent/proton-validated"}  # the built-in list, whatever the PC has in /etc
@@ -132,10 +132,10 @@ class PinTest(unittest.TestCase):
         self.assertEqual(C["newest_own_proton"](catalog), TESTED["name"])
         self.assertEqual(C["newest_own_proton"](catalog, environ={"DD_PROTON_PIN": "off"}), UPSTREAM["name"])
         listed = Path(self.tmp.name) / "validated"
-        listed.write_text("# MaliBridge\nDroidDeck-Proton-11-12.1\n")
+        listed.write_text("# MaliBridge\nDroidDeck-Proton-11-11.10\n")
         self.assertEqual(C["newest_own_proton"](catalog, environ={"DD_PROTON_VALIDATED_FILE": str(listed)}), TESTED["name"])
         self.assertEqual(C["own_proton_moves"]({}, catalog)[0], TESTED["name"])
-        listed.write_text("DroidDeck-Proton-11-11.11\nDroidDeck-Proton-11-11.10\n")  # the app's order decides
+        listed.write_text("DroidDeck-Proton-11-12.1\nDroidDeck-Proton-11-11.10\n")  # the app's order decides
         self.assertEqual(C["newest_own_proton"](catalog, environ={"DD_PROTON_VALIDATED_FILE": str(listed)}), TESTED_2["name"])
 
     # Release prep T11: new installs get 11-11.10, the build tested most, ahead of 11-11.11 (validated, selectable).
@@ -240,23 +240,23 @@ class PinTest(unittest.TestCase):
             return {"tag_name": tag, "assets": [{"name": stem + ".tar.gz", "browser_download_url": "https://x/" + stem + ".tar.gz"}]}
         with mock.patch.dict(globals_, {"fetch_json": fetch}):
             tag, url, _ = EXTRA["pinned_asset"](EXTRA["validated_tags"](NO_LIST))
-        self.assertEqual(tag, "DroidDeck-Proton-11-12.1")
-        self.assertEqual([u.rsplit("/", 1)[1] for u in asked], ["DroidDeck-Proton-11-12.1"])
+        self.assertEqual(tag, "DroidDeck-Proton-11-11.10")
+        self.assertEqual([u.rsplit("/", 1)[1] for u in asked], ["DroidDeck-Proton-11-11.10"])
 
     def test_the_session_install_takes_the_next_validated_tag_when_one_vanished(self):
         asked = []
         globals_ = EXTRA["pick_asset"].__globals__
         def fetch(url):
             asked.append(url)
-            if url.endswith("/tags/DroidDeck-Proton-11-12.1"):
+            if url.endswith("/tags/DroidDeck-Proton-11-11.10"):
                 raise EXTRA["urllib"].error.URLError("gone")
             tag = url.rsplit("/", 1)[1]
             stem = tag + "-aarch64"
             return {"tag_name": tag, "assets": [{"name": stem + ".tar.gz", "browser_download_url": "https://x/" + stem + ".tar.gz"}]}
         with mock.patch.dict(globals_, {"fetch_json": fetch}):
             tag, url, _ = EXTRA["pinned_asset"](EXTRA["validated_tags"](NO_LIST))
-        self.assertEqual(tag, "DroidDeck-Proton-11-11.10")
-        self.assertEqual([u.rsplit("/", 1)[1] for u in asked], ["DroidDeck-Proton-11-12.1", "DroidDeck-Proton-11-11.10"])
+        self.assertEqual(tag, "DroidDeck-Proton-11-11.11")
+        self.assertEqual([u.rsplit("/", 1)[1] for u in asked], ["DroidDeck-Proton-11-11.10", "DroidDeck-Proton-11-11.11"])
         self.assertIsNone(EXTRA["validated_tags"]({"DD_PROTON_PIN": "0"}))
 
 
@@ -268,7 +268,7 @@ class OneListTest(unittest.TestCase):
         app = tuple(re.findall(r'"([^"]+)"', found.group(1)))
         self.assertEqual(app, C["VALIDATED_OWN_BUILDS"])
         self.assertEqual(app, EXTRA["VALIDATED_OWN_BUILDS"])
-        self.assertEqual(app[0], "DroidDeck-Proton-11-12.1")  # Nexus default (acb4d0d)
+        self.assertEqual(app[0], "DroidDeck-Proton-11-11.10")  # Battle.net did not start on 11-12.1
 
 
 if __name__ == "__main__":

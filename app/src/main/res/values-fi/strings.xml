@@ -1432,7 +1432,7 @@
     <string name="load_desktop_detail">Valmistellaan työpöytää</string>
     <string name="load_opening">Avataan</string>
     <string name="load_opening_detail">Odotetaan ensimmäistä kuvaa</string>
-    <string name="ff_stalled">Ei kuvaa %1$d sekunnin jälkeen. %2$s Jos tilanne ei muutu, peruuta ja napauta Send logs to MaliBridge.</string>
+    <string name="ff_stalled">Ei kuvaa %1$d sekunnin jälkeen. %2$s Jos tilanne ei muutu, peruuta ja napauta Jaa lokit.</string>
     <string name="ff_gpu_call">%1$s on jumissa laitteen GPU-ajurissa (%2$s, %3$d s).</string>
     <string name="ff_gpu_wait">%1$s odottaa laitteen GPU:ta (%2$s, %3$d s).</string>
     <string name="ff_gamescope">gamescope, joka tuo Steamin näytölle, ei ole käynnissä.</string>

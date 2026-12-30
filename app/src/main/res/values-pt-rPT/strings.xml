@@ -1431,7 +1431,7 @@
     <string name="load_desktop_detail">A preparar o ambiente de trabalho</string>
     <string name="load_opening">A abrir</string>
     <string name="load_opening_detail">A aguardar o primeiro fotograma</string>
-    <string name="ff_stalled">Sem imagem após %1$d s. %2$s Se continuar assim, cancele e toque em Send logs to MaliBridge.</string>
+    <string name="ff_stalled">Sem imagem após %1$d s. %2$s Se continuar assim, cancele e toque em Partilhar registos.</string>
     <string name="ff_gpu_call">%1$s está bloqueado no controlador da GPU do dispositivo (%2$s, %3$d s).</string>
     <string name="ff_gpu_wait">%1$s está à espera da GPU do dispositivo (%2$s, %3$d s).</string>
     <string name="ff_gamescope">O gamescope, que mostra o Steam no ecrã, não está em execução.</string>

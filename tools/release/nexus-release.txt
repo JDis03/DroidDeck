@@ -1,0 +1,3 @@
+# The Nexus version this tree is built as: the tag of its GitHub release. versionName and versionCode follow it
+# (v0.1.0 -> 0.1.0, 1000), and the in-app updater compares it with the newest release. Raise it before each release.
+v0.1.0

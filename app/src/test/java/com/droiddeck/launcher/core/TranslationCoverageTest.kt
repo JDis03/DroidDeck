@@ -54,7 +54,19 @@ class TranslationCoverageTest {
         }
     }
 
+    /** Nexus has no Send logs, so a text that tells the player what to tap names Share logs or Report a problem. */
+    @Test fun noHelpTextNamesSendLogs() {
+        val english = load("values").getValue("string/drawer_send_logs").text
+        res.list()!!.filter { it.startsWith("values") && File(res, "$it/strings.xml").isFile }.forEach { folder ->
+            val have = load(folder)
+            val labels = setOfNotNull(english, have["string/drawer_send_logs"]?.text)
+            val wrong = have.filter { (k, v) -> k !in SEND_LOGS && !k.startsWith("string/logsend_") && labels.any { it in v.text } }.keys
+            assertTrue("$folder/strings.xml names Send logs in: $wrong", wrong.isEmpty())
+        }
+    }
+
     private companion object {
+        val SEND_LOGS = setOf("string/drawer_send_logs")
         val PLACEHOLDER = Regex("""%(\d+\$)?[sdf]|%%""")
     }
 }

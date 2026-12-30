@@ -1425,7 +1425,7 @@
     <string name="load_desktop_detail">Đang chuẩn bị desktop</string>
     <string name="load_opening">Đang mở</string>
     <string name="load_opening_detail">Đang chờ khung hình đầu tiên</string>
-    <string name="ff_stalled">Sau %1$d giây vẫn chưa có hình. %2$s Nếu vẫn như vậy, hãy hủy rồi chạm vào Send logs to MaliBridge.</string>
+    <string name="ff_stalled">Sau %1$d giây vẫn chưa có hình. %2$s Nếu vẫn như vậy, hãy hủy rồi chạm vào Chia sẻ log.</string>
     <string name="ff_gpu_call">%1$s bị kẹt trong trình điều khiển GPU của thiết bị (%2$s, %3$d giây).</string>
     <string name="ff_gpu_wait">%1$s đang chờ GPU của thiết bị (%2$s, %3$d giây).</string>
     <string name="ff_gamescope">gamescope, thành phần đưa Steam lên màn hình, không chạy.</string>

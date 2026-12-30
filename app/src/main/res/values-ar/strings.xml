@@ -1464,7 +1464,7 @@
     <string name="load_desktop_detail">جارٍ تجهيز سطح المكتب</string>
     <string name="load_opening">جارٍ الفتح</string>
     <string name="load_opening_detail">في انتظار الإطار الأول</string>
-    <string name="ff_stalled">لا توجد صورة بعد %1$d ث. %2$s إذا بقي الأمر هكذا، فألغِ ثم اضغط Send logs to MaliBridge.</string>
+    <string name="ff_stalled">لا توجد صورة بعد %1$d ث. %2$s إذا بقي الأمر هكذا، فألغِ ثم اضغط مشاركة السجلات.</string>
     <string name="ff_gpu_call">%1$s عالق في برنامج تشغيل GPU في الجهاز (%2$s، %3$d ث).</string>
     <string name="ff_gpu_wait">%1$s ينتظر GPU الجهاز (%2$s، %3$d ث).</string>
     <string name="ff_gamescope">gamescope، الذي يعرض Steam على الشاشة، لا يعمل.</string>

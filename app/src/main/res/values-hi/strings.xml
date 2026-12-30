@@ -1432,7 +1432,7 @@
     <string name="load_desktop_detail">डेस्कटॉप तैयार किया जा रहा है</string>
     <string name="load_opening">खोला जा रहा है</string>
     <string name="load_opening_detail">पहले फ़्रेम का इंतज़ार हो रहा है</string>
-    <string name="ff_stalled">%1$d सेकंड बाद भी कोई तस्वीर नहीं। %2$s अगर ऐसा ही रहे, तो रद्द करें और Send logs to MaliBridge पर टैप करें।</string>
+    <string name="ff_stalled">%1$d सेकंड बाद भी कोई तस्वीर नहीं। %2$s अगर ऐसा ही रहे, तो रद्द करें और लॉग शेयर करें पर टैप करें।</string>
     <string name="ff_gpu_call">%1$s डिवाइस के GPU ड्राइवर में अटका है (%2$s, %3$d सेकंड)।</string>
     <string name="ff_gpu_wait">%1$s डिवाइस के GPU का इंतज़ार कर रहा है (%2$s, %3$d सेकंड)।</string>
     <string name="ff_gamescope">gamescope, जो Steam को स्क्रीन पर दिखाता है, नहीं चल रहा है।</string>

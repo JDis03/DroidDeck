@@ -56,6 +56,7 @@ object ReplacedNotice {
             "not_installed" -> R.string.compat_replaced_missing
             "unvalidated" -> R.string.compat_replaced_unvalidated
             "pipeline_library" -> R.string.compat_replaced_pipeline
+            "prefix" -> R.string.compat_replaced_prefix
             else -> R.string.compat_replaced_proton
         }
     }

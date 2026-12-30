@@ -1425,7 +1425,7 @@
     <string name="load_desktop_detail">กำลังเตรียมเดสก์ท็อป</string>
     <string name="load_opening">กำลังเปิด</string>
     <string name="load_opening_detail">กำลังรอเฟรมแรก</string>
-    <string name="ff_stalled">ผ่านไป %1$d วินาทีแล้วยังไม่มีภาพ %2$s ถ้ายังเป็นแบบนี้ ให้ยกเลิกแล้วแตะ Send logs to MaliBridge</string>
+    <string name="ff_stalled">ผ่านไป %1$d วินาทีแล้วยังไม่มีภาพ %2$s ถ้ายังเป็นแบบนี้ ให้ยกเลิกแล้วแตะ แชร์ล็อก</string>
     <string name="ff_gpu_call">%1$s ค้างอยู่ในไดรเวอร์ GPU ของอุปกรณ์ (%2$s, %3$d วินาที)</string>
     <string name="ff_gpu_wait">%1$s กำลังรอ GPU ของอุปกรณ์ (%2$s, %3$d วินาที)</string>
     <string name="ff_gamescope">gamescope ซึ่งแสดง Steam บนหน้าจอ ไม่ได้ทำงานอยู่</string>

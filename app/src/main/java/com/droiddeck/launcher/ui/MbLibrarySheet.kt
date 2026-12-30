@@ -89,11 +89,11 @@ private sealed class SendResult {
 /**
  * Shows the report sheet once, after a game session of at least 60 seconds ended, from what the session already recorded.
  * "A session ran" is kept on disk (MbAfterPlayFlag), so a killed app still asks on its next start. Any game with a recorded
- * identity gets it (Epic, GOG, added), not only Steam ones.
+ * identity gets it (Epic, GOG, added), not only Steam ones. Nexus never asks: the answer goes to MaliBridge's server, with the log.
  */
 @Composable
 internal fun MbAfterPlayHost(s: FrontEndState) {
-    if (!MbLibrary.ENABLED) return
+    if (!MbLibrary.ENABLED || com.droiddeck.launcher.core.WowOnly.on) return
     val ctx = LocalContext.current
     var report by remember { mutableStateOf<AfterPlay?>(null) }
     LaunchedEffect(s.sessionRunning) {

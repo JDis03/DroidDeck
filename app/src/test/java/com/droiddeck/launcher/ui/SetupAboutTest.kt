@@ -6,6 +6,7 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import com.droiddeck.launcher.BuildConfig
+import com.droiddeck.launcher.core.aboutVersion
 import com.droiddeck.launcher.core.appVersionLabel
 import org.junit.Assert.assertEquals
 import org.junit.Rule
@@ -22,15 +23,23 @@ class SetupAboutTest {
 
     @Test fun theSetupAboutLineShowsTheBuildVersion() {
         show()
-        val expected = BuildConfig.MALIBRIDGE_VERSION.ifEmpty { BuildConfig.VERSION_NAME }
-        assertEquals(expected, appVersionLabel())
-        compose.onNodeWithText(expected).assertIsDisplayed()
+        assertEquals(BuildConfig.MALIBRIDGE_VERSION.ifEmpty { BuildConfig.VERSION_NAME }, appVersionLabel())
+        compose.onNodeWithText(aboutVersion()).assertIsDisplayed()
     }
 
     @Test fun theSendLogsRowIsInSetupAndRunsTheSameAction() {
         show()
         compose.onNodeWithText("Send").assertIsDisplayed().performClick()
         assertEquals(1, sends)
+    }
+
+    @Test fun nexusHasNoSendLogsRow() {
+        com.droiddeck.launcher.core.WowOnly.on = true
+        try {
+            show()
+            compose.onNodeWithText(aboutVersion()).assertIsDisplayed()
+            compose.onNodeWithText("Send logs to MaliBridge").assertDoesNotExist()
+        } finally { com.droiddeck.launcher.core.WowOnly.on = false }
     }
 
     private fun show() {

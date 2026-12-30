@@ -1,0 +1,40 @@
+// Nexus's own version, and what an APK given to other people must have. app/build.gradle applies this after setting
+// ext.nexusBuild (Nexus's applicationId) and ext.nexusPublic (in-app updates are on, which only an APK to publish has).
+
+// The version comes from tools/release/nexus-release.txt in every Nexus build. versionCode rises with it, as the updater
+// and Android need: ((major * 100 + minor) * 100 + patch) * 10 + hotfix, so v0.1.0 is 1000.
+// tools/release/nexus_release.py computes the same for the finished APK.
+def releaseTag = rootProject.file('tools/release/nexus-release.txt').readLines()
+    .collect { it.trim() }.find { it && !it.startsWith('#') } ?: ''
+if (!(releaseTag ==~ /v[0-9]+\.[0-9]+(\.[0-9]+){0,2}/)) {
+    throw new GradleException("tools/release/nexus-release.txt must hold a version like v0.1.0, not '${releaseTag}'")
+}
+def numbers = releaseTag.substring(1).tokenize('.').collect { it as int }
+while (numbers.size() < 4) numbers << 0
+if (numbers[1] > 99 || numbers[2] > 99 || numbers[3] > 9) {
+    throw new GradleException("Nexus ${releaseTag} does not fit the versionCode scheme")
+}
+def releaseCode = ((numbers[0] * 100 + numbers[1]) * 100 + numbers[2]) * 10 + numbers[3]
+if (releaseCode <= 20) {
+    throw new GradleException("Nexus ${releaseTag} gives versionCode ${releaseCode}; the builds before this scheme had 20")
+}
+ext.nexusReleaseTag = releaseTag
+ext.nexusVersionCode = releaseCode
+ext.nexusVersionName = releaseTag.substring(1)
+
+if (nexusBuild) {
+    tasks.withType(Sync).configureEach { task ->
+        if (task.name != 'stageRuntimeAssets') return
+        // GPL-3.0 section 4: the licence goes with the program. MaliBridge's NOTICE carries its attribution terms.
+        task.from(rootProject.file('LICENSE')) { into('licenses/nexus') }
+        task.from(rootProject.file('docs/third-party/malibridge/NOTICE')) { into('licenses/nexus'); rename { 'NOTICE.malibridge' } }
+        // The ForeverPlus launcher is closed and separate; its notice says so in every APK that carries it.
+        task.from(rootProject.file('docs/third-party/foreverplus/NOTICE')) { into('licenses/nexus'); rename { 'NOTICE.foreverplus' } }
+        // A published Nexus without it would take "WoW Forever+" away from everyone who updates.
+        def launcher = layout.projectDirectory.file('src/main/assets/foreverplus/ForeverPlus-Mali.exe').asFile
+        def needsLauncher = nexusPublic
+        task.doFirst {
+            if (needsLauncher && !launcher.isFile()) throw new GradleException("A Nexus to publish needs ${launcher}")
+        }
+    }
+}

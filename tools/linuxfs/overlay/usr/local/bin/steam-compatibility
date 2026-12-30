@@ -1698,6 +1698,7 @@ REPLACED_CLAUSE = {
     "removed": "is not installed any more",
     "not_installed": "is not installed",
     "unvalidated": "is a build MaliBridge did not validate",
+    "prefix": "would convert its prefix with no way back",
 }
 
 
@@ -1755,8 +1756,8 @@ def replaced_line(app, title, item):
 
 
 def note_replaced(items, steam_root=None, directory=None, launch_dir=None):
-    """Tells the player about picks the app replaced: items are {app, what, pick, to, reason}. Once per (pick, to, reason) for an
-    app: replaced.json keeps the record, session.log gets one line per new change and ONE compat-notice of kind "replaced" (a Toast
+    """Tells the player about picks the app replaced: items are {app, what, pick, to, reason} and a title
+    Steam does not know. Once per (pick, to, reason) for an app: replaced.json keeps the record, session.log gets one line per new change and ONE compat-notice of kind "replaced" (a Toast
     in the app; "more" counts the other titles of this run) is written when the app has read the previous note. Returns the lines."""
     items = [i for i in items if i.get("pick") and i.get("to") and (i["pick"] != i["to"] or i["reason"] in WARN_REASONS)]
     if not items:
@@ -1769,7 +1770,7 @@ def note_replaced(items, steam_root=None, directory=None, launch_dir=None):
         same = record is not None and all(record.get(k) == item.get(k) for k in ("pick", "to", "reason"))
         if same and record.get("told"):
             continue
-        title = app_title(steam_root, app) if steam_root and app != "0" and app.isdecimal() else None
+        title = item.get("title") or (app_title(steam_root, app) if steam_root and app != "0" and app.isdecimal() else None)
         if not same:
             record = {"pick": item["pick"], "to": item["to"], "reason": item["reason"], "at": now_ms(), "told": False,
                       "title": title if title and title != app else ""}
@@ -4732,9 +4733,10 @@ def build_key(name):
 # starts new titles and moves titles on (release prep T11: the build tested most), the others are validated
 # and kept when a title is on them. 11-11.10: tested on a G925 tablet (11-04). 11-11.11:
 # 11-11.10 plus one 32-bit loader fix, same GE-Proton11-11 base and prefix version; player logs on Mali run games on it
-# (a player log, a player log, a player log). 11-12.1 (11-03) is NOT here: new GE base, new Wine, DXVK 3.1.1-174, a new prefix version,
-# tested by its author on Adreno only, and the first player who got it lost most of his games (11-04).
-VALIDATED_OWN_BUILDS = ("DroidDeck-Proton-11-12.1", "DroidDeck-Proton-11-11.10", "DroidDeck-Proton-11-11.11")
+# (a player log, a player log, a player log). Nexus adds 11-12.1 last: WoW Forever+ asks for it by name (ForeverPlusBundle.PROTON), and
+# Battle.net did not start on it. MaliBridge leaves it out: a new GE base, Wine and prefix version, and the first player who got it
+# lost most of his games (11-04).
+VALIDATED_OWN_BUILDS = ("DroidDeck-Proton-11-11.10", "DroidDeck-Proton-11-11.11", "DroidDeck-Proton-11-12.1")
 VALIDATED_FILE = "/etc/droiddeck/proton-validated"
 
 

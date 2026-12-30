@@ -50,6 +50,7 @@ VERB = "waitforexitandrun"
 VERBS = (VERB, "run")
 SHORTCUT_BIT = 0x80000000
 STEAM_APP_LIMIT = 2 ** 31
+TITLES = {"2596113170": "Battle.net"}  # neither Steam nor its shortcuts name it
 
 _compat = None
 
@@ -173,6 +174,62 @@ def choose_tool(appid, current, available):
         if name in available:
             return name, "the default ARM64 Proton" + gone(lost)
     return (sorted(available)[0], "the only one installed" + gone(lost)) if available else (None, None)
+
+
+def app_picks(appid, current, root):
+    """([(tool or None, folder, why)] in order, the client's mapping without what the app's pick replaces): the Proton the player
+    picked in the app, for this program (games.json) and in general (request.json). steam-compatibility puts them into config.vdf
+    and state.json, but it runs only in a Steam session and after a Proton install, so here a pick made since then is still in the
+    app's own files."""
+    c = compat()
+    catalog, requests = c["tool_catalog"](root), c["game_requests"]()
+    state, general = c["read_json"](c["state_path"]("state.json")), c["read_json"](c["state_path"]("request.json"))
+    applied = state.get("games_applied")
+    asked = []
+    if appid in requests or isinstance(applied, dict) and appid in applied:
+        current = {app: name for app, name in current.items() if app != appid}
+        mine = requests.get(appid)
+        if mine is not None and c["valid_game_request"](appid, mine):
+            asked.append((mine, "your pick for it in the app"))
+    seq = general.get("seq")
+    if appid not in current and isinstance(seq, int) and seq > int(state.get("applied", 0) or 0):
+        asked.append((general, "your general pick in the app"))
+    return [(c["requested_tool"](request, catalog), request.get("dir"), why) for request, why in asked], current
+
+
+def choose(target, current, available, root):
+    """choose_tool, with the player's picks in the app first where nothing else applies them (Battle.net and other programs that are
+    neither a Steam game nor a shortcut)."""
+    if target.kind in PLANNED_KINDS:
+        return choose_tool(target.appid, current, available)
+    asked, current = app_picks(target.appid, current, root)
+    lost = ""
+    for name, folder, why in asked:
+        if name in available:
+            return name, why + lost
+        lost += "; %s, %s, is not installed here and was not used" % (why, folder)
+    name, why = choose_tool(target.appid, current, available)
+    return name, why + lost if name else why
+
+
+def prefix_keeper(target, name, available, root):
+    """The tool a program's prefix stays on instead of [name], or None when [name] may run it. DroidDeck-Proton 11-11.x writes
+    "GE-Proton11-11" in the prefix; 11-12.1 converts it to Valve's "11.0-100", which no 11-11 build takes back (prefix_family). A
+    stored pick reaches Battle.net only since app_picks, so an old one would convert a working prefix at the first start. A new
+    prefix, and one that 11-12.1 already converted, follow the pick."""
+    c = compat()
+    made_by = (read_text(os.path.join(target.compatdata, "version")) or "").partition("\n")[0].strip()
+    if not made_by or c["prefix_family"](made_by) != "ge":
+        return None
+    catalog = {tool["name"]: tool for tool in c["tool_catalog"](root)}
+    writes = {tool: c["tool_prefix_version"](root, catalog.get(tool)) for tool in available}
+    if not writes[name] or c["prefix_family"](writes[name]) == "ge":
+        return None
+    fits = {tool: available[tool] for tool, version in writes.items() if version and not c["prefix_risk"](made_by, version)}
+    if not fits:
+        return None
+    default = state_default()
+    return default if default in fits else newest_own(fits) or sorted(fits)[0]
 
 
 def named_tool(wanted, available):
@@ -896,11 +953,11 @@ def main(argv):
         else:
             target = locate(program, root)
     available = tools(root)
-    name, why = choose_tool(target.appid, mapping(root), available)
+    name, why = choose(target, mapping(root), available, root)
     if name is None:
         register_tools(root)
         available = tools(root)
-        name, why = choose_tool(target.appid, mapping(root), available)
+        name, why = choose(target, mapping(root), available, root)
     if name is None:
         say("no Proton is installed yet; open Steam once and it is downloaded for you")
         return 69
@@ -915,6 +972,15 @@ def main(argv):
     if own in available:
         name, why = own, own_why
     asked_tool = named_tool(wanted_tool, available)
+    keeper = None if asked_tool or target.kind in PLANNED_KINDS else prefix_keeper(target, name, available, root)
+    if keeper:
+        why = "%s, was not used: it would convert this prefix with no way back" % (name + ", " + why)
+        try:  # a note never stops the launch
+            compat()["note_replaced"]([{"app": target.appid, "what": "proton", "pick": name, "to": keeper, "reason": "prefix",
+                                        "title": TITLES.get(target.appid)}], root)
+        except Exception as error:
+            say("kept prefix not noted (%s)" % error)
+        name = keeper
     if asked_tool:
         name, why = asked_tool, "the tool the launch asked for"
     elif wanted_tool:

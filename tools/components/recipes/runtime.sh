@@ -14,11 +14,10 @@ for f in tools/linuxfs/overlay/usr/bin/* tools/linuxfs/overlay/usr/bin/steamos-p
 done
 if [ -f tools/gamescope/release.env ]; then
   . tools/gamescope/release.env
-  curl -fsSL --retry 5 --retry-all-errors --connect-timeout 20 -o gamescope.tzst "https://github.com/${GAMESCOPE_REPO:-${GITHUB_REPOSITORY}}/releases/download/${GAMESCOPE_TAG}/gamescope.tzst"
-  echo "${GAMESCOPE_SHA256}  gamescope.tzst" | sha256sum -c -
-  tar --use-compress-program=unzstd -xf gamescope.tzst -C "$D"
-  test -f "$D/usr/local/bin/gamescope"
-  rm gamescope.tzst
+  curl -fsSL --retry 5 --retry-all-errors --connect-timeout 20 -o gamescope.apk "$GAMESCOPE_APK_URL"
+  echo "${GAMESCOPE_APK_SHA256}  gamescope.apk" | sha256sum -c -
+  tools/gamescope/unpack.sh gamescope.apk "$D"
+  rm gamescope.apk
 fi
 . tools/linuxfs/uruntime.env
 curl -fsSL --retry 5 --retry-all-errors --connect-timeout 20 -o uruntime "https://github.com/VHSgunzo/uruntime/releases/download/${URUNTIME_VERSION}/${URUNTIME_ASSET}"

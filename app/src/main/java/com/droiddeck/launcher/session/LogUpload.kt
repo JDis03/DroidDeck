@@ -33,6 +33,7 @@ import com.droiddeck.launcher.BuildConfig
 import com.droiddeck.launcher.FrontEndActivity
 import com.droiddeck.launcher.R
 import com.droiddeck.launcher.core.DeviceSupport
+import com.droiddeck.launcher.core.WowOnly
 import java.io.File
 import java.io.IOException
 import java.lang.ref.WeakReference
@@ -68,6 +69,8 @@ object LogUpload {
     internal const val NOTIFICATION_ID = 0x4C4F47
     internal const val EXTRA_CODE = "code"
     private val main = Handler(Looper.getMainLooper())
+    /** Nexus is not MaliBridge: its logs never go to MaliBridge's developer. Share logs makes the same zip for the player to send. */
+    val offered: Boolean get() = !WowOnly.on
 
     private fun prefs(context: Context) = context.getSharedPreferences("log_upload", Context.MODE_PRIVATE)
 
@@ -127,6 +130,7 @@ object LogUpload {
 
     /** The last code, for the Send logs rows (Compose reads it as state). */
     fun lastCode(context: Context): String? {
+        if (!offered) return null
         if (!codeLoaded) { codeLoaded = true; codeState = LastCode.read(context) }
         return codeState
     }
@@ -190,6 +194,7 @@ object LogUpload {
      * upload starts at once with it. The one-time consent is still asked first when it was never given; no consent, no upload.
      */
     fun start(activity: Activity, folder: () -> File?, presetNote: String?) {
+        if (!offered) return
         host = WeakReference(activity)
         if (sendingSince != null) { progressHidden = false; showProgress(activity); return }
         if (SessionLogShare.progress != null) return

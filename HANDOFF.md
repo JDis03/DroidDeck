@@ -9,23 +9,25 @@ lives in a local server that is not in this repo; this file copies what another 
 | What | Branch | State |
 | --- | --- | --- |
 | Nexus itself (base for all new work) | `claude/project-thread-650wmk` (PR #1), called `nexus-pr1` on the owner's PC | current |
-| "WoW touch" on-screen controls | `agy/controles-wow` (PR #8) | on the owner's phone, waiting for his in-game test |
-| WoW's settings before its first start from Battle.net | `claude/mando-forever-plus-wpjftg` (PR #9) | not tried on a phone |
+| "WoW touch" on-screen controls | merged (PR #8) | tested in game by the owner on 2026-12-29: works |
 | MaliBridge 0.5.7 | PR #7 | the owner has not decided whether it stays |
-| MaliBridge 0.5.8 | PR #10, on top of PR #7's commit | APK not built yet, nothing run on a phone; it turns Performance Plus on, and WoW has no Steam id, so it does not turn itself off after a crash |
 | DXVK 3.2.1 | PR #6, and PR #1 of JDis03/dxvk | in-game comparison pending; needs a published dxvk release first |
 | ForeverTouch updater, `nexus.sh` phone search | PRs #4 and #5 | their commits are already in the base; the owner has not said to close them |
+| Publishing Nexus and its updates | `claude/project-thread-3n6k0g` (PR #11) | written, not built; nothing published |
 | Older single-screen attempt | PR #2 | do not merge |
 | "Touch and hold" choice for the touchpad | `feat/touchpad-hold-right-click` | one commit on an old upstream `main`, not in Nexus |
 
 `main` follows upstream DroidDeck. Do not base Nexus work on it.
 
-The owner's phone runs `agy/controles-wow` with MaliBridge 0.5.7 and DXVK 3.2.1. That build comes from the local branch
+The owner's phone runs the base with MaliBridge 0.5.7 and DXVK 3.2.1. That build comes from the local branch
 `prueba/controles-wow`, which is never pushed: its MaliBridge commit exists only on the owner's PC. PRs #6 and #7 hold
 the public version of those two parts.
 
 The addon is a separate public repo, JDis03/ForeverTouch, with its own `HANDOFF.md`. The Forever Plus launcher is
-private: never copy its source into this repo.
+a closed program: never copy its source or its exe into this repo. Every published APK carries the exe (owner, 2026-12-29).
+
+ForeverTouch's PR #15 publishes its first release, which Nexus's updater and the launcher download from. Merge it only when
+the owner says "publica".
 
 ## "WoW touch"
 
@@ -34,33 +36,37 @@ Code: `input/WowTouchPreset.kt`; tests: `WowTouchPresetTest.kt` (also renders a 
 - It is the default on a fresh WoW-only install. On an existing one it is only added to the list.
 - The sticks are the game's own analog LS/RS. Keys (WASD, arrows) were tried and made walking bad.
 - The buttons send keys: jump = Space, hand = `F`, auto-run = Num Lock, ESC = Escape. ForeverTouch binds `F` to interact
-  (its PR #22, `claude/tecla-interactuar`), so players set up nothing.
+  (in its `main` since 2026-12-29), so players set up nothing.
 - Icons are ConsolePort 3.3.20 art (Artistic License 2.0, notice included), referenced by `image` name. Do not add new
   `InputButtonIcons` codes: an older build rejects the whole input library when it reads an unknown one.
 - `upgrade()` moves a stored preset to the new version only when the player did not edit it. If you change positions or
   keys again, it must still recognise the versions stored before.
 - Physical controller play must stay as it is.
 
-The sticks need `GamePadEnable "1"`. Battle.net starts WoW with `WTF/Config.wtf`, which `droiddeck-battlenet` writes
-(`wow_settings`, and `new_wow_settings` for a game installed while Battle.net is open). The Forever Plus launcher does
-this itself at every start, so Nexus has nothing to do there.
-
-Not checked: the four controls in game, and native sticks on an account that never had ConsolePort.
+Not checked: native sticks on an account that never had ConsolePort.
 
 ## Next, in order
 
-1. The owner's test of sticks, hand, auto-run and ESC. When he says it is good, merge `agy/controles-wow` into the base.
-2. In-app updates. The updater exists (`update/MaliUpdater.kt`) but is off (`DROIDDECK_APP_UPDATES=0`). Blocked: the owner
-   has not said where to publish the APK. A public APK would expose the private launcher inside it.
-3. Battle.net ignores the Proton picked in Nexus. Honour it, or pin 11-11.10; 11-12.1 failed to start on the owner's
-   phone. Check fresh installs too: `ProtonExtras.VALIDATED_OWN` lists 11-12.1 first. See `choose_tool` and
-   `planned_tool` in `tools/linuxfs/overlay/usr/local/bin/droiddeck-proton-run`. Not reproduced on a copy yet.
-4. First run: the Linux runtime is not installed by itself, yet the card says "Waiting" for ever
-   (`FrontEndActivity.autoUpdateRuntime` returns when nothing is installed).
+1. The owner's phone test of MaliBridge 0.5.8 (PR #10) against 0.5.7. PRs #9 and #10 are reviewed, with no blockers.
+2. Publish Nexus on GitHub Releases, launcher included (the owner's decision). `docs/nexus-release.md` says how, and
+   `tools/nexus.sh publicar` prepares the APK. Publishing and tagging are the owner's own steps. The key exists on the owner's PC
+   and its public fingerprint is in `keystore/nexus-signer.sha256`. Before the first version: the phone test of item 3, a full
+   `publicar` on the owner's PC (item 6) and Google's developer registration. Nexus sends nothing to MaliBridge's author (the
+   owner's decision, `LogUpload.offered`): no "Send logs", no score question after playing, no "Report result" link. Players use
+   Share logs. When a newer MaliBridge or DroidDeck is brought in, check that it adds no other upload.
+3. Battle.net's Proton, to test on the phone. It ignored the Proton picked in Nexus because only `steam-compatibility` applied the
+   pick, and that runs in a Steam session or after a Proton install. `droiddeck-proton-run` (`app_picks`) now reads it at each
+   launch. New installs get 11-11.10 first and 11-12.1 next to it for WoW Forever+. 11-12.1 converts a prefix made by 11-11.x
+   with no way back, so an existing Battle.net stays on 11-11.x whatever is picked (`prefix_keeper`) and the player is told; the
+   owner's phone has such an old pick. A new prefix follows the pick, and Battle.net may not start on 11-12.1. WoW opened from
+   Battle.net runs on Battle.net's Proton, so a pick on the WoW tile has no effect.
+4. First run now installs the Linux runtime by itself on Wi-Fi (`RuntimeAutoUpdate.mayRun`). Not tested on a phone yet.
 5. WoW in a window smaller than the session runs at about 1.4 fps (CPU copy). Keep its size equal to the session's.
-6. Decide the gamescope pin in `release.env`; until then `tools/build_local.sh` fails.
+6. `tools/build_local.sh` takes gamescope from MaliBridge 0.5.7's public APK (`tools/gamescope/unpack.sh`), the same bytes the
+   phone runs. The step was tried with the real APK; a full build was not. It also downloads nine packages from Valve's servers
+   (`tools/mangoapp`, `tools/pipewire`), not checked from the cloud.
 
-3, 4 and 5 can be worked on without the phone. The rest needs the owner.
+5 can be worked on without the phone. The rest needs the owner.
 
 ## Working here
 

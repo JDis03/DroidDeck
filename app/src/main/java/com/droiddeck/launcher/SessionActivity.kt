@@ -1385,8 +1385,8 @@ class SessionActivity : ComponentActivity(), SurfaceHolder.Callback, com.droidde
                     onRetry = { retrySession() },
                     onRepair = if (repairOffered) ({ repairRuntime() }) else null,
                     onShareLogs = { shareCurrentSessionLogs() },
-                    onSendLogs = { sendCurrentSessionLogs() },
-                    onReport = { reportResult() },
+                    onSendLogs = if (com.droiddeck.launcher.session.LogUpload.offered) ({ sendCurrentSessionLogs() }) else null,
+                    onReport = if (com.droiddeck.launcher.core.WowOnly.on) null else ({ reportResult() }),
                     onClose = { finish() },
                     flood = floodColor?.let { androidx.compose.ui.graphics.Color(it) },
                     onFlooded = {

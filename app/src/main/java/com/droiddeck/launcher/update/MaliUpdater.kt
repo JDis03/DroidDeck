@@ -41,10 +41,13 @@ object MaliUpdater {
 
     val repo: String get() = BuildConfig.UPDATES_REPO
 
-    /** True for the .mali build: its Updates tab follows MaliBridge's releases. */
+    /** True for the .mali build, whose Updates tab follows MaliBridge's releases, and for a published Nexus, which follows its own. */
     val forThisBuild: Boolean get() = repo.isNotBlank()
 
-    val installedTag: String get() = BuildConfig.MALI_RELEASE
+    val installedTag: String get() = BuildConfig.UPDATES_RELEASE
+
+    /** Whose releases these are, as the Updates tab names them. */
+    val product: String get() = BuildConfig.UPDATES_PRODUCT
 
     fun enabled(context: Context) = prefs(context).getBoolean(KEY_ENABLED, true)
     fun setEnabled(context: Context, on: Boolean) = prefs(context).edit().putBoolean(KEY_ENABLED, on).apply()
@@ -59,7 +62,7 @@ object MaliUpdater {
 
     fun cached(context: Context): MaliReleases.Release? {
         val raw = prefs(context).getString(KEY_RELEASE, null) ?: return null
-        return runCatching { MaliReleases.parseRelease(JSONObject(raw), repo) }.getOrNull()
+        return runCatching { MaliReleases.parseRelease(JSONObject(raw), repo, BuildConfig.UPDATES_APK) }.getOrNull()
     }
 
     sealed class Check {
@@ -80,7 +83,7 @@ object MaliUpdater {
         val cached = cached(context)
         if (cached != null && now - lastCheck(context) in 0 until MaliReleases.MANUAL_INTERVAL_MS) return Check.Done(cached)
         val fetch = try {
-            MaliReleases.fetchLatest(http, repo, p.getString(KEY_ETAG, null).takeIf { cached != null }, now)
+            MaliReleases.fetchLatest(http, repo, p.getString(KEY_ETAG, null).takeIf { cached != null }, now, BuildConfig.UPDATES_APK)
         } catch (e: Exception) {
             p.edit().putLong(KEY_RETRY_AT, now + MaliReleases.FAILED_RETRY_MS).apply()
             return Check.Failed(e.message ?: e.javaClass.simpleName, e)
@@ -108,7 +111,7 @@ object MaliUpdater {
 
     /**
      * NEWER only when the release is really another APK: a build whose recorded tag fell behind
-     * (tools/release/mali-release.txt not raised) would otherwise be offered itself forever, so a
+     * (tools/release/mali-release.txt or nexus-release.txt not raised) would otherwise be offered itself forever, so a
      * release whose checksum is this APK's own counts as CURRENT.
      */
     fun standing(context: Context, release: MaliReleases.Release): MaliReleases.Standing {

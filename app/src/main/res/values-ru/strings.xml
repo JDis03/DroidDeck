@@ -1448,7 +1448,7 @@
     <string name="load_desktop_detail">Подготовка рабочего стола</string>
     <string name="load_opening">Открытие</string>
     <string name="load_opening_detail">Ожидание первого кадра</string>
-    <string name="ff_stalled">Нет изображения уже %1$d с. %2$s Если так и останется, отмените и нажмите Send logs to MaliBridge.</string>
+    <string name="ff_stalled">Нет изображения уже %1$d с. %2$s Если так и останется, отмените и нажмите Поделиться журналами.</string>
     <string name="ff_gpu_call">%1$s завис в драйвере GPU устройства (%2$s, %3$d с).</string>
     <string name="ff_gpu_wait">%1$s ждёт GPU устройства (%2$s, %3$d с).</string>
     <string name="ff_gamescope">gamescope, который выводит Steam на экран, не запущен.</string>

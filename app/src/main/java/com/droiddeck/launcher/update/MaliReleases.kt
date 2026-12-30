@@ -8,8 +8,8 @@ import java.io.InputStream
 import java.time.Instant
 
 /**
- * The MaliBridge build's updates: the newest GitHub release of the MaliBridge repository (not
- * DroidDeck's catalog), its APK and checksum assets, and the checks a downloaded APK must pass.
+ * The updates of the MaliBridge build and of a published Nexus: the newest GitHub release of its own repository
+ * (not DroidDeck's catalog), its APK and checksum assets, and the checks a downloaded APK must pass.
  * Nothing here touches Android, so the rules are unit-tested with a fake network.
  */
 object MaliReleases {
@@ -17,9 +17,9 @@ object MaliReleases {
     const val MANUAL_INTERVAL_MS = 60L * 1000
     private const val RATE_LIMITED_FALLBACK_MS = 60L * 60 * 1000
     const val FAILED_RETRY_MS = 30L * 60 * 1000
-    private const val APK_PREFIX = "DroidDeck-MaliBridge-"
+    /** What MaliBridge's APKs are named; Nexus's are Nexus-<tag>.apk (BuildConfig.UPDATES_APK). */
+    const val MALIBRIDGE_APK = "DroidDeck-MaliBridge"
     private const val MAX_CHECKSUM_BYTES = 4096
-    private val APK_NAME = Regex("""^DroidDeck-MaliBridge-v[0-9][0-9A-Za-z.+_-]*\.apk$""")
     private val SHA256 = Regex("^[0-9a-fA-F]{64}$")
 
     // ---- versions ---------------------------------------------------------------------------
@@ -129,7 +129,7 @@ object MaliReleases {
         return if (c > 0) Standing.NEWER else Standing.CURRENT
     }
 
-    fun parseRelease(root: JSONObject, repo: String): Release {
+    fun parseRelease(root: JSONObject, repo: String, apkName: String = MALIBRIDGE_APK): Release {
         if (root.optBoolean("draft") || root.optBoolean("prerelease")) {
             throw Failure(Reason.NOT_STABLE, "", "The newest release is a draft or a pre-release")
         }
@@ -150,7 +150,7 @@ object MaliReleases {
                 githubDigest(if (a.isNull("digest")) null else a.optString("digest")),
             )
         }
-        val apk = pickApk(assets, tag)
+        val apk = pickApk(assets, tag, apkName)
         return Release(
             tag,
             root.optString("name").ifBlank { tag },
@@ -166,14 +166,15 @@ object MaliReleases {
         d?.takeIf { it.startsWith("sha256:", ignoreCase = true) }?.substring(7)?.takeIf { SHA256.matches(it) }?.lowercase()
 
     /**
-     * The release's APK: DroidDeck-MaliBridge-<tag>.apk when it is there, else the one APK whose
-     * name starts with the tag (DroidDeck-MaliBridge-<tag>-test.apk). An APK named after another
+     * The release's APK: <apkName>-<tag>.apk when it is there, else the one APK whose
+     * name starts with the tag (<apkName>-<tag>-test.apk). An APK named after another
      * tag is none: a release that kept last version's APK would otherwise install it as this one.
      */
-    fun pickApk(assets: List<Asset>, tag: String): Asset? {
-        val candidates = assets.filter { APK_NAME.matches(it.name) && it.size > 0 }
-        candidates.firstOrNull { it.name == "$APK_PREFIX$tag.apk" }?.let { return it }
-        val forTag = candidates.filter { it.name.startsWith("$APK_PREFIX$tag-") || it.name.startsWith("$APK_PREFIX$tag.") }
+    fun pickApk(assets: List<Asset>, tag: String, apkName: String = MALIBRIDGE_APK): Asset? {
+        val named = Regex("^" + Regex.escape(apkName) + """-v[0-9][0-9A-Za-z.+_-]*\.apk$""")
+        val candidates = assets.filter { named.matches(it.name) && it.size > 0 }
+        candidates.firstOrNull { it.name == "$apkName-$tag.apk" }?.let { return it }
+        val forTag = candidates.filter { it.name.startsWith("$apkName-$tag-") || it.name.startsWith("$apkName-$tag.") }
         return forTag.singleOrNull()
     }
 
@@ -224,7 +225,7 @@ object MaliReleases {
      * address, so the last answer's ETag goes with each request (a 304 does not use it up), and
      * a 403/429 with the limit spent waits for the reset time GitHub gives.
      */
-    fun fetchLatest(http: Http, repo: String, etag: String?, now: Long): Fetch {
+    fun fetchLatest(http: Http, repo: String, etag: String?, now: Long, apkName: String = MALIBRIDGE_APK): Fetch {
         val headers = buildMap {
             put("Accept", "application/vnd.github+json")
             put("X-GitHub-Api-Version", "2022-11-28")
@@ -234,7 +235,7 @@ object MaliReleases {
         val r = http.get(latestUrl(repo), headers, 1 shl 20)
         return when (r.code) {
             200 -> {
-                val release = parseRelease(JSONObject(r.body), repo)
+                val release = parseRelease(JSONObject(r.body), repo, apkName)
                 Fetch.Fresh(release, r.header("ETag"), r.body)
             }
             304 -> Fetch.NotModified

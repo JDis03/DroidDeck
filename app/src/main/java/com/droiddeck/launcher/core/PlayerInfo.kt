@@ -17,6 +17,15 @@ import java.net.URLEncoder
 /** The version the player knows the app by. */
 internal fun appVersionLabel(): String = BuildConfig.MALIBRIDGE_VERSION.ifEmpty { BuildConfig.VERSION_NAME }
 
+/** Settings > About: Nexus's own version first, then the bridge it carries. */
+internal fun aboutVersion(
+    product: String = BuildConfig.UPDATES_PRODUCT, version: String = BuildConfig.VERSION_NAME, bridge: String = BuildConfig.MALIBRIDGE_VERSION,
+): String = when {
+    product != "Nexus" -> appVersionLabel()
+    bridge.isEmpty() -> version
+    else -> "$version · MaliBridge $bridge"
+}
+
 /** Puts [text] on the clipboard and says so. */
 internal fun copyText(context: Context, label: String, text: String) {
     context.getSystemService(ClipboardManager::class.java)?.setPrimaryClip(ClipData.newPlainText(label, text))
