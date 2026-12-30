@@ -1,6 +1,6 @@
-## 2026-12-29 21:48 — nexus
-**Summary**: Battle.net and WoW start on Proton 11-12.1 on the main phone, on the user's real prefix after a verified backup. The real bug is that Nexus ignores the picked Proton; PR #11 fixes it and is not installed yet. Corrected my comment on PR #11.
-**Verified**: Session log 2026-12-29-04-battle-net: launch line names 11-12.1, prefix upgrade logged, Wow-arm64.exe on DXVK v3.2.1-22, exit 0, no crash entries; user's report. Backup md5-identical, 6027 files.
+## 2026-12-29 21:54 — nexus
+**Summary**: Built a test APK with PR #11 on top of the bridge 0.5.8 test branch, at the user's request; not installed. PR #11's new prefix_keeper keeps an 11-11.x Battle.net on 11-11.x, and an already converted one (the user's) follows the pick.
+**Verified**: nexus.sh compilar OK; tests proton_run_tool, proton_pin, nexus_release, gamescope_unpack, battlenet OK; APK contents compared with the previous one (nothing missing, same signing certificate, launcher inside). Not run on a phone.
 **Completed**: none
 ---
 ## 2026-12-29 16:43 — nexus
