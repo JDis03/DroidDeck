@@ -54,12 +54,13 @@ Not checked: native sticks on an account that never had ConsolePort.
    `publicar` on the owner's PC (item 6) and Google's developer registration. Nexus sends nothing to MaliBridge's author (the
    owner's decision, `LogUpload.offered`): no "Send logs", no score question after playing, no "Report result" link. Players use
    Share logs. When a newer MaliBridge or DroidDeck is brought in, check that it adds no other upload.
-3. Battle.net's Proton, to test on the phone. It ignored the Proton picked in Nexus because only `steam-compatibility` applied the
-   pick, and that runs in a Steam session or after a Proton install. `droiddeck-proton-run` (`app_picks`) now reads it at each
-   launch. New installs get 11-11.10 first and 11-12.1 next to it for WoW Forever+. 11-12.1 converts a prefix made by 11-11.x
-   with no way back, so an existing Battle.net stays on 11-11.x whatever is picked (`prefix_keeper`) and the player is told; the
-   owner's phone has such an old pick. A new prefix follows the pick, and Battle.net may not start on 11-12.1. WoW opened from
-   Battle.net runs on Battle.net's Proton, so a pick on the WoW tile has no effect.
+3. Battle.net's Proton, to test on the phone with this build. It ignored the Proton picked in Nexus because only
+   `steam-compatibility` applied the pick, and that runs in a Steam session or after a Proton install. `droiddeck-proton-run`
+   (`app_picks`) now reads it at each launch. Battle.net and WoW start on 11-12.1 on the owner's phone (one session of about 8
+   minutes, 2026-12-29); an earlier note here that they did not was a misreading. That session converted the prefix to 11-12.1's
+   format, so his pick must stay on 11-12.1. A converted prefix goes back to 11-11.x only on Battle.net's own pick, with a warning
+   (`converted_prefix_tool`). New installs get 11-12.1, the owner's choice of 2026-12-18, which WoW Forever+ needs too. WoW opened
+   from Battle.net runs on Battle.net's Proton, so a pick on the WoW tile has no effect.
 4. First run now installs the Linux runtime by itself on Wi-Fi (`RuntimeAutoUpdate.mayRun`). Not tested on a phone yet.
 5. WoW in a window smaller than the session runs at about 1.4 fps (CPU copy). Keep its size equal to the session's.
 6. `tools/build_local.sh` takes gamescope from MaliBridge 0.5.7's public APK (`tools/gamescope/unpack.sh`), the same bytes the

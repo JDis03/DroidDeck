@@ -37,11 +37,11 @@ La última release del repositorio tiene que ser siempre la de la app. Publica c
 ## Lo que ve alguien con un teléfono sin Nexus
 
 1. Android pide permiso para instalar apps desde el navegador, y Play Protect puede avisar.
-2. Nexus baja solo su Linux (unos 290 MB) y dos Proton, primero el de Battle.net y después el de WoW Forever+ (este pesa unos
-   630 MB), si hay Wi-Fi y el ahorro de batería está apagado. Si no, espera a que toque el botón.
+2. Nexus baja solo su Linux (unos 290 MB) y Proton (unos 630 MB) si hay Wi-Fi y el ahorro de batería está apagado. Si no, espera
+   a que toque el botón.
 3. En "WoW Forever+", el launcher ofrece instalar el juego (unos 430 MB al empezar). Hace falta una cuenta de Forever Plus.
-4. Battle.net usa Proton 11-11.10, o el que la persona elija en Nexus. Con el 11-12.1 no abrió en el teléfono del dueño.
-   Un Battle.net que ya corre con el 11-11 no pasa al 11-12.1 aunque alguien lo elija, porque no tendría vuelta atrás. Nexus lo avisa.
+4. Battle.net usa Proton 11-12.1, o el que la persona elija en Nexus. El 11-12.1 cambia el formato de los archivos de Battle.net:
+   si después alguien elige el 11-11, Nexus le avisa que quizá no abra.
 5. La primera actualización pide permiso para que Nexus instale apps. Después basta un toque por versión.
 
 ## Licencias

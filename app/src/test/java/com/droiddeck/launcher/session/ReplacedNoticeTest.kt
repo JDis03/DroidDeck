@@ -37,6 +37,7 @@ class ReplacedNoticeTest {
         assertEquals(R.string.compat_replaced_missing, ReplacedNotice.messageId(note("proton", "not_installed")))
         assertEquals(R.string.compat_replaced_unvalidated, ReplacedNotice.messageId(note("proton", "unvalidated")))
         assertEquals(R.string.compat_replaced_prefix, ReplacedNotice.messageId(note("proton", "prefix")))
+        assertEquals(R.string.compat_replaced_prefix_back, ReplacedNotice.messageId(note("proton", "prefix_back")))
         assertEquals(R.string.compat_replaced_layer_warn, ReplacedNotice.messageId(note("dxvk", "gpu_ceiling_warn")))
         assertEquals(R.string.compat_replaced_pipeline, ReplacedNotice.messageId(note("proton", "pipeline_library")))
         assertEquals(R.string.compat_replaced_feature_level_kept, ReplacedNotice.messageId(note("featurelevel", "kept")))

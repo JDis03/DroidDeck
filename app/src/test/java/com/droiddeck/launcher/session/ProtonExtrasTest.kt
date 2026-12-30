@@ -380,39 +380,39 @@ class ProtonExtrasTest {
             release("GE-Proton11-12", asset("GE-Proton11-12-aarch64.tar.gz"))))?.tag)
         assertTrue(ProtonExtras.isValidated("DroidDeck-Proton 11-11.10"))
         assertFalse(ProtonExtras.isValidated("DroidDeck-Proton 11-12.1"))
-        // Nexus: 11-12.1 is in the shipped list for WoW Forever+, and is not the default
-        assertEquals("DroidDeck-Proton-11-12.1", ProtonExtras.VALIDATED_OWN.last())
+        // Nexus: 11-12.1 is the shipped default (JDis03/droiddeck-mali acb4d0d)
+        assertEquals("DroidDeck-Proton-11-12.1", ProtonExtras.VALIDATED_OWN.first())
     }
 
-    // New installs get 11-11.10, as in MaliBridge 0.5.7 (release prep T11, 11-04): Battle.net did not start on 11-12.1 on the owner's
-    // phone. Nexus keeps 11-12.1 validated and selectable, and installs it next to the default for WoW Forever+ (below).
+    // Nexus (JDis03/droiddeck-mali acb4d0d, the user's choice 2026-12-18): new installs get 11-12.1; 11-11.10 and 11-11.11 stay
+    // validated and selectable. MaliBridge 0.5.7 shipped 11-11.10 first (release prep T11, 11-04).
     @Test
     fun theDefaultIsTheTabletTestedBuildAndTheNewerOneStaysSelectable() {
         // the shipped pin (the class's @Before turns it off for the older unpinned tests)
         ProtonExtras.validatedOwn = ProtonExtras.VALIDATED_OWN
         val context = RuntimeEnvironment.getApplication()
         val own = tool("droiddeck")
-        assertEquals("DroidDeck-Proton-11-11.10", ProtonExtras.VALIDATED_OWN.first())
-        assertEquals("DroidDeck-Proton-11-11.10", ProtonExtras.pinnedDefault())
+        assertEquals("DroidDeck-Proton-11-12.1", ProtonExtras.VALIDATED_OWN.first())
+        assertEquals("DroidDeck-Proton-11-12.1", ProtonExtras.pinnedDefault())
         // a fresh install: what the Proton list offers to install, what the session install asks for
-        assertEquals("DroidDeck-Proton-11-11.10", ProtonExtras.cachedLatest(context, own))
+        assertEquals("DroidDeck-Proton-11-12.1", ProtonExtras.cachedLatest(context, own))
         val requests = File(LinuxRuntime.rootDir(context), "root/.dd-proton-extra").apply { delete() }
         ProtonExtras.enqueue(context, own)
-        assertEquals("droiddeck --tag DroidDeck-Proton-11-11.10\n", requests.readText())
+        assertEquals("droiddeck --tag DroidDeck-Proton-11-12.1\n", requests.readText())
         ProtonExtras.unqueue(context, own)
         // the tags tried in turn: the default first; an update the player tapped first when it is validated
-        assertEquals(listOf("DroidDeck-Proton-11-11.10", "DroidDeck-Proton-11-11.11", "DroidDeck-Proton-11-12.1"),
+        assertEquals(listOf("DroidDeck-Proton-11-12.1", "DroidDeck-Proton-11-11.10", "DroidDeck-Proton-11-11.11"),
             ProtonExtras.pinnedTries(null, ProtonExtras.VALIDATED_OWN))
-        assertEquals(listOf("DroidDeck-Proton-11-11.11", "DroidDeck-Proton-11-11.10", "DroidDeck-Proton-11-12.1"),
+        assertEquals(listOf("DroidDeck-Proton-11-11.11", "DroidDeck-Proton-11-12.1", "DroidDeck-Proton-11-11.10"),
             ProtonExtras.pinnedTries("DroidDeck-Proton-11-11.11", ProtonExtras.VALIDATED_OWN))
-        assertEquals(listOf("DroidDeck-Proton-11-11.10", "DroidDeck-Proton-11-11.11", "DroidDeck-Proton-11-12.1"),
+        assertEquals(listOf("DroidDeck-Proton-11-12.1", "DroidDeck-Proton-11-11.10", "DroidDeck-Proton-11-11.11"),
             ProtonExtras.pinnedTries("DroidDeck-Proton-11-14.8", ProtonExtras.VALIDATED_OWN))
         // 11-11.x stay validated; a player on one of them is offered 11-12.1 (selectable), never moved on his own
         assertTrue(ProtonExtras.isValidated("DroidDeck-Proton 11-11.11"))
         assertTrue(ProtonExtras.isValidated("DroidDeck-Proton 11-11.10"))
         assertEquals("DroidDeck-Proton-11-12.1", ProtonExtras.pinnedUpdate(listOf("DroidDeck-Proton 11-11.10"), ProtonExtras.VALIDATED_OWN))
         // a player on an unvalidated newer build gets the default next to it
-        assertEquals("DroidDeck-Proton-11-11.10", ProtonExtras.pinnedUpdate(listOf("DroidDeck-Proton 11-14.8"), ProtonExtras.VALIDATED_OWN))
+        assertEquals("DroidDeck-Proton-11-12.1", ProtonExtras.pinnedUpdate(listOf("DroidDeck-Proton 11-14.8"), ProtonExtras.VALIDATED_OWN))
     }
 
     // Nexus: WoW Forever+ runs on ForeverPlusBundle.PROTON; a build carrying the launcher installs it next to the player's build.
@@ -435,7 +435,7 @@ class ProtonExtrasTest {
         ProtonExtras.setDeclined(context, false)
         File(installTool(tools, "DroidDeck-Proton 11-12.1"), "compatibilitytool.vdf").writeText(vdf("DroidDeck-Proton-11-12.1"))
         assertNull(ProtonExtras.autoUpdate(context, own))
-        // both stay: 11-11.10 is the default, 11-12.1 WoW Forever+'s
+        // both stay: 11-12.1 is the default, 11-11.10 the build the player's games are on
         ProtonExtras.tidy(context)
         assertEquals(listOf("DroidDeck-Proton 11-11.10", "DroidDeck-Proton 11-12.1"), ProtonExtras.installedAll(context, own))
     }
@@ -510,7 +510,7 @@ class ProtonExtrasTest {
     // DroidDeck-Proton is installed). Fails on 189164c0a: autoUpdate null, no offer.
     @Test
     fun aValidatedBuildAKnownGameNeedsIsInstalledNextToTheNewerOneAndOfferedInTheList() {
-        // Nexus also validates 11-12.1; this mechanism is tested with MaliBridge 0.5.7's list, where 11-11.11 is the newest.
+        // Nexus ships 11-12.1 first (acb4d0d); this mechanism is tested with MaliBridge 0.5.7's list, where 11-11.11 is the newest.
         ProtonExtras.validatedOwn = listOf("DroidDeck-Proton-11-11.10", "DroidDeck-Proton-11-11.11")
         val context = RuntimeEnvironment.getApplication()
         val own = tool("droiddeck")
@@ -554,7 +554,7 @@ class ProtonExtrasTest {
     // "Remove old DroidDeck-Proton versions" removes 11-11.10 when 11-11.11 is the newest: that is a removal by hand too.
     @Test
     fun removingOlderBuildsCountsAsRemovedByHand() {
-        // Nexus also validates 11-12.1; this mechanism is tested with MaliBridge 0.5.7's list, where 11-11.11 is the newest.
+        // Nexus ships 11-12.1 first (acb4d0d); this mechanism is tested with MaliBridge 0.5.7's list, where 11-11.11 is the newest.
         ProtonExtras.validatedOwn = listOf("DroidDeck-Proton-11-11.10", "DroidDeck-Proton-11-11.11")
         val context = RuntimeEnvironment.getApplication()
         val own = tool("droiddeck")

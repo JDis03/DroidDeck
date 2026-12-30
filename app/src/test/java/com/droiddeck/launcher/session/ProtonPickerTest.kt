@@ -105,7 +105,7 @@ class ProtonPickerTest {
         // 11-11.10 is back within reach for a player who has 11-11.11 (Resident Evil 5)
         assertEquals(listOf("DroidDeck-Proton-11-12.2", "DroidDeck-Proton-11-12.1", "DroidDeck-Proton-11-11.10", "DroidDeck-Proton-11-7.5"),
             choices.map { it.tag })
-        // Nexus: 11-12.1 is validated too
+        // Nexus: 11-12.1 is validated too (the shipped default, acb4d0d)
         assertEquals(listOf(false, true, true, false), choices.map { it.tested })
         // GE-Proton and proton-cachyos carry no MaliBridge test claim either way
         val ge = ProtonExtras.choicesFrom(tool("ge"), listOf(ProtonExtras.Asset("GE-Proton11-5", "x", "https://x", null, 1L, "ab".repeat(32))),
@@ -125,14 +125,14 @@ class ProtonPickerTest {
         assertNull(ProtonExtras.exactPick(tool("ge"), release("GE-Proton11-5", asset("GE-Proton11-5-aarch64.tar.gz", sum), prerelease = true), "GE-Proton11-5"))
         // every automatic path keeps the pin: the asked tag only when validated, then the list
         val pin = ProtonExtras.VALIDATED_OWN
-        assertEquals(listOf("DroidDeck-Proton-11-11.11", "DroidDeck-Proton-11-11.10", "DroidDeck-Proton-11-12.1"), ProtonExtras.pinnedTries("DroidDeck-Proton-11-11.11", pin))
+        assertEquals(listOf("DroidDeck-Proton-11-11.11", "DroidDeck-Proton-11-12.1", "DroidDeck-Proton-11-11.10"), ProtonExtras.pinnedTries("DroidDeck-Proton-11-11.11", pin))
         assertEquals(pin, ProtonExtras.pinnedTries("DroidDeck-Proton-11-14.8", pin))
         assertNull(ProtonExtras.pickAsset(own, JSONArray().put(untested)))
     }
 
     @Test
     fun anUntestedDroidDeckProtonBuildIsAlwaysThePlayersPickAndIsNeverTidiedAway() {
-        // Nexus also validates 11-12.1; this mechanism is tested with MaliBridge 0.5.7's list, where 11-11.11 is the newest.
+        // Nexus ships 11-12.1 first (acb4d0d); this mechanism is tested with MaliBridge 0.5.7's list, where 11-11.11 is the newest.
         ProtonExtras.validatedOwn = listOf("DroidDeck-Proton-11-11.10", "DroidDeck-Proton-11-11.11")
         val own = tool("droiddeck")
         installTool("DroidDeck-Proton-11-11.10")

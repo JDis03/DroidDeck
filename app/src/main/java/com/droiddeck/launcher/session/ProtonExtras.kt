@@ -61,11 +61,11 @@ object ProtonExtras {
      * player's games on it and deleted 11-11.x, and the first player who got it lost most of his games). Written to the guest
      * (/etc/droiddeck/proton-validated, see SessionFiles) for steam-compatibility and droiddeck-proton-extra, which carry the
      * same list as a fallback (tools/tests/test_proton_pin.py checks all three). 11-11.10: G925 tablet 11-04; 11-11.11: 11-11.10
-     * plus one 32-bit loader fix, same GE-Proton11-11 base and prefix version, player logs on Mali run games on it. Nexus adds
-     * 11-12.1, last: WoW Forever+ asks for it by name and the app installs it for that (ForeverPlusBundle.PROTON); Battle.net did
-     * not start on it on the owner's phone, so it is not the default.
+     * plus one 32-bit loader fix, same GE-Proton11-11 base and prefix version, player logs on Mali run games on it. Nexus puts
+     * 11-12.1 first (the owner's choice, 2026-12-18): WoW Forever+ asks for it by name (ForeverPlusBundle.PROTON), and Battle.net
+     * and WoW start on it on the owner's phone (2026-12-29).
      */
-    val VALIDATED_OWN = listOf("DroidDeck-Proton-11-11.10", "DroidDeck-Proton-11-11.11", "DroidDeck-Proton-11-12.1")
+    val VALIDATED_OWN = listOf("DroidDeck-Proton-11-12.1", "DroidDeck-Proton-11-11.10", "DroidDeck-Proton-11-11.11")
     const val VALIDATED_GUEST_FILE = "etc/droiddeck/proton-validated"
     /** The folders of imported builds, for the guest's Steam menu names (SessionFiles.writeImportedProtons). */
     const val IMPORTED_GUEST_FILE = "etc/droiddeck/proton-imported"
