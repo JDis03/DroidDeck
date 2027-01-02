@@ -49,7 +49,8 @@ class DownloadBackupTest {
             }
         }.apply { isDaemon = true; start() }
         Downloader.testRedirect = java.util.function.UnaryOperator { url ->
-            asked += url
+            // a download another test of this JVM left running may still ask for its own file
+            if (url.endsWith("/a/b")) asked += url
             "http://127.0.0.1:${server.localPort}/" + java.net.URI(url).host
         }
         Downloader.policy = Downloader.SINGLE_TRY
