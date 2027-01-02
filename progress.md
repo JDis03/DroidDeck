@@ -1,3 +1,8 @@
+## 2027-01-02 14:06 — nexus
+**Summary**: Nexus v0.1.0 ready to publish by the owner: APK from commit 3d9328c0d with DXVK 3.2.1-2, launcher F16 (fast key patch, 60 % render scale for new players) and Spanish first start; release notes written. Clean install done on the 15T Pro with the previous candidate; the newest build runs on the main phone.
+**Verified**: publicar rc 0, lintVitalRelease and the selected unit tests pass; the published APK carries the same launcher exe as the one tested on the main phone. Clean install on the 15T Pro: runtime, Proton, WoW, ForeverTouch and about 15 min of play. Main phone: 60 % scale raised 28 to 33 fps. Not checked: this exact APK on a phone, a new player's 60 % start, Battle.net from a clean install.
+**Completed**: none
+---
 ## 2027-01-02 11:03 — nexus
 **Summary**: DXVK 3.2.1-2 tested by the owner (three Battle.net sessions, 'todo va fluido') and pinned on `nexus` (f4437824e). Nexus v0.1.0 rebuilt with it by nexus.sh publicar, not published. Pending: Shift/Alt and the Forever Plus launcher in game, clean install on the 15T Pro (needs his permission to wipe), his Google registration (not a blocker today) and his own release command.
 **Verified**: Phone logs: WoW loaded v3.2.1-23-gc8082f9 in all three sessions, 47 min in world, no crash recorded; last one 30.1 fps and 2.0 frames over 100 ms per min. Released DXVK archive has the tested sha256. 60 nexus/malibridge script tests pass. publicar ended rc 0 and its APK carries those d3d9, d3d11 and dxgi plus the launcher. GitHub run for f4437824e still in progress when this was written. The published APK itself was not installed on any phone.

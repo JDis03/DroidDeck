@@ -40,6 +40,12 @@ jobs:
           distribution: temurin
           java-version: 17
           cache: gradle
+      # Robolectric's Android jars: Maven Central answers 429 to GitHub's machines now and then
+      - uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository/org/robolectric
+          key: robolectric-${{ hashFiles('app/build.gradle') }}
+          restore-keys: robolectric-
       - run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;27.3.13750724" >/dev/null
       # app/build.gradle takes GITHUB_ACTIONS for DroidDeck's own CI, which has the add-on packs at hand
       - run: >-
