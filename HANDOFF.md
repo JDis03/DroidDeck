@@ -43,7 +43,8 @@ Not checked: native sticks on an account that never had ConsolePort.
 2. Publish Nexus on GitHub Releases, launcher included (the owner's decision). `docs/nexus-release.md` says how, and
    `tools/nexus.sh publicar` prepares the APK. Publishing and tagging are the owner's own steps. The key exists on the owner's PC
    and its public fingerprint is in `keystore/nexus-signer.sha256`. Before the first version: the phone tests
-   of item 1 and Google's developer registration. Nexus sends nothing to MaliBridge's author (the
+   of item 1 and, soon after at the latest, Google's developer registration:
+   not needed to publish on 2027-01-02, but without it installs and updates will need Android's advanced flow once Google enforces it. Nexus sends nothing to MaliBridge's author (the
    owner's decision, `LogUpload.offered`): no "Send logs", no score question after playing, no "Report result" link. Players use
    Share logs. When a newer MaliBridge or DroidDeck is brought in, check that it adds no other upload.
 3. Battle.net's Proton, to test on the phone with this build. It ignored the Proton picked in Nexus because only

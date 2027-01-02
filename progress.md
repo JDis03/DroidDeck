@@ -1,3 +1,8 @@
+## 2027-01-02 11:03 — nexus
+**Summary**: DXVK 3.2.1-2 tested by the owner (three Battle.net sessions, 'todo va fluido') and pinned on `nexus` (f4437824e). Nexus v0.1.0 rebuilt with it by nexus.sh publicar, not published. Pending: Shift/Alt and the Forever Plus launcher in game, clean install on the 15T Pro (needs his permission to wipe), his Google registration (not a blocker today) and his own release command.
+**Verified**: Phone logs: WoW loaded v3.2.1-23-gc8082f9 in all three sessions, 47 min in world, no crash recorded; last one 30.1 fps and 2.0 frames over 100 ms per min. Released DXVK archive has the tested sha256. 60 nexus/malibridge script tests pass. publicar ended rc 0 and its APK carries those d3d9, d3d11 and dxgi plus the launcher. GitHub run for f4437824e still in progress when this was written. The published APK itself was not installed on any phone.
+**Completed**: none
+---
 ## 2027-01-02 07:56 — nexus
 **Summary**: Nexus v0.1.0 release candidate built by nexus.sh publicar (~/Nexus/publicar/v0.1.0, commit 74004dce5), not published and not installed. `nexus` is the default branch with everything merged; WoW touch has Shift and Alt; old PRs closed and inherited branches deleted with a full copy; README, CONTRIBUTING, issue templates and CI added. Test APK nexus-20270102-0755-9935bc6fe.apk ready. Pending: phone test, clean install on the 15T Pro, Google's registration.
 **Verified**: publicar ran to the end with its own catalog, launcher, signature and pack checks (rc 0). Nexus tests pass on GitHub for commit 9935bc6fe. APK compared with the test APK: same linuxfs except the pipewire archive, same DXVK, bridge version and launcher; lineage goes from the test key to the Nexus key. Preset render checked by eye. Nothing tested on a phone.
