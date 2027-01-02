@@ -38,8 +38,10 @@ Not checked: native sticks on an account that never had ConsolePort.
 
 ## Next, in order
 
-1. Phone test of Shift and Alt, and of the Forever Plus launcher on 11-19.12. Then a clean install like a tester's.
-   DXVK 3.2.1-2 passed on 2027-01-02: three Battle.net sessions, 47 minutes in the world, about 30 fps, no crash. It needs ARMv8.2.
+1. Checked on phones on 2027-01-02: Shift and Alt, the Forever Plus launcher on 11-19.12, DXVK 3.2.1-2 (needs ARMv8.2), and a clean
+   install on a 15T Pro up to playing WoW Forever+ with ForeverTouch. To check with the newest launcher: the first login works (it
+   used to take two), and a new player starts at render scale 60 %. Battle.net from a clean install was not tried; the owner does
+   not want to wait for it.
 2. Publish Nexus on GitHub Releases, launcher included (the owner's decision). `docs/nexus-release.md` says how, and
    `tools/nexus.sh publicar` prepares the APK. Publishing and tagging are the owner's own steps. The key exists on the owner's PC
    and its public fingerprint is in `keystore/nexus-signer.sha256`. Before the first version: the phone tests
