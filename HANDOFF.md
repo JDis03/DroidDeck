@@ -6,7 +6,7 @@ lives in a local server that is not in this repo; this file copies what another 
 
 ## Where things are (2027-01-02)
 
-`nexus` is the default branch and holds everything: MaliBridge 0.5.8, DXVK 3.2.1, Proton 11-19.12, WoW touch with Shift and Alt,
+`nexus` is the default branch and holds everything: MaliBridge 0.5.8, DXVK 3.2.1-2, Proton 11-19.12, WoW touch with Shift and Alt,
 the Battle.net fixes and publishing (PRs #6 and #8 to #13, merged on the owner's word). Base all new work on it. It was called
 `claude/project-thread-650wmk` before, and `nexus-pr1` on the owner's PC.
 
@@ -39,6 +39,7 @@ Not checked: native sticks on an account that never had ConsolePort.
 ## Next, in order
 
 1. Phone test of Shift and Alt, and of the Forever Plus launcher on 11-19.12. Then a clean install like a tester's.
+   DXVK 3.2.1-2 passed on 2027-01-02: three Battle.net sessions, 47 minutes in the world, about 30 fps, no crash. It needs ARMv8.2.
 2. Publish Nexus on GitHub Releases, launcher included (the owner's decision). `docs/nexus-release.md` says how, and
    `tools/nexus.sh publicar` prepares the APK. Publishing and tagging are the owner's own steps. The key exists on the owner's PC
    and its public fingerprint is in `keystore/nexus-signer.sha256`. Before the first version: the phone tests

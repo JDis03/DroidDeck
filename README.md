@@ -8,7 +8,7 @@ for the GPU and [DXVK for Mali](https://github.com/JDis03/dxvk).
 
 - **On-screen controls for WoW**, with analog sticks, jump, interact, auto-run, Shift, Alt and Esc. A physical controller works too.
 - **[ForeverTouch](https://github.com/JDis03/ForeverTouch)**, a WoW addon with a touch action ring. Nexus keeps it up to date.
-- **No root.** Android 9 or newer. It is played on a Mali-G720 phone; other GPUs are untested.
+- **No root.** Android 9 or newer and an ARMv8.2 processor. It is played on a Mali-G720 phone; other GPUs are untested.
 
 Nexus is not affiliated with Blizzard Entertainment, DroidDeck or MaliBridge. You need your own WoW account.
 
