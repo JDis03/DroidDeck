@@ -72,12 +72,8 @@ Not checked: native sticks on an account that never had ConsolePort.
    DroidDeck 0.9.1, without its website that can change the addresses). `check_catalog_pins.py --online` accepts GitLab's copy when
    its sha256 is the pinned one. The esync pack index (`EsyncPacks`) still asks only GitHub: 11-19.12 has esync built in.
 
-   **`tools/nexus.sh publicar` cannot work until this is fixed.** It sets `DROIDDECK_PUBLISHED_PACKS=1`, which downloads the pinned
-   proot (`172bb48b`) and DirectAudio (`fd65f0c1`) packs from the 404 repositories, and GitLab does not have those two digests. That
-   flag also leaves the packs out of the APK. A normal build carries them in `assets/packs` and `AddonPack.bundled` checks their
-   digest, so a Nexus release can carry its own and does not need published ones: drop the flag, and make `check_pack_pins.py`
-   accept a proot or DirectAudio pack that is inside the APK with the digest it pins. The rest of a clean `build_local.sh` still has
-   to be tried without DroidDeck's CI and release files (the esync bundle is on GitLab with the same tag).
+   **`tools/nexus.sh publicar` no longer needs GitHub's Droid-Deck.** The APK carries its add-on packs (`assets/packs`) and pins
+   their own digests, and the build takes DroidDeck's files from GitLab when GitHub lacks them (`tools/fetch.sh`).
 4. First run now installs the Linux runtime by itself on Wi-Fi (`RuntimeAutoUpdate.mayRun`). Not tested on a phone yet.
 5. WoW in a window smaller than the session runs at about 1.4 fps (CPU copy). Keep its size equal to the session's.
 6. `tools/build_local.sh` takes gamescope from MaliBridge 0.5.7's public APK (`tools/gamescope/unpack.sh`), the same bytes the

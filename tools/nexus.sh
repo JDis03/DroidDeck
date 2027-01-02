@@ -275,7 +275,7 @@ cmd_publicar() {
 
     say "Compilando Nexus ${tag} desde cero (tarda; detalle en ${log})"
     if ! (cd "${copy}" && env -u DROIDDECK_APPLICATION_ID -u DROIDDECK_APP_ID_SUFFIX -u DROIDDECK_UPDATES_REPO \
-            NEXUS_FOREVERPLUS_EXE="$(realpath "${launcher}")" DROIDDECK_BUILD_VARIANT=release DROIDDECK_APP_UPDATES=1 DROIDDECK_PUBLISHED_PACKS=1 DROIDDECK_SKIP_RUST=1 \
+            NEXUS_FOREVERPLUS_EXE="$(realpath "${launcher}")" DROIDDECK_BUILD_VARIANT=release DROIDDECK_APP_UPDATES=1 DROIDDECK_SKIP_RUST=1 \
             DROIDDECK_NDK_VERSION="${ndk}" tools/build_local.sh) >"${log}" 2>&1; then
         tail -20 "${log}" >&2
         fail "No compiló. No hay nada que publicar."

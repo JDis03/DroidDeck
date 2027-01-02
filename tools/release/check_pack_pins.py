@@ -7,9 +7,13 @@ downloads each pack by the SHA-256 the APK pins. Upgrades over an older install 
 packs are already on the device, which is how a build made with DROIDDECK_SKIP_PACKS=1 passed its tests.
 The packs must be built (tools/packs/build.sh app/build/packs) and their digests must be inside the APK.
 
+A pack carried inside the APK (assets/packs, Nexus) with the digest the APK pins needs no download, so it passes whatever was
+published.
+
   check_pack_pins.py <apk> [packs-dir] [--published]    --published also asks GitHub for each pack's release asset
 """
 import hashlib
+import re
 import sys
 import urllib.request
 from pathlib import Path
@@ -54,7 +58,12 @@ def check(apk, packs=ROOT / 'app/build/packs', online=False, expected=None):
     expected = expected or pins()
     with ZipFile(apk) as package:
         dex = b''.join(package.read(n) for n in package.namelist() if n.startswith('classes') and n.endswith('.dex'))
+        inside = {Path(n).name.removesuffix('.tar.zst'): hashlib.sha256(package.read(n)).hexdigest()
+                  for n in package.namelist() if re.fullmatch(r'assets/packs/[^/]+\.tar\.zst', n)}
+    carried = {name for name, sha in inside.items() if sha.encode() in dex}
     for name in REQUIRED:
+        if name in carried:
+            continue
         pack = Path(packs) / (name + '.tar.zst')
         if not pack.is_file():
             errors.append(f'{name}: no pack built at {pack} (a DROIDDECK_SKIP_PACKS=1 build?); the APK pins none')
@@ -68,6 +77,8 @@ def check(apk, packs=ROOT / 'app/build/packs', online=False, expected=None):
         elif online and not published(name, sha):
             errors.append(f'{name}: pack-{name}-{sha[:16]} is not published on {REPO}; a fresh install cannot download it')
     for name in PUBLISHED_ONLY:
+        if name in carried:
+            continue
         sha = expected.get(name)
         if not sha:
             errors.append(f'{name}: tools/packs/{name}/release.env pins no published pack; the APK would pin one built here')

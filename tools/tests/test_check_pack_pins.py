@@ -23,10 +23,12 @@ class PackPinsTest(unittest.TestCase):
             (self.packs / (name + '.tar.zst')).write_bytes(b'built here ' + name.encode())
             self.shas[name] = hashlib.sha256(b'published ' + name.encode()).hexdigest()
 
-    def apk(self, pinned):
+    def apk(self, pinned, carried=()):
         path = self.dir / 'a.apk'
         with ZipFile(path, 'w') as z:
             z.writestr('classes.dex', b'\0'.join(self.shas[n].encode() for n in pinned) + b'\0other')
+            for name in carried:
+                z.write(self.packs / (name + '.tar.zst'), f'assets/packs/{name}.tar.zst')
         return path
 
     def test_both_packs_pinned(self):
@@ -67,6 +69,16 @@ class PackPinsTest(unittest.TestCase):
         self.assertEqual(1, len(errors))
         self.assertIn('xbox', errors[0])
         self.assertIn('published pack', errors[0])
+
+    def test_packs_inside_the_apk_need_no_published_ones(self):  # Nexus: Droid-Deck's releases are 404 on GitHub
+        names = check_pack_pins.REQUIRED + check_pack_pins.PUBLISHED_ONLY
+        published = {name: '0' * 64 for name in names}
+        self.shas = {n: hashlib.sha256((self.packs / (n + '.tar.zst')).read_bytes()).hexdigest() for n in names}
+        self.assertEqual([], check_pack_pins.check(self.apk(names, names), self.packs, expected=published))
+        # one the APK does not pin would be refused on the phone
+        errors = check_pack_pins.check(self.apk([n for n in names if n != 'proot'], names), self.packs, expected=published)
+        self.assertEqual(1, len(errors))
+        self.assertIn('proot', errors[0])
 
 
 if __name__ == '__main__':

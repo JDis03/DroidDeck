@@ -48,7 +48,7 @@ build_one() {
     if grep -a -q -F "$path" "$OUT"; then echo "ERROR: $OUT names the build folder $path"; exit 1; fi
   done
   for sym in pa__init pa__done pa__get_author pa__get_description pa__get_usage pa__get_version pa__load_once; do
-    "$TOOLCHAIN/llvm-nm" -D --defined-only "$OUT" | grep -q " $sym$" || { echo "ERROR: $OUT does not export $sym"; exit 1; }
+    grep -q " $sym$" <<<"$("$TOOLCHAIN/llvm-nm" -D --defined-only "$OUT")" || { echo "ERROR: $OUT does not export $sym"; exit 1; }
   done
   local NEEDED
   NEEDED=$("$TOOLCHAIN/llvm-readelf" -d "$OUT" | sed -n 's/.*NEEDED.*\[\(.*\)\]/\1/p' | tr '\n' ' ')

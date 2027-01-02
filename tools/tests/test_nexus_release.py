@@ -202,9 +202,10 @@ t.write_apk(sys.argv[1], sys.argv[2], launcher=exe, without=sys.argv[3:])' app/b
         self.assertFalse((self.home / 'gh-was-called').exists())
         self.assertEqual('', self.git('ls-remote', '--tags', 'origin'))
         environment = (self.home / 'build-env').read_text()
-        for setting in ['DROIDDECK_APP_UPDATES=1', 'DROIDDECK_PUBLISHED_PACKS=1', 'DROIDDECK_NDK_VERSION=27.3.13750724']:
+        for setting in ['DROIDDECK_APP_UPDATES=1', 'DROIDDECK_NDK_VERSION=27.3.13750724']:
             self.assertIn(setting, environment)
         self.assertNotIn('SUFFIX', environment)
+        self.assertNotIn('PUBLISHED_PACKS', environment)  # the APK carries its packs
 
     def test_a_second_run_uses_the_newer_commit(self):
         self.assertEqual(0, self.publicar().returncode)

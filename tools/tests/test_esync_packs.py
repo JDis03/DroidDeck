@@ -1192,7 +1192,7 @@ class BundleTest(unittest.TestCase):
         self.assertIn("tools/linuxfs/overlay/usr/local/bin/droiddeck-* ", stage["run"])
         local = (self.ROOT / "tools/build_local.sh").read_text()
         self.assertIn("tools/linuxfs/overlay/usr/local/bin/droiddeck-* ", local)
-        self.assertIn('"${SYNC_BUNDLE_REPO}"', local)
+        self.assertIn('/${SYNC_BUNDLE_REPO}/releases/download/${SYNC_BUNDLE_TAG}/${SYNC_BUNDLE_ASSET}', local)
         self.assertNotIn("revoked.txt", local)
         self.assertFalse((self.ROOT / ".github/workflows/build-droiddeck-esync-packs.yml").exists())
 
