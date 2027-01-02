@@ -106,6 +106,9 @@ def publishedPackPin = { String name ->
     def sha = values["${name.toUpperCase()}_PACK_SHA256".toString()]
     sha ? [sha256: sha, size: (values["${name.toUpperCase()}_PACK_SIZE".toString()] ?: '0') as long] : null
 }
+def buildSetting = { String env, String property ->
+    (providers.environmentVariable(env).getOrNull() ?: project.findProperty(property))?.toString()?.trim() ?: ''
+}
 def publishedPacksBuild = (buildSetting('DROIDDECK_PUBLISHED_PACKS', 'droiddeck.publishedPacks') ?: '0') == '1'
 def addonPacks = ['proot', 'directaudio', 'tracking', 'xbox', 'comet', 'butler', 'powervr', 'ubisoft', 'rockstar', 'dirt', 'epic'].collectEntries { name ->
     def pack = file("build/packs/${name}.tar.zst")
@@ -147,9 +150,6 @@ def maliBridgeVersion = (gitValue(['-C', 'external/MaliBridge', 'describe', '--t
 // sets the whole id instead. DROIDDECK_APP_LABEL (-Pdroiddeck.appLabel) names the app in every language,
 // "DroidDeck <Suffix>" by default for a suffix build. Unset, the build is the standard one. The
 // namespace (R, BuildConfig, the JNI class names) stays com.droiddeck.launcher either way.
-def buildSetting = { String env, String property ->
-    (providers.environmentVariable(env).getOrNull() ?: project.findProperty(property))?.toString()?.trim() ?: ''
-}
 def standardApplicationId = 'com.droiddeck.launcher'
 // Nexus: this branch builds the WoW Forever app "Nexus" by default, under its own applicationId so it installs
 // next to DroidDeck and DroidDeck-Mali (com.droiddeck.launcher, com.droiddeck.launcher.mali) and keeps its own data.
