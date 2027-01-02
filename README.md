@@ -8,7 +8,8 @@ for the GPU and [DXVK for Mali](https://github.com/JDis03/dxvk).
 
 - **On-screen controls for WoW**, with analog sticks, jump, interact, auto-run, Shift, Alt and Esc. A physical controller works too.
 - **[ForeverTouch](https://github.com/JDis03/ForeverTouch)**, a WoW addon with a touch action ring. Nexus keeps it up to date.
-- **No root.** Android 9 or newer and an ARMv8.2 processor. It is played on a Mali-G720 phone; other GPUs are untested.
+- **No root.** Android 9 or newer and an ARMv8.2 processor. Tested on a Xiaomi 15T (Mali-G720) and a
+  15T Pro (Mali-G925); other phones are untested.
 
 Nexus is not affiliated with Blizzard Entertainment, DroidDeck or MaliBridge. You need your own WoW account.
 
@@ -116,12 +117,3 @@ Nexus is [GPL-3.0](LICENSE), like DroidDeck, whose credits follow. The on-screen
 - The glove model follows OpenVR's render model reference, is meshed with surface nets (Gibson, 1998; Mikola Lysenko), and uses Inigo Quilez's smooth minimum, distance field ambient occlusion and polygon distance (MIT). See [docs/third-party/handtracking](docs/third-party/handtracking/README.md).
 
 </details>
-
-## Star history
-
-<a href="https://www.star-history.com/#Droid-Deck/DroidDeck&Date">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=Droid-Deck/DroidDeck&type=Date&theme=dark">
-    <img alt="Star history chart" src="https://api.star-history.com/svg?repos=Droid-Deck/DroidDeck&type=Date" width="100%">
-  </picture>
-</a>
