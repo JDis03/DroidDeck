@@ -130,6 +130,6 @@ class InputLayoutFileTest {
             .map { presetElements.getJSONObject(it) }
             .filter { it.getString("type") == "BUTTON" }
             .map { it.getString("text") }
-        assertEquals(listOf("Jump", "Interact", "Run", "Esc"), buttonTexts)
+        assertEquals(listOf("Jump", "Interact", "Run", "Esc", "Shift", "Alt"), buttonTexts)
     }
 }

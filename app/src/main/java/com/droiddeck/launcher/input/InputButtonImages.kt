@@ -21,6 +21,8 @@ internal object InputButtonImages {
     const val WOW_CLOSE = "wow-close"
     const val WOW_KEYBOARD = "wow-keyboard"
     const val WOW_TARGET = "wow-target"
+    const val WOW_SHIFT = "wow-shift"
+    const val WOW_ALT = "wow-alt"
 
     internal data class BuiltIn(val name: String, val drawableRes: Int)
 
@@ -32,6 +34,8 @@ internal object InputButtonImages {
         BuiltIn(WOW_CLOSE, R.drawable.ic_wow_close),
         BuiltIn(WOW_KEYBOARD, R.drawable.ic_wow_keyboard),
         BuiltIn(WOW_TARGET, R.drawable.ic_wow_target),
+        BuiltIn(WOW_SHIFT, R.drawable.ic_wow_shift),
+        BuiltIn(WOW_ALT, R.drawable.ic_wow_alt),
     )
 
     private val builtInsByName: Map<String, BuiltIn> = builtIns.associateBy { it.name }
@@ -47,6 +51,8 @@ internal object InputButtonImages {
         WOW_RUN -> context.getString(R.string.input_wow_run)
         WOW_INTERACT -> context.getString(R.string.input_wow_interact)
         WOW_ESC -> pcKeyLabel(context, 1)
+        WOW_SHIFT -> pcKeyLabel(context, 42)
+        WOW_ALT -> pcKeyLabel(context, 56)
         WOW_CLOSE -> context.getString(R.string.common_close)
         WOW_KEYBOARD -> "${context.getString(R.string.drawer_keyboard)} (WoW)"
         WOW_TARGET -> context.getString(R.string.input_wow_target)

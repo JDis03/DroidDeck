@@ -19,8 +19,7 @@ if [ -f "$kept" ] && verify "$kept"; then
 else
     part=$(mktemp "$cache/$expected.part.XXXXXX")
     trap 'rm -f "$part"' EXIT
-    curl -fsSL --retry 4 --retry-all-errors --connect-timeout 15 --max-time 180 --retry-max-time 240 \
-        -o "$part" "$url"
+    "$(dirname "$0")/../fetch.sh" "$url" "$part"
     verify "$part" || { echo "Checksum mismatch for $url" >&2; exit 1; }
     if [ -d "$kept" ]; then
         rm -rf -- "$kept"

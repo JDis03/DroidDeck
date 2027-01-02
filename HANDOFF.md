@@ -71,6 +71,9 @@ Not checked: native sticks on an account that never had ConsolePort.
    files, and of Proton only 11-19.12. `DownloadSource.backup` and `droiddeck-proton-extra` try it after GitHub (taken from
    DroidDeck 0.9.1, without its website that can change the addresses). `check_catalog_pins.py --online` accepts GitLab's copy when
    its sha256 is the pinned one. The esync pack index (`EsyncPacks`) still asks only GitHub: 11-19.12 has esync built in.
+
+   **`tools/nexus.sh publicar` no longer needs GitHub's Droid-Deck.** The APK carries its add-on packs (`assets/packs`) and pins
+   their own digests, and the build takes DroidDeck's files from GitLab when GitHub lacks them (`tools/fetch.sh`).
 4. First run now installs the Linux runtime by itself on Wi-Fi (`RuntimeAutoUpdate.mayRun`). Not tested on a phone yet.
 5. WoW in a window smaller than the session runs at about 1.4 fps (CPU copy). Keep its size equal to the session's.
 6. `tools/build_local.sh` takes gamescope from MaliBridge 0.5.7's public APK (`tools/gamescope/unpack.sh`), the same bytes the

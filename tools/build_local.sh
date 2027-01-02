@@ -338,7 +338,8 @@ else
     if [[ -f "${repo_root}/tools/droiddeck-esync/release.env" ]]; then
         . "${repo_root}/tools/droiddeck-esync/release.env"
         sync_archive=$(cached "${SYNC_BUNDLE_SHA256}" "${SYNC_BUNDLE_ASSET}" \
-            bash -c 'gh release download "$0" -R "$2" -p "$1" -O "$out"' "${SYNC_BUNDLE_TAG}" "${SYNC_BUNDLE_ASSET}" "${SYNC_BUNDLE_REPO}")
+            bash -c '"$0" "$1" "$out"' "${repo_root}/tools/fetch.sh" \
+            "https://github.com/${SYNC_BUNDLE_REPO}/releases/download/${SYNC_BUNDLE_TAG}/${SYNC_BUNDLE_ASSET}")
         rm -rf "${sync_assets}"
         mkdir -p "${sync_assets}"
         zstd -dc "${sync_archive}" | tar -xf - -C "${sync_assets}"
@@ -354,7 +355,7 @@ else
     while read -r package_sha256 package_url; do
         [[ -n "${package_url}" ]] || continue
         package_archive=$(cached "${package_sha256}" "$(basename "${package_url}")" \
-            bash -c 'curl -fsSL --retry 5 --retry-all-errors --connect-timeout 20 -o "$out" "$0"' "${package_url}")
+            bash -c '"$0" "$1" "$out"' "${repo_root}/tools/fetch.sh" "${package_url}")
         tar -xJf "${package_archive}" -C "${msi_pkgs}"
     done < <(grep -v '^#' "${repo_root}/tools/msitools/packages.txt")
     for tool in msiinfo cabextract; do install -m644 "${msi_pkgs}/usr/bin/${tool}" "${msi_dir}/${tool}"; done
@@ -374,7 +375,7 @@ else
     while read -r package_sha256 package_url; do
         [[ -n "${package_url}" ]] || continue
         package_archive=$(cached "${package_sha256}" "$(basename "${package_url}")" \
-            bash -c 'curl -fsSL --retry 5 --retry-all-errors --connect-timeout 20 -o "$out" "$0"' "${package_url}")
+            bash -c '"$0" "$1" "$out"' "${repo_root}/tools/fetch.sh" "${package_url}")
         zstd -dc "${package_archive}" | tar -xf - -C "${mango_pkgs}"
     done < <(grep -v '^#' "${repo_root}/tools/mangoapp/packages.txt")
     install -m644 "${mango_pkgs}/usr/bin/mangoapp" "${mango_dir}/mangoapp"
@@ -392,7 +393,7 @@ else
     while read -r package_sha256 package_url; do
         [[ -n "${package_url}" ]] || continue
         package_archive=$(cached "${package_sha256}" "$(basename "${package_url}")" \
-            bash -c 'curl -fsSL --retry 5 --retry-all-errors --connect-timeout 20 -o "$out" "$0"' "${package_url}")
+            bash -c '"$0" "$1" "$out"' "${repo_root}/tools/fetch.sh" "${package_url}")
         zstd -dc "${package_archive}" | tar -xf - -C "${pw_pkgs}"
     done < <(grep -v '^#' "${repo_root}/tools/pipewire/packages.txt")
     "${repo_root}/tools/pipewire/assemble.sh" "${pw_pkgs}" "${linuxfs_dir}/usr/local/lib/droiddeck-pipewire.tzst"
@@ -439,7 +440,7 @@ if [[ -f "${repo_root}/tools/droiddeck-esync/release.env" ]]; then
     # Packs revoked after a bundle was published are dropped from local and CI-prepared bundles alike.
     . "${repo_root}/tools/droiddeck-esync/release.env"
     sync_index=$(mktemp)
-    gh release download "${SYNC_BUNDLE_TAG}" -R "${SYNC_BUNDLE_REPO}" -p index.json -O "${sync_index}" --clobber
+    "${repo_root}/tools/fetch.sh" "https://github.com/${SYNC_BUNDLE_REPO}/releases/download/${SYNC_BUNDLE_TAG}/index.json" "${sync_index}"
     revoked=$(python3 -c 'import json, sys; print(" ".join(p["id"] for p in json.load(open(sys.argv[1]))["packs"] if p.get("revoked") is True))' "${sync_index}")
     for id in ${revoked}; do
         if [[ -e "${sync_assets}/packs/${id}.tzst" ]]; then

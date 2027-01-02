@@ -106,10 +106,16 @@ def publishedPackPin = { String name ->
     def sha = values["${name.toUpperCase()}_PACK_SHA256".toString()]
     sha ? [sha256: sha, size: (values["${name.toUpperCase()}_PACK_SIZE".toString()] ?: '0') as long] : null
 }
+def buildSetting = { String env, String property ->
+    (providers.environmentVariable(env).getOrNull() ?: project.findProperty(property))?.toString()?.trim() ?: ''
+}
+def publishedPacksBuild = (buildSetting('DROIDDECK_PUBLISHED_PACKS', 'droiddeck.publishedPacks') ?: '0') == '1'
 def addonPacks = ['proot', 'directaudio', 'tracking', 'xbox', 'comet', 'butler', 'powervr', 'ubisoft', 'rockstar', 'dirt', 'epic'].collectEntries { name ->
     def pack = file("build/packs/${name}.tar.zst")
     def pin = publishedPackPin(name)
-    if (!ciBuild && pin && name != 'proot' && name != 'directaudio') return [(name): pin]
+    // A pack inside the APK (stageLocalPacks) is pinned by its own bytes: AddonPack installs it without a download.
+    def bundled = !publishedPacksBuild && pack.isFile()
+    if (!ciBuild && pin && !bundled && name != 'proot' && name != 'directaudio') return [(name): pin]
     if (!pack.isFile()) {
         if (ciBuild) throw new GradleException("Add-on pack ${pack} is missing: run tools/packs/build.sh app/build/packs")
         if (name == 'proot' && prootPackPin.PROOT_PACK_SHA256) {
@@ -145,9 +151,6 @@ def maliBridgeVersion = rootProject.file('tools/malibridge/release.env').readLin
 // sets the whole id instead. DROIDDECK_APP_LABEL (-Pdroiddeck.appLabel) names the app in every language,
 // "DroidDeck <Suffix>" by default for a suffix build. Unset, the build is the standard one. The
 // namespace (R, BuildConfig, the JNI class names) stays com.droiddeck.launcher either way.
-def buildSetting = { String env, String property ->
-    (providers.environmentVariable(env).getOrNull() ?: project.findProperty(property))?.toString()?.trim() ?: ''
-}
 def standardApplicationId = 'com.droiddeck.launcher'
 // Nexus: this branch builds the WoW Forever app "Nexus" by default, under its own applicationId so it installs
 // next to DroidDeck and DroidDeck-Mali (com.droiddeck.launcher, com.droiddeck.launcher.mali) and keeps its own data.
@@ -530,7 +533,6 @@ tasks.named('preBuild').configure { dependsOn(stageGogNotices) }
 
 // MaliBridge build: a build from published packs (DROIDDECK_PUBLISHED_PACKS=1, tools-mali/build-rc.sh) pins packs the
 // app downloads, so none is bundled (0.7.0's #1908 bundling added ~100 MB of packs whose local bytes differ from the pins).
-def publishedPacksBuild = (buildSetting('DROIDDECK_PUBLISHED_PACKS', 'droiddeck.publishedPacks') ?: '0') == '1'
 if (!ciBuild && !publishedPacksBuild) {
     def stageLocalPacks = tasks.register('stageLocalPacks', Sync) {
         from(layout.buildDirectory.dir('packs')) { include '*.tar.zst' }
