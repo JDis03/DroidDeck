@@ -69,6 +69,10 @@ class WowTouchPresetTest {
         assertEquals(fixed(WowTouchPreset.elements()), elements(updatedFixed))
         assertEquals(WowTouchPreset.bindings(), updatedFixed.preset(WowTouchPreset.BINDINGS))
 
+        val withoutShift = stored(fixed(WowTouchPreset.elementsWithoutModifiers()), WowTouchPreset.bindingsWithoutModifiers())
+        assertEquals(fixed(WowTouchPreset.elements()), elements(withoutShift))
+        assertEquals(WowTouchPreset.bindings(), withoutShift.preset(WowTouchPreset.BINDINGS))
+
         val moved = earlier.map { if (it.id == "wow:jump") it.copy(x = .7f) else it }
         assertEquals(moved, elements(stored(moved, earlierBindings)))
         val remapped = earlierBindings.copy(elements = earlierBindings.elements + ("wow:jump" to InputAction.Keys(listOf(42))))
@@ -93,7 +97,7 @@ class WowTouchPresetTest {
         assertEquals(InputLayoutScreen.MAIN, layout.screen)
         assertEquals(2.1656f, layout.aspect, 0f)
         assertEquals(InputSurfaceStyle(tint = 0xFFC79A4B.toInt()), layout.style)
-        assertEquals(7, layout.elements.size)
+        assertEquals(9, layout.elements.size)
         assertTrue(layout.elements.none { it.id == "wow:target" })
 
         val compiled = library.compileActive(isDesktop = false)
@@ -115,6 +119,8 @@ class WowTouchPresetTest {
             Expected("wow:autorun", InputElementKind.BUTTON, "Run", .193f, .788f, .044f, .094f, InputButtonShape.CIRCLE, InputAction.Keys(listOf(69)), image = "wow-run"),
             Expected("wow:esc", InputElementKind.BUTTON, "Esc", .709f, .272f, .051f, .11f, InputButtonShape.CIRCLE, InputAction.Keys(listOf(1)), image = "wow-esc"),
             Expected("builtin:keyboard", InputElementKind.BUTTON, "Keyboard", .492f, .036f, .036f, .078f, InputButtonShape.CIRCLE, InputAction.Command(InputCommand.KEYBOARD), icon = InputButtonIcons.KEYBOARD, image = "wow-keyboard"),
+            Expected("wow:shift", InputElementKind.BUTTON, "Shift", .049f, .500f, .050f, .110f, InputButtonShape.CIRCLE, InputAction.Keys(listOf(42)), image = "wow-shift"),
+            Expected("wow:alt", InputElementKind.BUTTON, "Alt", .114f, .500f, .050f, .110f, InputButtonShape.CIRCLE, InputAction.Keys(listOf(56)), image = "wow-alt"),
         )
         val byId = layout.elements.associateBy { it.id }
         for (item in expected) {
@@ -201,6 +207,8 @@ class WowTouchPresetTest {
             "wow:autorun" to "wow-run",
             "wow:esc" to "wow-esc",
             "builtin:keyboard" to "wow-keyboard",
+            "wow:shift" to "wow-shift",
+            "wow:alt" to "wow-alt",
         )
         assertEquals(expectedImages, validated.layout(WowTouchPreset.PROFILE, InputRole.PRIMARY)!!.elements.associate { it.id to it.image })
     }
@@ -262,7 +270,7 @@ class WowTouchPresetTest {
         val layout = InputLibraries.read(context).layout(WowTouchPreset.PROFILE, InputRole.PRIMARY)!!
         for ((width, height) in listOf(2772 to 1280, 1558 to 720)) {
             val placed = OnScreenLayout.elements(context, layout, width, height, Rect())
-            assertEquals(7, placed.size)
+            assertEquals(9, placed.size)
             for (e in placed) {
                 assertTrue("$width x $height ${e.id} inside screen",
                     e.x >= 0f && e.y >= 0f && e.x + e.width <= 1.0001f && e.y + e.height <= 1.0001f)
@@ -284,7 +292,7 @@ class WowTouchPresetTest {
     }
 
     @Test fun everyBuiltInImageResolvesToDrawableAndNameAndUnknownReturnsNull() {
-        val expectedNames = listOf("wow-jump", "wow-run", "wow-interact", "wow-esc", "wow-close", "wow-keyboard", "wow-target")
+        val expectedNames = listOf("wow-jump", "wow-run", "wow-interact", "wow-esc", "wow-close", "wow-keyboard", "wow-target", "wow-shift", "wow-alt")
         assertEquals(expectedNames, InputButtonImages.builtIns.map { it.name })
         val importedLabel = context.getString(R.string.input_imported_image)
         for (name in expectedNames) {

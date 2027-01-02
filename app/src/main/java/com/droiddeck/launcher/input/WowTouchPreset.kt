@@ -15,6 +15,8 @@ internal object WowTouchPreset {
     private const val AUTORUN = "wow:autorun"
     private const val ESC = "wow:esc"
     private const val KEYBOARD = "builtin:keyboard"
+    private const val SHIFT = "wow:shift"
+    private const val ALT = "wow:alt"
 
     private val elementActions: Map<String, InputAction> = mapOf(
         MOVE to InputAction.Native(),
@@ -24,6 +26,8 @@ internal object WowTouchPreset {
         AUTORUN to InputAction.Keys(listOf(69)),
         ESC to InputAction.Keys(listOf(1)),
         KEYBOARD to InputAction.Command(InputCommand.KEYBOARD),
+        SHIFT to InputAction.Keys(listOf(42)),
+        ALT to InputAction.Keys(listOf(56)),
     )
 
     private val stickClicks: Map<String, InputAction> = mapOf(
@@ -69,10 +73,26 @@ internal object WowTouchPreset {
             icon = InputButtonIcons.KEYBOARD, image = InputButtonImages.WOW_KEYBOARD,
             buttonShape = InputButtonShape.CIRCLE, alwaysShown = false,
         ),
+        // Held like the real keys: with ForeverTouch the ring shows action bar 2 while Shift is down and bar 3 with Alt.
+        InputSurfaceElement(
+            InputElementKind.BUTTON.control, .049f, .500f, .050f, .110f,
+            id = SHIFT, kind = InputElementKind.BUTTON, name = "Shift",
+            image = InputButtonImages.WOW_SHIFT, buttonShape = InputButtonShape.CIRCLE, alwaysShown = false,
+        ),
+        InputSurfaceElement(
+            InputElementKind.BUTTON.control, .114f, .500f, .050f, .110f,
+            id = ALT, kind = InputElementKind.BUTTON, name = "Alt",
+            image = InputButtonImages.WOW_ALT, buttonShape = InputButtonShape.CIRCLE, alwaysShown = false,
+        ),
     )
 
+    /** The arrangement test builds before 2027-01-02 stored: no Shift and no Alt. */
+    internal fun elementsWithoutModifiers(): List<InputSurfaceElement> = elements().filter { it.id != SHIFT && it.id != ALT }
+
+    internal fun bindingsWithoutModifiers(): SavedInputBindings = bindings().copy(elements = elementActions - SHIFT - ALT)
+
     /** The arrangement test builds before 2026-12-29 stored: key sticks and a small Esc at the top. */
-    internal fun earlierElements(): List<InputSurfaceElement> = elements().map {
+    internal fun earlierElements(): List<InputSurfaceElement> = elementsWithoutModifiers().map {
         when (it.id) {
             MOVE -> earlierStick("wow:move", "Move", .043f, .616f, .119f, .258f)
             CAMERA -> earlierStick("wow:camera", "Camera", .853f, .487f, .104f, .225f)
@@ -82,7 +102,7 @@ internal object WowTouchPreset {
     }
 
     internal fun earlierBindings(): SavedInputBindings = bindings().copy(
-        elements = elementActions - MOVE - CAMERA + mapOf(
+        elements = elementActions - MOVE - CAMERA - SHIFT - ALT + mapOf(
             "wow:move" to InputAction.Directions(17, 32, 31, 30), "wow:camera" to InputAction.Directions(103, 106, 108, 105)),
         clicks = mapOf("wow:move" to InputAction.Disabled, "wow:camera" to InputAction.Disabled),
     )
@@ -91,11 +111,14 @@ internal object WowTouchPreset {
         InputElementKind.STICK.control, x, y, width, height, id = id, kind = InputElementKind.STICK, name = name,
         hideWhenIdle = true, buttonShape = InputButtonShape.CIRCLE)
 
-    /** Brings a player who changed neither the earlier arrangement nor its keys to the current one, keeping their adaptive sticks setting. */
+    /** Brings a player who changed neither an earlier arrangement nor its keys to the current one, keeping their adaptive sticks setting. */
     fun upgrade(library: InputLibrary): InputLibrary {
         val stored = library.layouts.firstOrNull { it.id == LAYOUT } ?: return library
         val adaptive = stored.adaptiveSticks == true
-        if (stored.elements != earlierElements().adaptive(adaptive) || library.bindings.firstOrNull { it.id == BINDINGS } != earlierBindings()) return library
+        val keys = library.bindings.firstOrNull { it.id == BINDINGS }
+        val unchanged = listOf(earlierElements() to earlierBindings(), elementsWithoutModifiers() to bindingsWithoutModifiers())
+            .any { (elements, bindings) -> stored.elements == elements.adaptive(adaptive) && keys == bindings }
+        if (!unchanged) return library
         return library.withLayout(stored.copy(elements = elements().adaptive(adaptive))).withPreset(bindings())
     }
 
