@@ -40,17 +40,31 @@ jobs:
           distribution: temurin
           java-version: 17
           cache: gradle
-      # Robolectric's Android jars: Maven Central answers 429 to GitHub's machines now and then
-      - uses: actions/cache@v4
+      # Robolectric takes its Android jars from Maven Central without retrying, and that answers 429 to GitHub's machines now and
+      # then. Each run keeps the jars it got, also when its tests failed.
+      - uses: actions/cache/restore@v4
         with:
           path: ~/.m2/repository/org/robolectric
-          key: robolectric-${{ hashFiles('app/build.gradle') }}
+          key: robolectric-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: robolectric-
       - run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;27.3.13750724" >/dev/null
       # app/build.gradle takes GITHUB_ACTIONS for DroidDeck's own CI, which has the add-on packs at hand
-      - run: >-
-          env -u GITHUB_ACTIONS ./gradlew -PskipRust=true -PallowStaleRuntime=true :app:testDebugUnitTest
-          --tests 'com.droiddeck.launcher.input.*' --tests '*DownloadBackupTest' --tests '*ProtonExtrasTest' --tests '*ForeverPlusBundleTest'
+      - run: |
+          for wait in 60 180 300 0; do
+            status=0
+            env -u GITHUB_ACTIONS ./gradlew -PskipRust=true -PallowStaleRuntime=true :app:testDebugUnitTest \
+              --tests 'com.droiddeck.launcher.input.*' --tests '*DownloadBackupTest' --tests '*ProtonExtrasTest' --tests '*ForeverPlusBundleTest' || status=$?
+            if [ "$status" = 0 ] || [ "$wait" = 0 ] || ! grep -rqs 'response code: 429' app/build/test-results; then exit "$status"; fi
+            echo "::warning::Maven Central answered 429; running the tests again in ${wait}s"
+            sleep "$wait"
+          done
+      - if: always()
+        run: find ~/.m2/repository/org/robolectric -name '*.jar' ! -exec unzip -tqq {} \; -delete || true
+      - uses: actions/cache/save@v4
+        if: always()
+        with:
+          path: ~/.m2/repository/org/robolectric
+          key: robolectric-${{ github.run_id }}-${{ github.run_attempt }}
       - uses: actions/upload-artifact@v4
         if: failure()
         with:
