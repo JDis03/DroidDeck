@@ -41,8 +41,9 @@ jobs:
           java-version: 17
           cache: gradle
       - run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;27.3.13750724" >/dev/null
+      # app/build.gradle takes GITHUB_ACTIONS for DroidDeck's own CI, which has the add-on packs at hand
       - run: >-
-          ./gradlew -PskipRust=true -PallowStaleRuntime=true :app:testDebugUnitTest
+          env -u GITHUB_ACTIONS ./gradlew -PskipRust=true -PallowStaleRuntime=true :app:testDebugUnitTest
           --tests 'com.droiddeck.launcher.input.*' --tests '*DownloadBackupTest' --tests '*ProtonExtrasTest' --tests '*ForeverPlusBundleTest'
       - uses: actions/upload-artifact@v4
         if: failure()
