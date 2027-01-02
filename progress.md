@@ -1,3 +1,8 @@
+## 2026-12-30 04:54 — nexus
+**Summary**: PR #12 (branch nexus/gitlab-proton-19, on top of #11, draft): DroidDeck-Proton 11-19.12 for new installs, WoW Forever+ and Battle.net, and DroidDeck's GitLab as the fallback after GitHub in the app and in droiddeck-proton-extra. check_catalog_pins.py --online accepts GitLab's copy by sha256. Test APK ~/Nexus/apks/nexus-20261230-0452-d005c2202.apk built, not installed. Pending: phone test (Forever+ launcher on 11-19.12, clean install), and tools/nexus.sh publicar, which still needs files from the 404 repositories.
+**Verified**: Selected app unit tests (DownloadBackup, DownloaderResume/Retry, ProtonExtras, ProtonPicker, ProtonMenuAuto, ForeverPlusBundle, DesktopLanguage and related) and the matching tools/tests modules pass; full suites not run. Real requests: the app's code found 11-19.12 and downloaded one pack from GitLab with its sha256, and refused a wrong one; the guest script resolved 11-19.12. check_catalog_pins.py --online passes. APK built and signed with the same key as the installed one. Nothing tested on the phone.
+**Completed**: none
+---
 ## 2026-12-29 16:43 — nexus
 **Summary**: Updated Nexus's HANDOFF.md after the ForeverTouch stack was merged, so the owner's other agent can continue. PRs #9 and #10 stay open; the 0.5.8 test APK is not installed.
 **Verified**: Documentation only; no code changed or tests run in this session.
@@ -141,9 +146,4 @@
 ## 2026-12-21 09:23 — nexus
 **Summary**: Installed the WoW-only Nexus APK (N1-N3, HEAD 346c7f0c7) on the phone over Wi-Fi ADB.
 **Verified**: adb install -r Success; dumpsys lastUpdateTime 2026-12-21 09:23:22; checked no wow/wine process was running before install. Look on the phone not yet checked.
-**Completed**: none
----
-## 2026-12-21 09:08 — nexus
-**Summary**: N3 done: WoW-only side rail = Library, Downloads, Settings, Updates (NavTabs.WOW_TABS fixed order, no More, no MaliBridge library tab); opens on Library. N1-N3 committed on nexus-pr1; not yet on the phone (ADB offline).
-**Verified**: NavTabsTest 20 (incl. new aWowOnlyBuildHasLibraryDownloadsSettingsAndUpdatesAlone), MbLibraryRailTest 3, NavigationSelectionTest 4, UpdatesRailIconTest 2 all pass; assembleDebug RC=0; runtime_inputs apk verified; APK carries ForeverPlus exe sha 5d220acb. adb install not done: device 127.0.0.1:15555 not found.
 **Completed**: none
