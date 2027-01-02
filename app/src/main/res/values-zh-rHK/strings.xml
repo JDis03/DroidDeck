@@ -4890,7 +4890,7 @@
     <string name="decky_store_download_failed">無法下載 %1$s</string>
     <string name="decky_store_remove_failed">無法移除該外掛程式</string>
     <string name="drawer_docked_menu_controller">實體按鍵可使用下螢幕</string>
-    <string name="onboarding_title">正在準備 DroidDeck</string>
+    <string name="onboarding_title">正在準備 Nexus</string>
     <string name="onboarding_summary">%1$d%% · 你可以繼續使用應用程式</string>
     <string name="onboarding_step_runtime">Linux 運行環境</string>
     <string name="onboarding_step_proton">DroidDeck Proton</string>

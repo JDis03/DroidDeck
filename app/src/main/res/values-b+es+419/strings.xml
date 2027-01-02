@@ -4271,4 +4271,15 @@
     <string name="input_wow_run">Correr</string>
     <string name="input_wow_interact">Interactuar</string>
     <string name="input_wow_target">Objetivo</string>
+    <string name="onboarding_title">Preparando Nexus</string>
+    <string name="onboarding_summary">%1$d%% · puedes seguir usando la app</string>
+    <string name="onboarding_step_runtime">Sistema Linux</string>
+    <string name="onboarding_step_proton">DroidDeck Proton</string>
+    <string name="onboarding_step_steam">Cliente de Steam</string>
+    <string name="onboarding_waiting">En espera</string>
+    <string name="onboarding_done">Listo</string>
+    <string name="onboarding_failed">Se reintentará</string>
+    <string name="onboarding_chip">Preparando · %1$d%% · %2$s</string>
+    <string name="onboarding_button_getting_ready">Preparando · %1$d%%</string>
+    <string name="onboarding_button_finish">Terminar de preparar · %1$d%%</string>
 </resources>

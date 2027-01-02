@@ -40,6 +40,15 @@ class ForeverPlusBundleTest {
         assertEquals("launcher v2", exe.readText())
     }
 
+    @Test fun aNewDxvkOfTheSameSizeReplacesTheOldOne() {
+        val root = rootWithDxvk()
+        val staged = File(ForeverPlusBundle.stage(root, assets("launcher"))!!.parentFile, "arm64x/dxgi.dll")
+        val source = root.walk().first { it.name == "dxgi.dll" && it != staged }
+        source.writeText("MALI dxgi.dll")
+        ForeverPlusBundle.stage(root, assets("launcher"))
+        assertEquals("MALI dxgi.dll", staged.readText())
+    }
+
     @Test fun itsEntryOpensTheLauncherInItsOwnPrefixWithoutSteam() {
         val game = Library.SteamGame(
             appId = ForeverPlusBundle.APP_ID.toInt(), name = ForeverPlusBundle.NAME, art = null,

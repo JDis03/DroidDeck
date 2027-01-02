@@ -4890,7 +4890,7 @@
     <string name="decky_store_download_failed">%1$s을(를) 내려받을 수 없습니다</string>
     <string name="decky_store_remove_failed">플러그인을 제거할 수 없습니다</string>
     <string name="drawer_docked_menu_controller">물리 컨트롤로 하단 화면을 사용할 수 있습니다</string>
-    <string name="onboarding_title">DroidDeck 준비 중</string>
+    <string name="onboarding_title">Nexus 준비 중</string>
     <string name="onboarding_summary">%1$d%% · 앱을 계속 사용할 수 있습니다</string>
     <string name="onboarding_step_runtime">Linux 런타임</string>
     <string name="onboarding_step_proton">DroidDeck Proton</string>

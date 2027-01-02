@@ -67,7 +67,7 @@ object ForeverPlusBundle {
 
     /**
      * Copies the launcher from [open] into [root]'s [GUEST_DIR] when it differs, and DXVK for Mali from the rootfs into
-     * arm64x/ next to it when a DLL is missing or has another size. Returns the launcher, or null when [open] has none.
+     * arm64x/ next to it when a DLL is missing or differs. Returns the launcher, or null when [open] has none.
      */
     internal fun stage(root: File, open: (String) -> InputStream?): File? {
         val wanted = open(ASSET)?.use { it.readBytes() } ?: return null
@@ -81,7 +81,7 @@ object ForeverPlusBundle {
         for (name in DXVK_DLLS) {
             val from = File(root, "$DXVK_DIR/$name").takeIf { it.isFile } ?: continue
             val to = File(dir, "arm64x/$name")
-            if (to.isFile && to.length() == from.length()) continue
+            if (to.isFile && to.length() == from.length() && to.readBytes().contentEquals(from.readBytes())) continue
             to.parentFile?.mkdirs()
             write(to) { out -> from.inputStream().use { it.copyTo(out) } }
         }

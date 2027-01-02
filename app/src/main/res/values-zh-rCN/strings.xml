@@ -4890,7 +4890,7 @@
     <string name="decky_store_download_failed">无法下载 %1$s</string>
     <string name="decky_store_remove_failed">无法移除该插件</string>
     <string name="drawer_docked_menu_controller">实体按键可使用下屏</string>
-    <string name="onboarding_title">正在准备 DroidDeck</string>
+    <string name="onboarding_title">正在准备 Nexus</string>
     <string name="onboarding_summary">%1$d%% · 你可以继续使用应用</string>
     <string name="onboarding_step_runtime">Linux 运行时</string>
     <string name="onboarding_step_proton">DroidDeck Proton</string>
