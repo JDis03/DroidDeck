@@ -1,0 +1,51 @@
+# Nexus: the tests of what Nexus changes, for every pull request against it. Building the APK needs more (CONTRIBUTING.md).
+name: Nexus tests
+
+on:
+  pull_request:
+    branches: [nexus]
+  push:
+    branches: [nexus]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nexus-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  scripts:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: >-
+          python3 -m unittest tools/tests/test_nexus_*.py tools/tests/test_malibridge_build.py tools/tests/test_proton_pin.py
+          tools/tests/test_proton_run_tool.py tools/tests/test_proton_extra_backup.py tools/tests/test_check_pack_pins.py
+          tools/tests/test_check_catalog_pins.py tools/tests/test_pack_downloads.py
+
+  app:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          submodules: recursive
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+          cache: gradle
+      - run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;27.3.13750724" >/dev/null
+      - run: >-
+          ./gradlew -PskipRust=true -PallowStaleRuntime=true :app:testDebugUnitTest
+          --tests 'com.droiddeck.launcher.input.*' --tests '*DownloadBackupTest' --tests '*ProtonExtrasTest' --tests '*ForeverPlusBundleTest'
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: unit-test-results
+          path: app/build/test-results

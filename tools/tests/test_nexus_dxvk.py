@@ -25,6 +25,15 @@ class NexusDxvkTest(unittest.TestCase):
         shutil.copy(TOOLS / 'nexus.sh', self.repo / 'tools/nexus.sh')
         (self.repo / 'gradlew').write_text(GRADLEW)
         (self.repo / 'gradlew').chmod(0o755)
+        fetch = self.repo / 'tools/fetch.sh'
+        fetch.write_text('#!/bin/sh\necho "$1" >> "$HOME/asked"\n[ -f "$HOME/published" ] && cp "$HOME/published" "$2"\n')
+        fetch.chmod(0o755)
+        # the MaliBridge client, built for the same APK, is not what this tests
+        bridge = self.repo / 'tools/malibridge/build-client.sh'
+        bridge.parent.mkdir()
+        bridge.write_text('#!/bin/sh\n')
+        bridge.chmod(0o755)
+        (bridge.parent / 'release.env').write_text('MALIBRIDGE_VERSION=v1\n')
         (self.home / 'Nexus').mkdir(parents=True)
         for command in (['init', '-q'], ['add', '-A'],
                         ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'x']):
@@ -47,6 +56,7 @@ class NexusDxvkTest(unittest.TestCase):
     def build(self):
         return subprocess.run([str(self.repo / 'tools/nexus.sh'), 'compilar'], capture_output=True, text=True, timeout=60,
                               env={**os.environ, 'HOME': str(self.home), 'NEXUS_HOME': str(self.home / 'Nexus'),
+                                   'NEXUS_ARM_CC': 'true',
                                    'DROIDDECK_BUILD_CACHE': str(self.home / 'cache')})
 
     def test_the_pinned_package_goes_to_the_build(self):
@@ -64,9 +74,16 @@ class NexusDxvkTest(unittest.TestCase):
         (self.home / 'cache' / f'{hashlib.sha256(self.archive).hexdigest()}-dxvk.tar.gz').write_bytes(self.archive)
         self.assertEqual(self.build().returncode, 0)
 
+    def test_it_downloads_the_published_package_once(self):
+        (self.home / 'published').write_bytes(self.archive)
+        for _ in range(2):
+            result = self.build()
+            self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.home / 'asked').read_text(), 'https://github.com/JDis03/dxvk/releases/download/v9/dxvk.tar.gz\n')
+
     def test_another_package_or_none_stops_the_build(self):
         missing = self.build()
-        self.assertIn('Falta DXVK v9', missing.stderr)
+        self.assertIn('No pude bajar DXVK v9', missing.stderr)
         (self.home / 'Nexus/dxvk.tar.gz').write_bytes(self.package('bad'))
         wrong = self.build()
         self.assertIn('sha256 no coincide', wrong.stderr)

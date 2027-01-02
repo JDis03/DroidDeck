@@ -1,0 +1,10 @@
+name: Idea
+description: Something you would like in Nexus. Puedes escribir en español.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: idea
+    attributes:
+      label: What would you like, and what for? / ¿Qué te gustaría y para qué?
+    validations:
+      required: true

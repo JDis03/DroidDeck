@@ -1,4 +1,6 @@
 """The app, the bridge server and the bridge's Linux client all carry the version tools/malibridge/release.env pins."""
+import tarfile
+import hashlib
 import os
 from pathlib import Path
 import re
@@ -75,6 +77,15 @@ class MaliBridgeBuildTest(unittest.TestCase):
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copytree(source, target) if source.is_dir() else shutil.copy(source, target)
         script(repo / 'gradlew', GRADLEW)
+        # the DXVK for the same APK is not what this tests
+        package = self.dir / 'Nexus/dxvk.tar.gz'
+        package.parent.mkdir(exist_ok=True)
+        with tarfile.open(package, 'w:gz') as archive:
+            for dll in ('d3d8', 'd3d9', 'd3d10core', 'd3d11', 'dxgi'):
+                archive.addfile(tarfile.TarInfo(f'arm64x/{dll}.dll'))
+        (repo / 'tools/linuxfs').mkdir()
+        (repo / 'tools/linuxfs/dxvk-mali.env').write_text('DXVK_MALI_VERSION=v9\nDXVK_MALI_ASSET=dxvk.tar.gz\n'
+                                                          f'DXVK_MALI_SHA256={hashlib.sha256(package.read_bytes()).hexdigest()}\n')
         script(self.dir / 'bin/docker', DOCKER)
         for command in (['init', '-q'], ['add', '-A'], ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'x']):
             subprocess.run(['git', *command], cwd=repo, check=True, capture_output=True)

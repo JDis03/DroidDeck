@@ -1,0 +1,32 @@
+name: Bug / Error
+description: Something does not work in Nexus. Puedes escribir en español.
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happens, and what did you expect? / ¿Qué pasa y qué esperabas?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps / Pasos
+      placeholder: "1. ..."
+  - type: input
+    id: phone
+    attributes:
+      label: Phone model and Android version / Modelo de móvil y versión de Android
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Nexus version / Versión de Nexus
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs / Registros
+      description: The zip from "Share logs". It is public here, so look inside first. / El zip de "Share logs". Aquí es público, míralo antes.

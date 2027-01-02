@@ -84,15 +84,19 @@ build_bridge_client() {
 
 # Unpacks the DXVK for Mali that dxvk-mali.env pins into dxvk_dir. Only a file with the pinned sha256 is used.
 unpack_dxvk() {
-    local archive candidate
+    local archive cached
     . "${repo_root}/tools/linuxfs/dxvk-mali.env" || return 1
-    for candidate in "${home_dir}/${DXVK_MALI_ASSET}" \
-            "${DROIDDECK_BUILD_CACHE:-"${HOME}/.cache/droiddeck-build"}/${DXVK_MALI_SHA256}-${DXVK_MALI_ASSET}"; do
-        [[ ! -f "${candidate}" ]] || { archive=${candidate}; break; }
-    done
-    [[ -n "${archive:-}" ]] || { fail "Falta DXVK ${DXVK_MALI_VERSION}. Guarda ${DXVK_MALI_ASSET} en ${home_dir} y repite."; return 1; }
+    archive=${home_dir}/${DXVK_MALI_ASSET}
+    cached=${DROIDDECK_BUILD_CACHE:-"${HOME}/.cache/droiddeck-build"}/${DXVK_MALI_SHA256}-${DXVK_MALI_ASSET}
+    if [[ ! -f "${archive}" ]]; then
+        archive=${cached}
+        [[ -f "${cached}" ]] || { mkdir -p "$(dirname "${cached}")" && "${repo_root}/tools/fetch.sh" \
+                "https://github.com/JDis03/dxvk/releases/download/${DXVK_MALI_VERSION}/${DXVK_MALI_ASSET}" "${cached}.part" &&
+                mv "${cached}.part" "${cached}"; } ||
+            { fail "No pude bajar DXVK ${DXVK_MALI_VERSION}. Guarda ${DXVK_MALI_ASSET} en ${home_dir} y repite."; return 1; }
+    fi
     sha256sum --check --status <<<"${DXVK_MALI_SHA256}  ${archive}" ||
-        { fail "${archive} no es el DXVK esperado (su sha256 no coincide). Vuelve a bajarlo."; return 1; }
+        { fail "${archive} no es el DXVK esperado (su sha256 no coincide). Bórralo y repite."; return 1; }
     rm -rf -- "${dxvk_dir}" && mkdir -p "${dxvk_dir}" &&
         tar -xzf "${archive}" -C "${dxvk_dir}" --strip-components=1 arm64x/{d3d8,d3d9,d3d10core,d3d11,dxgi}.dll ||
         { fail "No pude extraer ${archive}."; return 1; }

@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: ForeverTouch (the WoW addon / el addon)
+    url: https://github.com/JDis03/ForeverTouch/issues
+    about: The action ring, bags, map and chat inside the game. / El anillo, las bolsas, el mapa y el chat dentro del juego.

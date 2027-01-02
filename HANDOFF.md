@@ -4,30 +4,21 @@ Nexus is the owner's DroidDeck fork for playing World of Warcraft (WoW) on an Ar
 lives in a local server that is not in this repo; this file copies what another agent needs. Read it with `AGENTS.md`.
 `progress.md` is the session log, newest first. This repo is public: no keys, addresses, account names or private code here.
 
-## Where things are (2026-12-29)
+## Where things are (2027-01-02)
 
-| What | Branch | State |
-| --- | --- | --- |
-| Nexus itself (base for all new work) | `claude/project-thread-650wmk` (PR #1), called `nexus-pr1` on the owner's PC | current |
-| "WoW touch" on-screen controls | merged (PR #8) | tested in game by the owner on 2026-12-29: works |
-| MaliBridge 0.5.7 | PR #7 | the owner has not decided whether it stays |
-| DXVK 3.2.1 | PR #6, and PR #1 of JDis03/dxvk | in-game comparison pending; needs a published dxvk release first |
-| ForeverTouch updater, `nexus.sh` phone search | PRs #4 and #5 | their commits are already in the base; the owner has not said to close them |
-| Publishing Nexus and its updates | `claude/project-thread-3n6k0g` (PR #11) | written, not built; nothing published |
-| Older single-screen attempt | PR #2 | do not merge |
-| "Touch and hold" choice for the touchpad | `feat/touchpad-hold-right-click` | one commit on an old upstream `main`, not in Nexus |
+`nexus` is the default branch and holds everything: MaliBridge 0.5.8, DXVK 3.2.1, Proton 11-19.12, WoW touch with Shift and Alt,
+the Battle.net fixes and publishing (PRs #6 and #8 to #13, merged on the owner's word). Base all new work on it. It was called
+`claude/project-thread-650wmk` before, and `nexus-pr1` on the owner's PC.
 
-`main` follows upstream DroidDeck. Do not base Nexus work on it.
+`main` is upstream DroidDeck as of 2026-12-09. Do not base work on it. `malibridge-v0.5.7` is the MaliBridge release Nexus started from.
+The roughly 370 branches inherited from upstream were deleted on 2027-01-02; the owner's PC has a full copy.
 
-The owner's phone runs the base with MaliBridge 0.5.7 and DXVK 3.2.1. That build comes from the local branch
-`prueba/controles-wow`, which is never pushed: its MaliBridge commit exists only on the owner's PC. PRs #6 and #7 hold
-the public version of those two parts.
+`README.md` and `CONTRIBUTING.md` are for people from outside. `.github/workflows/nexus.yml` runs Nexus's tests on each pull request.
 
 The addon is a separate public repo, JDis03/ForeverTouch, with its own `HANDOFF.md`. The Forever Plus launcher is
 a closed program: never copy its source or its exe into this repo. Every published APK carries the exe (owner, 2026-12-29).
 
-ForeverTouch's PR #15 publishes its first release, which Nexus's updater and the launcher download from. Merge it only when
-the owner says "publica".
+ForeverTouch v0.2.0 is out (2027-01-02): Nexus's updater and the launcher download it.
 
 ## "WoW touch"
 
@@ -35,7 +26,7 @@ Code: `input/WowTouchPreset.kt`; tests: `WowTouchPresetTest.kt` (also renders a 
 
 - It is the default on a fresh WoW-only install. On an existing one it is only added to the list.
 - The sticks are the game's own analog LS/RS. Keys (WASD, arrows) were tried and made walking bad.
-- The buttons send keys: jump = Space, hand = `F`, auto-run = Num Lock, ESC = Escape. ForeverTouch binds `F` to interact
+- The buttons send keys: jump = Space, hand = `F`, auto-run = Num Lock, ESC = Escape, Shift and Alt held like the real ones. ForeverTouch binds `F` to interact
   (in its `main` since 2026-12-29), so players set up nothing.
 - Icons are ConsolePort 3.3.20 art (Artistic License 2.0, notice included), referenced by `image` name. Do not add new
   `InputButtonIcons` codes: an older build rejects the whole input library when it reads an unknown one.
@@ -47,11 +38,11 @@ Not checked: native sticks on an account that never had ConsolePort.
 
 ## Next, in order
 
-1. The owner's phone test of MaliBridge 0.5.8 (PR #10) against 0.5.7. PRs #9 and #10 are reviewed, with no blockers.
+1. Phone test of Shift and Alt, and of the Forever Plus launcher on 11-19.12. Then a clean install like a tester's.
 2. Publish Nexus on GitHub Releases, launcher included (the owner's decision). `docs/nexus-release.md` says how, and
    `tools/nexus.sh publicar` prepares the APK. Publishing and tagging are the owner's own steps. The key exists on the owner's PC
-   and its public fingerprint is in `keystore/nexus-signer.sha256`. Before the first version: the phone test of item 3, a full
-   `publicar` on the owner's PC (item 6) and Google's developer registration. Nexus sends nothing to MaliBridge's author (the
+   and its public fingerprint is in `keystore/nexus-signer.sha256`. Before the first version: the phone tests
+   of item 1 and Google's developer registration. Nexus sends nothing to MaliBridge's author (the
    owner's decision, `LogUpload.offered`): no "Send logs", no score question after playing, no "Report result" link. Players use
    Share logs. When a newer MaliBridge or DroidDeck is brought in, check that it adds no other upload.
 3. Battle.net's Proton, to test on the phone with this build. It ignored the Proton picked in Nexus because only
@@ -84,7 +75,7 @@ Not checked: native sticks on an account that never had ConsolePort.
 
 ## Working here
 
-- One feature at a time, on a new branch from `claude/project-thread-650wmk`, with a draft PR against that branch.
+- One feature at a time, on a new branch from `nexus`, with a draft PR against that branch.
   Merge only when the owner says so.
 - The owner writes in Spanish and plays in English.
 - Tests: `./gradlew -PskipRust=true -PallowStaleRuntime=true :app:testDebugUnitTest --tests '<class>'`. For input changes run
